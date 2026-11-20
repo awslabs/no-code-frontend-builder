@@ -1,0 +1,146 @@
+{
+  "name": "no-code-frontend-builder",
+  "version": "4.0.0",
+  "description": "No-code frontend builder powered by Kiro CLI",
+  "main": "main.js",
+  "scripts": {
+    "start": "npm run stage -- --reuse-builds && electron .",
+    "stage": "bash scripts/stage.sh",
+    "build": "electron-builder --publish never",
+    "build:mac": "electron-builder --mac --publish never",
+    "build:win": "electron-builder --win --publish never",
+    "build:all": "electron-builder --mac --win --publish never",
+    "pack": "electron-builder --dir --publish never",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "author": "",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "electron": "44.11.1",
+    "electron-builder": "26.17.0"
+  },
+  "build": {
+    "appId": "com.nocodefrontendbuilder.app",
+    "productName": "No-Code Frontend Builder",
+    "directories": {
+      "output": "dist"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "resources/icon.icns",
+      "target": [
+        "dmg"
+      ],
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "win": {
+      "icon": "resources/icon.ico",
+      "extraResources": [
+        {
+          "from": "node-standalone/node_modules",
+          "to": "node/node_modules",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerIcon": "resources/icon.ico",
+      "uninstallerIcon": "resources/icon.ico",
+      "installerHeaderIcon": "resources/icon.ico"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "security-utils.js",
+      "runtime-paths.js",
+      "logger.js",
+      "backend-process.js",
+      "ipc-handlers.js",
+      "capture.js",
+      "builder-theme.js",
+      "single-instance.js",
+      "kiro-cli-path.js",
+      "legal/**/*",
+      "web-app/**/*",
+      "backend/**/*",
+      "template/**/*",
+      "prompt/**/*",
+      "starters/**/*",
+      "!**/node_modules",
+      "!**/.venv",
+      "!**/__pycache__",
+      "!**/projects"
+    ],
+    "extraResources": [
+      {
+        "from": "template/frontend-template/package-lock.json",
+        "to": "app/template/frontend-template/package-lock.json"
+      },
+      {
+        "from": "template/frontend-template/src/vite-env.d.ts",
+        "to": "app/template/frontend-template/src/vite-env.d.ts"
+      },
+      {
+        "from": "template/frontend-template/.gitignore",
+        "to": "app/template/frontend-template/.gitignore"
+      },
+      {
+        "from": "template/frontend-template/data/.gitkeep",
+        "to": "app/template/frontend-template/data/.gitkeep"
+      },
+      {
+        "from": "python-standalone",
+        "to": "python",
+        "filter": [
+          "**/*",
+          "!bin/pip*",
+          "!**/site-packages/pip/**",
+          "!**/site-packages/pip-*.dist-info/**",
+          "!**/ensurepip/_bundled/*.whl",
+          "!**/site-packages/bin/**"
+        ]
+      },
+      {
+        "from": "node-standalone",
+        "to": "node",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "../guides",
+        "to": "guides",
+        "filter": [
+          "*.pdf"
+        ]
+      }
+    ],
+    "asar": false,
+    "dmg": {
+      "format": "UDZO",
+      "sign": false
+    }
+  },
+  "overrides": {
+    "global-agent": "4.1.3"
+  }
+}

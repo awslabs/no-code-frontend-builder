@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: backend/trusted_parser/package-lock.json
+      - name: Install the reviewed backend runtime closure
+        run: python -m pip install --require-hashes -r backend/requirements.txt
+      # Development tools (pytest, ruff, mypy, pip-audit) have their own hash
+      # lock, kept apart from the packaged runtime closure above.
+      - name: Install backend development tools
+        run: python -m pip install --require-hashes -r backend/requirements-dev.txt
+      # The backend's source edits and route discovery depend on the
+      # application-owned JSX parser. Its dist/ is not committed, so the
+      # test suite fails unless the parser is built first (CONTRIBUTING.md).
+      - name: Build the trusted parser
+        run: |
+          npm ci --prefix backend/trusted_parser --ignore-scripts
+          npm run build --prefix backend/trusted_parser
+      - name: Backend tests
+        working-directory: backend
+        run: python -m pytest -q
+      - name: Backend lint
+        working-directory: backend
+        run: python -m ruff check .
+      - name: Backend type check
+        working-directory: backend
+        run: python -m mypy .
+      - name: Audit trusted parser runtime dependencies
+        working-directory: backend/trusted_parser
+        run: npm audit --omit=dev
+      # --disable-pip skips pip-audit's dependency-resolution step, which
+      # fails in hash mode on this requirements file (flask-cors declares an
+      # unpinned typing_extensions marker for newer Pythons). The audit still
+      # checks every pinned requirement against the vulnerability database,
+      # in both the runtime and the development lock.
+      - name: Audit backend Python dependencies
+        run: pip-audit --disable-pip -r backend/requirements.txt -r backend/requirements-dev.txt
+
+  web-app:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web-app/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      # `npm test` includes the browser regressions, which drive the pinned
+      # playwright devDependency; it needs a real Chromium plus its system
+      # libraries on the runner.
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Lint
+        run: npm run lint
+      - name: Type-check tests
+        run: npm run test:typecheck
+      - name: Unit and browser tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev
+
+  desktop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Electron tests
+        run: npm test
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev
+
+  # Dependency provenance: every entry in the committed application lockfiles
+  # must resolve from the public npm registry so anyone can rebuild the
+  # project from the lockfiles alone (CONTRIBUTING.md), including the template
+  # lockfile that is copied into every generated project.
+  lockfile-provenance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Assert lockfiles resolve from registry.npmjs.org
+        run: node .github/scripts/check-lockfile-registry.mjs

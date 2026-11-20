@@ -1,0 +1,29 @@
+{
+  "id": "clinic-scheduler",
+  "order": 2,
+  "title": "Clinic appointment scheduler",
+  "tagline": "Front-desk scheduling for a small practice",
+  "component_lib": "shadcn",
+  "theme_mode": "light",
+  "prompt": "Build a front-desk scheduling app for a small medical clinic with three providers. Pages: a Day view calendar with 15-minute slots in columns per provider, color-coded by visit type, with drag-free click-to-book; a Patients directory with search, a table (name, date of birth, phone, last visit, insurance) and a patient detail page showing upcoming and past appointments; a Waitlist page listing patients waiting for a slot with a one-click 'offer slot' action; and a Settings page for clinic hours and visit types. Use a top navigation bar with the clinic name and a date picker. Create realistic sample data in data/providers.json, data/patients.json (30 rows) and data/appointments.json (a full week) and import it from those files. All patient data must be obviously fictional (invented names, 555 phone numbers, placeholder insurers), and show a dismissible banner on the Patients pages stating that this is a demo using sample data only, and that storing real patient information would require HIPAA-compliant handling of protected health information (PHI) that this front-end does not provide. Show empty states for a day with no appointments and for an empty waitlist, and confirm destructive actions such as cancelling a visit with a dialog.",
+  "design_system": {
+    "name": "Clinical Teal",
+    "description": "Calm, clean palette for the clinic scheduling starter",
+    "component_lib": "shadcn",
+    "theme_mode": "light",
+    "brand_colors": {
+      "primary": "#0F766E",
+      "secondary": "#1E3A5F",
+      "accent": "#F97362"
+    },
+    "neutrals": {
+      "background": "#F7FAF9",
+      "surface": "#FFFFFF",
+      "text": "#13263A"
+    },
+    "font": "humanist",
+    "radius": "md",
+    "density": "spacious",
+    "notes": "Teal for booking actions, navy for headings and the calendar grid, coral only for cancellations and no-shows. Plenty of white space around appointment cards."
+  }
+}

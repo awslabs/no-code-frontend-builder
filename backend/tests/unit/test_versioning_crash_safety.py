@@ -1,0 +1,276 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Crash-safety for the version store: a failure mid-operation must leave
+either the old state or the complete new state — never a half-version, a
+lost version, or a half-empty project."""
+
+import shutil
+import errno
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+import snapshot_service as svc
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / 'proj'
+    (root / 'src').mkdir(parents=True)
+    (root / 'src' / 'App.tsx').write_text('v-one')
+    (root / 'package.json').write_text('{}')
+    return root
+
+
+def _versions(root):
+    return svc._iter_versions(root)
+
+
+def test_failed_cut_leaves_no_half_version(project, monkeypatch):
+    svc.create_version(project, 'base', 'build')
+
+    def exploding_copy(src, dest):
+        (dest / 'src').mkdir(parents=True)
+        (dest / 'src' / 'App.tsx').write_text('partial')
+        raise OSError(28, 'No space left on device')
+
+    monkeypatch.setattr(svc, '_copy_project', exploding_copy)
+    with pytest.raises(OSError):
+        svc.create_version(project, 'doomed', 'edit')
+
+    versions = _versions(project)
+    assert [v['message'] for v in versions] == ['base']
+    # no stage or orphan dirs visible in history
+    leftovers = [d.name for d in (project / '.history').iterdir()
+                 if d.is_dir() and not svc._is_valid_snapshot_timestamp(d.name)]
+    assert leftovers == [], leftovers
+
+
+def test_coalesce_crash_window_keeps_a_version(project, monkeypatch):
+    first = svc.create_or_coalesce_text_edit_version(project, 'src/App.tsx')
+    (project / 'src' / 'App.tsx').write_text('v-two')
+
+    # Simulate a crash AFTER the replacement is cut but BEFORE the superseded
+    # snapshot is deleted: both snapshots exist with the same version number.
+    real_rmtree = shutil.rmtree
+    monkeypatch.setattr(svc.shutil, 'rmtree', lambda *a, **k: None)
+    second = svc.create_or_coalesce_text_edit_version(project, 'src/App.tsx')
+    monkeypatch.setattr(svc.shutil, 'rmtree', real_rmtree)
+
+    assert second['version'] == first['version']
+    dirs = [d for d in (project / '.history').iterdir()
+            if d.is_dir() and svc._is_valid_snapshot_timestamp(d.name)]
+    assert len(dirs) == 2  # crash left both on disk
+
+    versions = _versions(project)
+    assert len(versions) == 1  # deduped: the newer snapshot wins
+    assert versions[0]['timestamp'] == second['timestamp']
+    restored = (project / '.history' / versions[0]['timestamp'] / 'project' / 'src' / 'App.tsx').read_text()
+    assert restored == 'v-two'
+
+
+def test_rewind_failure_recovers_pre_rewind_state(project, monkeypatch):
+    v0 = svc.create_version(project, 'v0', 'build')
+    (project / 'src' / 'App.tsx').write_text('current-state')
+
+    tripped = {'done': False}
+    real_copy = svc._copy_project
+
+    def flaky_copy(src, dest):
+        # The first copy INTO the live project (snapshot -> project) dies
+        # mid-way; snapshot cuts (dest under .history) and the recovery copy
+        # succeed.
+        if dest == project and not tripped['done']:
+            tripped['done'] = True
+            (project / 'src').mkdir(exist_ok=True)
+            (project / 'src' / 'App.tsx').write_text('half-restored')
+            raise OSError(28, 'No space left on device')
+        return real_copy(src, dest)
+
+    # capture pre-rewind state with the REAL copier, then make restores flaky
+    monkeypatch.setattr(svc, '_copy_project', flaky_copy)
+    # ensure_baseline_version cut happens inside restore_version via create_version,
+    # which stages with _copy_project too — let those succeed (dest != project).
+
+    with pytest.raises(OSError):
+        svc.restore_version(project, v0['timestamp'])
+
+    # live project recovered to its pre-rewind content, not half-restored
+    assert (project / 'src' / 'App.tsx').read_text() == 'current-state'
+
+
+def test_duplicate_versions_dedupe_prefers_newer_timestamp(project):
+    svc.create_version(project, 'one', 'build')
+    (project / 'src' / 'App.tsx').write_text('later')
+    meta2 = svc.create_version(project, 'two', 'edit', _reuse_version=0)
+    versions = _versions(project)
+    assert len(versions) == 1
+    assert versions[0]['message'] == 'two'
+    assert versions[0]['timestamp'] == meta2['timestamp']
+
+
+@pytest.mark.parametrize('error_number', [errno.EACCES, errno.EIO, errno.ENOSPC])
+def test_copy_error_discards_snapshot_and_aborts_rewind(project, monkeypatch, error_number):
+    original = svc.create_version(project, 'original', 'build')
+    (project / 'src' / 'App.tsx').write_text('unsaved current work')
+    real_copy = svc.shutil.copy2
+
+    def unreadable(src, dest, *args, **kwargs):
+        if src == project / 'src' / 'App.tsx':
+            raise OSError(error_number, 'simulated read failure')
+        return real_copy(src, dest, *args, **kwargs)
+
+    monkeypatch.setattr(svc.shutil, 'copy2', unreadable)
+    with pytest.raises(OSError):
+        svc.create_version(project, 'failed')
+    with pytest.raises(OSError):
+        svc.restore_version(project, original['timestamp'])
+
+    assert [v['message'] for v in _versions(project)] == ['original']
+    assert (project / 'src' / 'App.tsx').read_text() == 'unsaved current work'
+    assert not list((project / '.history').glob('.stage-*'))
+
+
+def test_unreadable_directory_is_not_silently_omitted(project, monkeypatch):
+    real_scandir = os.scandir
+
+    def unreadable(path):
+        if not isinstance(path, int) and Path(path) == project / 'src':
+            raise PermissionError(errno.EACCES, 'unreadable directory')
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', unreadable)
+    with pytest.raises(PermissionError):
+        svc.create_version(project, 'must fail')
+    assert _versions(project) == []
+
+
+def test_incomplete_existing_snapshot_is_not_reused_or_restored(project):
+    incomplete = svc.create_version(project, 'incomplete')
+    source = project / '.history' / incomplete['timestamp'] / 'project'
+    (source / 'src' / 'App.tsx').unlink()
+    repaired = svc.ensure_baseline_version(project)
+    assert repaired['version'] == 1
+    with pytest.raises(OSError, match='incomplete'):
+        svc.restore_version(project, incomplete['timestamp'])
+    assert (project / 'src' / 'App.tsx').read_text() == 'v-one'
+
+
+@pytest.mark.parametrize('directory_link', [True, False])
+def test_restore_rejects_external_destination_links_before_clearing(project, directory_link):
+    original = svc.create_version(project, 'original')
+    outside = project.parent / 'outside'
+    outside.mkdir()
+    (outside / 'App.tsx').write_text('unrelated file')
+    if directory_link:
+        shutil.rmtree(project / 'src')
+        (project / 'src').symlink_to(outside, target_is_directory=True)
+    else:
+        (project / 'src' / 'App.tsx').unlink()
+        (project / 'src' / 'App.tsx').symlink_to(outside / 'App.tsx')
+
+    with pytest.raises(OSError, match='linked'):
+        svc.restore_version(project, original['timestamp'])
+    assert (outside / 'App.tsx').read_text() == 'unrelated file'
+    assert (project / 'package.json').read_text() == '{}'
+    assert len(_versions(project)) == 1
+
+
+def test_snapshot_rejects_external_source_link(project):
+    outside = project.parent / 'private.txt'
+    outside.write_text('private')
+    (project / 'src' / 'linked.txt').symlink_to(outside)
+    with pytest.raises(OSError, match='Linked'):
+        svc.create_version(project, 'must fail')
+    assert _versions(project) == []
+
+
+def test_history_directory_cannot_redirect_writes(project):
+    outside = project.parent / 'outside'
+    outside.mkdir()
+    (project / '.history').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError, match='linked'):
+        svc.create_version(project, 'must fail')
+    assert list(outside.iterdir()) == []
+
+
+def test_concurrent_versions_hold_lock_until_commit(project, monkeypatch):
+    svc.create_version(project, 'base')
+    entered = threading.Event()
+    release = threading.Event()
+    second_started = threading.Event()
+    second_copied = threading.Event()
+    real_copy = svc._copy_project
+    copies = 0
+
+    def controlled_copy(src, dest):
+        nonlocal copies
+        copies += 1
+        if copies == 1:
+            entered.set()
+            assert release.wait(5)
+        else:
+            second_copied.set()
+        return real_copy(src, dest)
+
+    def second_cut():
+        second_started.set()
+        return svc.create_version(project, 'second')
+
+    monkeypatch.setattr(svc, '_copy_project', controlled_copy)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(svc.create_version, project, 'first')
+        try:
+            assert entered.wait(5)
+            second = pool.submit(second_cut)
+            assert second_started.wait(5)
+            assert not second_copied.wait(0.1)
+        finally:
+            release.set()
+        results = [first.result(timeout=5), second.result(timeout=5)]
+    assert [result['version'] for result in results] == [1, 2]
+    assert len(_versions(project)) == 3
+    assert len(list((project / '.history').glob('*/metadata.json'))) == 3
+
+
+def test_linked_project_alias_uses_same_version_lock(project):
+    alias = project.parent / 'alias'
+    alias.symlink_to(project, target_is_directory=True)
+    assert svc.project_version_lock(alias) is svc.project_version_lock(project)
+    assert svc.create_version(alias, 'linked project')['version'] == 0
+
+
+def test_changed_source_during_copy_is_not_committed(project, monkeypatch):
+    real_copy = svc._copy_project
+
+    def changing_copy(src, dest):
+        real_copy(src, dest)
+        (project / 'src' / 'App.tsx').write_text('changed concurrently')
+
+    monkeypatch.setattr(svc, '_copy_project', changing_copy)
+    with pytest.raises(OSError, match='changed'):
+        svc.create_version(project, 'must fail')
+    assert _versions(project) == []
+
+
+def test_persistent_unlink_failure_does_not_prevent_recovery_copy(project, monkeypatch):
+    original = svc.create_version(project, 'original')
+    (project / 'src' / 'App.tsx').write_text('current source')
+    (project / 'package.json').write_text('{"current": true}')
+    svc.create_version(project, 'current')
+    real_unlink = Path.unlink
+
+    def cannot_unlink_source(path, *args, **kwargs):
+        if path == project / 'src' / 'App.tsx':
+            raise PermissionError(errno.EACCES, 'file cannot be unlinked')
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', cannot_unlink_source)
+    with pytest.raises(PermissionError):
+        svc.restore_version(project, original['timestamp'])
+    assert (project / 'src' / 'App.tsx').read_text() == 'current source'
+    assert (project / 'package.json').read_text() == '{"current": true}'

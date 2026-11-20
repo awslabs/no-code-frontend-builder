@@ -1,17 +1,138 @@
-## My Project
+# No-Code Frontend Builder
 
-TODO: Fill this README out!
+No-Code Frontend Builder turns a rough idea into a working React frontend
+without requiring you to write code. Start with a prompt, a specification,
+or a guided discovery conversation. Try the prototype in a local preview,
+select an element to give feedback or describe a change in chat, then hand
+the React source to engineering as a ZIP or open it in Kiro.
 
-Be sure to:
+The application uses an installed `kiro-cli` at the point where a build, chat
+edit, specification, or discovery conversation requires it. It runs locally
+and does not collect telemetry.
 
-* Change the title in this README
-* Edit your repository description on GitHub
+## Features
+
+- Frontend-only React project generation with local mocked data
+- Local preview and chat-based edits
+- Create, open, rename, duplicate, and delete projects; import existing projects on macOS
+- Snapshot history, screenshots, architecture documentation, and ZIP export
+- Per-project Kiro settings (model, effort, agent, tool trust, reflection)
+  with app-level defaults that new projects inherit
+- Reusable design systems (brand colors, typography, shape, density, notes)
+  applied to builds and chat edits
+- Open generated source in Kiro
+
+## Requirements
+
+- macOS, or Windows with WSL for Kiro CLI
+- Kiro CLI, signed in with `kiro-cli login` for generation and chat. On
+  Windows, install and sign in inside your default WSL distribution.
+- For source development: Node.js 24 and Python 3.12 (the versions used in CI)
+
+The desktop app stores generated projects under your Documents folder:
+
+```text
+~/Documents/No-Code Frontend Builder/projects/
+```
+
+## User Guides
+
+- [macOS guide](guides/macos-user-guide.md)
+- [Windows guide](guides/windows-user-guide.md)
+
+## Develop Locally
+
+To run the desktop app from a fresh checkout on macOS, run these commands at
+the repository root. Electron starts the backend with a per-launch token; the
+first launch also builds the renderer and source parser.
+
+```bash
+python3.12 -m venv backend/.venv
+. backend/.venv/bin/activate
+python -m pip install --require-hashes -r backend/requirements.txt
+npm ci --prefix desktop
+npm start --prefix desktop
+```
+
+### Browser Development
+
+To work on the renderer with live reload instead, use two terminals starting
+at the repository root. In the first, start the local API:
+
+```bash
+cd backend
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes -r requirements.txt
+npm ci --prefix trusted_parser --ignore-scripts
+npm run build --prefix trusted_parser
+NO_CODE_FRONTEND_BUILDER_ALLOW_UNAUTHENTICATED=1 python app.py
+```
+
+The local API fails closed. In the packaged app Electron injects a per-launch
+token; when running the backend by hand there is no token, so the
+`NO_CODE_FRONTEND_BUILDER_ALLOW_UNAUTHENTICATED=1` opt-in is required or every
+`/api/*` request returns 401. Use this mode only on your own machine;
+do not expose either server to the network.
+
+In the second terminal, start the renderer:
+
+```bash
+cd web-app
+npm ci
+npm run dev
+```
+
+Open `http://localhost:5173`.
+
+## Package for macOS
+
+The current verification target is an unsigned macOS package:
+
+```bash
+cd desktop
+./build.sh --mac
+```
+
+The output DMG is written to `desktop/dist/`.
+
+## Project Layout
+
+```text
+backend/       Flask API for local project management and Kiro CLI operations
+web-app/       React renderer
+desktop/       Electron shell and package build
+template/      Neutral frontend-only starter project
+prompt/        Kiro generation prompts
+```
+
+## Contributing
+
+Report bugs and suggest features in
+[GitHub Issues](https://github.com/awslabs/no-code-frontend-builder/issues).
+To propose a change, see the [contribution guide](CONTRIBUTING.md) for setup,
+tests, and the pull request workflow. The [Code of Conduct](CODE_OF_CONDUCT.md)
+applies to project discussions and contributions.
 
 ## Security
 
-See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
+This is sample, non-production software. Review, test, and secure generated
+code before production use. Do not put secrets or sensitive data in prompts or
+generated projects without independently assessing the resulting code and data
+flow.
+
+The application runs a local backend, starts local development servers for
+previews, and invokes an installed Kiro CLI for generation workflows.
+Generated projects run in a local development preview and are treated as
+untrusted code.
+
+### Reporting Security Issues
+
+Report suspected vulnerabilities privately using the [security policy](SECURITY.md).
+Do not open a public issue or pull request with vulnerability details.
 
 ## License
 
-This project is licensed under the Apache-2.0 License.
-
+No-Code Frontend Builder is licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) and [third-party licenses](THIRD_PARTY_LICENSES.md) for
+attributions and the terms that apply to bundled dependencies.

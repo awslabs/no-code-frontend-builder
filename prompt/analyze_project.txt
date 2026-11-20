@@ -1,0 +1,31 @@
+Analyze this project directory and respond with ONLY a valid JSON object. No markdown, no explanation, no code blocks - just the raw JSON.
+
+Look at package.json, config files (vite.config.*, next.config.*, tsconfig.json, etc.), and source code structure to determine:
+
+{
+  "type": "nextjs|vite|cra|remix|astro|static|unknown",
+  "framework": "react|vue|svelte|angular|solid|none",
+  "language": "typescript|javascript|python",
+  "dev_command": "the npm/pnpm/yarn/bun script that starts the dev server, e.g. npm run dev",
+  "dev_cwd": "relative path to run dev command from, use . for root",
+  "port_arg": "how to pass port - either 'env:PORT' or 'cli:--port' or 'cli:-p' or null if not configurable",
+  "default_port": 3000,
+  "main_files": ["list of main source files relative to project root, e.g. src/App.tsx"],
+  "install_commands": [{"cmd": "npm install", "cwd": "."}],
+  "description": "One sentence description of what this frontend app appears to do based on the code",
+  "notes": "Any special setup notes, warnings, or requirements (or null if none)"
+}
+
+IMPORTANT RULES:
+1. For Vite projects, port is passed as: npm run dev -- --port PORT (the app binds the preview to 127.0.0.1 itself)
+2. For Next.js, port is passed as: npm run dev -- -p PORT  
+3. For Create React App, port is via PORT env var
+4. Analyze frontend-only projects. Do not return backend frameworks or monorepos.
+5. Look at the actual scripts in package.json to determine the correct dev_command.
+6. Check for .env files or config that might indicate required environment variables.
+7. dev_command and every install_commands[].cmd must start with npm, pnpm, yarn or bun and
+   name a package script (run/start/install/ci). Never use npx, exec, dlx, a shell, an
+   interpreter, or a path to a binary. dev_cwd and install cwd must be relative paths
+   inside the project; never absolute, never containing "..".
+
+Respond with ONLY the JSON object, nothing else.

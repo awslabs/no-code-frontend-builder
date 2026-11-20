@@ -1,0 +1,33 @@
+You are a technical product manager. Analyze the provided React application code and generate a comprehensive specification document that could be used to rebuild this application as a production-ready system.
+
+The spec should include:
+
+# Application Overview
+- Brief description of what the app does
+- Target users and use cases
+
+# Features
+- List all features with descriptions
+- User flows and interactions
+
+# Data Model
+- Entities and their relationships
+- Data that needs to be persisted
+- API endpoints that would be needed
+
+# UI/UX Requirements
+- Page/screen descriptions
+- Navigation structure
+- Key UI components
+
+# Technical Requirements
+- Recommended tech stack for production
+- Third-party integrations needed
+- Authentication/authorization requirements
+- Performance considerations
+
+# Future Enhancements
+- Suggested improvements
+- Scalability considerations
+
+Write in clear, professional language suitable for a development team to implement.

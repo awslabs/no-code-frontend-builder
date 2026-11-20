@@ -1,0 +1,29 @@
+{
+  "id": "shipment-control-tower",
+  "order": 7,
+  "title": "Shipment control tower",
+  "tagline": "Track loads, exceptions and carrier performance",
+  "component_lib": "cloudscape",
+  "theme_mode": "dark",
+  "prompt": "Build a logistics control-tower app for a shipper that tracks freight across carriers. Pages: Live board with KPI cards (in transit, delivered today, at risk, exceptions), a table of active shipments (reference, origin, destination, carrier, mode, ETA, status, risk flag) with saved filters, and a detail split panel showing milestones as a vertical timeline and a map placeholder; Exceptions with a prioritized list of delayed or damaged shipments, each with a root-cause tag and an 'assign owner' action; Carriers with a scorecard table (on-time percentage, tender acceptance, damage rate, cost per mile) and a bar chart comparing carriers; and Reports with a weekly on-time trend line chart and CSV export button. Use a side navigation, breadcrumbs and a notifications flashbar for new exceptions. Create realistic sample data in data/shipments.json (60 rows), data/exceptions.json and data/carriers.json and import it from those files. Tables need empty states and column preferences; the detail panel needs a 'select a shipment' empty state.",
+  "design_system": {
+    "name": "Night Ops",
+    "description": "High-contrast operations palette for the shipment control tower starter",
+    "component_lib": "cloudscape",
+    "theme_mode": "dark",
+    "brand_colors": {
+      "primary": "#F5A524",
+      "secondary": "#3F4A5A",
+      "accent": "#22D3EE"
+    },
+    "neutrals": {
+      "background": "#0B0F14",
+      "surface": "#151B23",
+      "text": "#E6EDF3"
+    },
+    "font": "mono",
+    "radius": "none",
+    "density": "compact",
+    "notes": "Built for a wall screen: amber for delays and actions, with dark text on amber buttons; cyan only for live status and moving shipments. Monospaced figures so columns line up."
+  }
+}
