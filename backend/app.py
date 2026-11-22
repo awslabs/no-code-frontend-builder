@@ -375,6 +375,12 @@ def import_project():
 # Project Dev Server
 # =============================================================================
 
+@app.route('/api/projects/stop-all', methods=['POST'])
+def stop_all_projects():
+    result = process_manager.stop_all_project_dev_servers(app_state)
+    return _handle_result(result)
+
+
 @app.route('/api/projects/<project_id>/start', methods=['POST'])
 def start_project(project_id):
     result = process_manager.start_project_dev_server_v2(project_id, app_state)

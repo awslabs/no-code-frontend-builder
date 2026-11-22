@@ -1,10 +1,16 @@
 # No-Code Frontend Builder
 
-No-Code Frontend Builder turns a rough idea into a working React frontend
-without requiring you to write code. Start with a prompt, a specification,
-or a guided discovery conversation. Try the prototype in a local preview,
-select an element to give feedback or describe a change in chat, then hand
-the React source to engineering as a ZIP or open it in Kiro.
+No-Code Frontend Builder is a desktop app for turning a product idea or
+specification into a working React frontend. Use it when you want to try a
+workflow, compare layouts, or give engineering more than a written description
+of a screen. Kiro CLI generates the frontend. The builder runs it in a local
+preview where you can request changes, point to the element you mean, and
+revisit earlier versions. You don't need to write code to shape the prototype,
+and you can export the React project when you're ready to develop it further.
+
+For example, a retail bank used the builder to mock up an assistant for branch
+staff. The team used the screens to decide what the prototype should cover,
+and the subsequent engineering build kept the layout from that first demo.
 
 The application uses an installed `kiro-cli` at the point where a build, chat
 edit, specification, or discovery conversation requires it. It runs locally

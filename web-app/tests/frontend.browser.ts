@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createServer } from 'vite'
 import { DEFAULT_SETTINGS, DEFAULT_SETTINGS_OPTIONS } from '../src/lib/settings.ts'
+import { flowToSvg, layoutFlow, svgSize, svgToHtml } from '../src/lib/flowLayout.ts'
 import type { Json } from '../src/lib/mockDataEditing.ts'
 
 type Route = {
@@ -20,6 +21,38 @@ const cors = { 'access-control-allow-origin': '*' }
 const finding = { severity: 'high', category: 'layout', title: 'Project finding', description: '', file: '', fix: 'Adjust spacing' }
 const sse = (title: string) => `data: ${JSON.stringify({ status: 'complete', findings: [{ ...finding, title }] })}\n\n`
 
+test('screen-flow export keeps the return arrow and its label inside the captured image', async t => {
+  const browser = await chromium.launch({ headless: true })
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  const layout = layoutFlow([
+    { path: '/', component: null, label: 'Home' },
+    { path: '/dispatch', component: null, label: 'Dispatch' },
+  ], [
+    { from: '/', to: '/dispatch', label: 'View dispatch board' },
+    { from: '/dispatch', to: '/', label: 'Back to packing bench' },
+  ])
+  const size = svgSize(layout, true)
+  const html = svgToHtml(flowToSvg(layout, {}, { title: 'Screen flow' }))
+  for (const viewport of [size, { width: size.width - 50, height: size.height - 35 }]) {
+    await page.setViewportSize(viewport)
+    await page.setContent(html)
+    const bounds = await page.evaluate(() => {
+      const arrow = document.querySelectorAll('path[marker-end]')[1]
+      const label = Array.from(document.querySelectorAll('svg text')).find(el => el.textContent === 'Back to packing bench')!
+      return [arrow, label].map(el => {
+        const { x, y, right, bottom, width, height } = el.getBoundingClientRect()
+        return { x, y, right, bottom, width, height }
+      })
+    })
+    for (const [i, box] of bounds.entries()) {
+      assert.ok(box.width > 0 && box.height > 0 && box.x >= 0 && box.y >= 0 &&
+        box.right <= viewport.width && box.bottom < viewport.height,
+      `return ${i ? 'label' : 'curve'} extends outside ${JSON.stringify(viewport)}: ${JSON.stringify(box)}`)
+    }
+  }
+})
+
 // All sequential subtests share this deadline, including the two-theme axe
 // scans. Allow headroom for slower shared CI runners.
 test('frontend browser regressions', { timeout: 600_000 }, async t => {
@@ -29,6 +62,48 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
   const url = server.resolvedUrls!.local[0]
   const browser = await chromium.launch({ headless: true })
   t.after(() => browser.close())
+
+  await t.test('exported diagrams fit a capture viewport smaller than the requested image', async subtest => {
+    const page = await browser.newPage()
+    const capture = await browser.newPage()
+    subtest.after(async () => { await page.close(); await capture.close() })
+    await page.route('**/__diagram-export-test', (route: Route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><body></body>',
+    }))
+    await page.goto(new URL('__diagram-export-test', url).href)
+    const jobs: { html: string; width: number; height: number }[] = await page.evaluate(async () => {
+      const modulePath = '/src/lib/mermaidRender.ts'
+      const { renderMermaidPngs } = await import(modulePath)
+      const jobs: { html: string; width: number; height: number }[] = []
+      await renderMermaidPngs([
+        'flowchart TD\n  A[Browser] --> B[Main] --> C[App] --> D[Checklist]',
+        'sequenceDiagram\n  participant Browser\n  participant Checklist\n  Browser->>Checklist: Load\n  Checklist-->>Browser: Return',
+      ], 'dark', async (html: string, size: { width: number; height: number }) => {
+        jobs.push({ html, ...size })
+        return { success: true, data: 'fixture' }
+      }, 'dark')
+      return jobs
+    })
+    assert.equal(jobs.length, 2)
+    for (const job of jobs) {
+      await capture.setViewportSize({ width: Math.floor(job.width / 2), height: Math.floor(job.height / 3) })
+      await capture.setContent(job.html)
+      const fit = await capture.evaluate(() => {
+        const svg = document.querySelector('svg')!
+        const box = svg.viewBox.baseVal
+        const transform = svg.getScreenCTM()!
+        const first = new DOMPoint(box.x, box.y).matrixTransform(transform)
+        const last = new DOMPoint(box.x + box.width, box.y + box.height).matrixTransform(transform)
+        return {
+          label: svg.textContent?.includes('Checklist'),
+          visible: last.x > first.x && last.y > first.y && first.x >= -0.5 && first.y >= -0.5
+            && last.x <= innerWidth + 0.5 && last.y <= innerHeight + 0.5,
+          scrollbars: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight,
+        }
+      })
+      assert.deepEqual(fit, { label: true, visible: true, scrollbars: false })
+    }
+  })
 
   await t.test('diagram sanitizer preserves SVG and removes executable markup', async subtest => {
     const page = await browser.newPage()
@@ -358,8 +433,35 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     })
     const errors: string[] = []
     page.on('pageerror', (error: Error) => errors.push(error.message))
-    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    await page.addInitScript(() => {
+      localStorage.setItem('no-code-frontend-builder-tour-completed', 'true')
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        if (!String(input).endsWith('/api/build/stream') || JSON.parse(String(init?.body)).name !== 'Late Cancel') {
+          return fetch(input, init)
+        }
+        // Deliver the assigned ID but keep the body open until the real Cancel button aborts it.
+        return Promise.resolve(new Response(new ReadableStream({
+          start(controller) {
+            const event = { status: 'preview_ready', url: 'http://localhost:3300/late', project_id: 'late-cancel' }
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
+            init?.signal?.addEventListener('abort', () => {
+              document.body.dataset.lateBuildAborted = 'true'
+              controller.error(init.signal?.reason)
+            }, { once: true })
+          },
+        }), { headers: { 'Content-Type': 'text/event-stream' } }))
+      }
+    })
     const stops: string[] = []
+    const deletes: string[] = []
+    const existing = Array.from({ length: 6 }, (_, i) => ({ id: `saved-${i}`, name: `Saved ${i}`, status: 'built' }))
+    const bg = { id: 'bg-one', name: 'BgBuild One', status: 'building' }
+    const partial = { id: 'late-cancel', name: 'Late Cancel', status: 'building' }
+    let listBackground = false
+    let cancelReads = 0
+    let cancellingLate = false
+    let listLivePartial = false
     let pendingBuild: Route | null = null
     const buildFailed: Promise<void> = new Promise(resolve => page.on('requestfailed', (request: { url(): string }) => {
       if (request.url().endsWith('/api/build/stream')) resolve()
@@ -378,7 +480,16 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
         await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
       } else if (path === '/api/build/stream') pendingBuild = route
       else if (path.endsWith('/stop')) { stops.push(path); await json({ status: 'stopped' }) }
-      else if (path === '/api/projects') await json([])
+      else if (route.request().method() === 'DELETE') { deletes.push(path); await json({}) }
+      else if (path === '/api/projects') {
+        const saved = listBackground ? [bg, ...existing] : existing
+        if (listLivePartial) await json([partial, ...saved])
+        else if (cancellingLate && ++cancelReads <= 2) await json([partial, ...saved])
+        else {
+          if (cancellingLate) existing[0].name = 'Saved zero'
+          await json(saved)
+        }
+      }
       else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
       else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
       else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
@@ -397,18 +508,23 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
       await page.getByText('Name your project', { exact: true }).waitFor()
       await page.getByPlaceholder('My Awesome App').fill(name)
       await page.getByPlaceholder('My Awesome App').press('Enter')
-      await page.getByText('Setting up your project...', { exact: true }).waitFor()
     }
 
     // Send a build to the background: stream keeps running, pill mirrors it.
     await startBuild('BgBuild One')
+    await page.getByText('Setting up your project...', { exact: true }).waitFor()
+    listBackground = true
     await page.getByTitle('Back to Home').click()
     await page.getByText('Build in Progress', { exact: true }).waitFor()
     await page.getByRole('button', { name: 'Run in background' }).click()
     await page.getByText('Building in the background…', { exact: true }).waitFor()
+    const sidebar = page.locator('[data-tour="projects"]')
+    await sidebar.getByRole('button', { name: /^Projects\s*7$/ }).click()
+    await sidebar.getByRole('button', { name: bg.name, exact: true }).waitFor()
     const buildRoute = pendingBuild as Route | null
     assert.ok(buildRoute, 'build stream request should still be pending')
     // Leaving the project must not abort the build stream or stop its server.
+    bg.status = 'built'
     await buildRoute.fulfill({ body: buildSse, contentType: 'text/event-stream', headers: cors })
     pendingBuild = null
     await page.getByText('Ready — click to open', { exact: true }).waitFor()
@@ -425,15 +541,118 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
 
     // Cancelling a build aborts the stream (the backend deletes the partial
     // project when that happens) and must not issue a /stop of its own.
-    await startBuild('BgBuild Two')
+    // No ID received: a saved project with the requested name must survive.
+    await startBuild(bg.name)
+    await page.getByText('Setting up your project...', { exact: true }).waitFor()
     await page.getByTitle('Back to Home').click()
     await page.getByRole('button', { name: 'Cancel build' }).click()
     await buildFailed
     await page.getByPlaceholder(/dashboard that visualizes/).waitFor()
     assert.equal(await page.getByText('Building in the background…', { exact: true }).count(), 0)
+    await sidebar.getByRole('button', { name: bg.name, exact: true }).waitFor()
+
+    await startBuild(partial.name)
+    await page.getByRole('heading', { name: 'Building Late Cancel ...' }).waitFor()
+    await page.getByTitle('Back to Home').click()
+    listLivePartial = true
+    await page.getByRole('button', { name: 'Run in background' }).click()
+    await sidebar.getByRole('button', { name: partial.name, exact: true }).waitFor()
+    await page.getByRole('button', { name: 'Open background build Late Cancel' }).click()
+    await page.getByRole('heading', { name: 'Building Late Cancel ...' }).waitFor()
+    await page.getByTitle('Back to Home').click()
+    listLivePartial = false
+    cancellingLate = true
+    const firstList = page.waitForResponse('**/api/projects')
+    await page.getByRole('button', { name: 'Cancel build' }).click()
+    assert.equal((await (await firstList).json())[0].id, partial.id)
+    await page.waitForFunction(() => document.body.dataset.lateBuildAborted === 'true')
+    await sidebar.getByRole('button', { name: 'View all projects' }).click()
+    const dashboard = page.getByRole('main')
+    // Only the post-cleanup snapshot has this updated sibling; a cached
+    // seven-row list or permanent client-side exclusion is not a pass.
+    await dashboard.getByRole('heading', { name: 'Saved zero' }).waitFor()
+    await dashboard.getByText('7 projects', { exact: true }).waitFor()
+    assert.ok(cancelReads >= 3, 'the list must be refreshed after the stale cleanup responses')
+    await sidebar.getByRole('button', { name: /^Projects\s*7$/ }).waitFor()
+    assert.equal(await sidebar.getByRole('button', { name: partial.name, exact: true }).count(), 0)
+    assert.deepEqual((await dashboard.getByRole('heading', { level: 3 }).allTextContents()).sort(),
+      [bg, ...existing].map(p => p.name).sort())
+
+    // A subsequent build can reuse the discarded ID. Backgrounding it
+    // must not inherit the earlier cancellation or hide the new project.
+    await page.getByTitle('Home', { exact: true }).click()
+    await startBuild('Late Cancel')
+    await page.getByRole('heading', { name: 'Building Late Cancel ...' }).waitFor()
+    await page.getByTitle('Back to Home').click()
+    listLivePartial = true
+    await page.getByRole('button', { name: 'Run in background' }).click()
+    await sidebar.getByRole('button', { name: /^Projects\s*8$/ }).waitFor()
+    await sidebar.getByRole('button', { name: partial.name, exact: true }).waitFor()
     assert.deepEqual(stops, ['/api/projects/bg-one/stop'])
+    assert.deepEqual(deletes, [])
     assert.deepEqual(errors, [])
     await page.close()
+  })
+
+  await t.test('monthly quota: one actionable build error, back without resubmitting, transient retry unchanged', async subtest => {
+    const page = await browser.newPage({ serviceWorkers: 'block' })
+    page.setDefaultTimeout(10_000)
+    subtest.after(() => page.close())
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+
+    const quota = 'Error: -32603: The monthly usage limit has been reached. (Request ID: fixture-quota-id)'
+    const transient = 'Error: -32603: Temporary service interruption. (Request ID: fixture-transient-id)'
+    let builds = 0
+    // Only the Vite renderer gets real requests. The more specific API mock below takes precedence.
+    const origin = new URL(url).origin
+    await page.route((target: URL) => target.origin !== origin, (route: Route) => route.fulfill({ status: 403, body: '' }))
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+      if (route.request().method() === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/build/stream') {
+        const line = ++builds === 1 ? quota : transient
+        const events = [
+          { status: 'building' },
+          { type: 'output', text: line },
+          { error: `Kiro exited with code 1: ${line} \u2014 the build did not complete` },
+        ]
+        await route.fulfill({ contentType: 'text/event-stream', headers: cors, body: events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('') })
+      } else if (path === '/api/projects') await json([])
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else await json({ agents: [], starters: [], design_systems: [], models: [], manualCount: 0 })
+    })
+
+    await page.goto(url, { timeout: 30_000 })
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    await page.getByPlaceholder(/dashboard that visualizes/).fill('A two-item checklist')
+    await page.getByRole('button', { name: /^Build/ }).click()
+    const name = page.getByPlaceholder('My Awesome App')
+    const start = page.getByRole('button', { name: 'Start Building', exact: true })
+    const retry = page.getByRole('button', { name: 'Try Again', exact: true })
+    await name.fill('Quota Checklist')
+    await start.click()
+
+    const heading = page.getByRole('heading', { name: 'Kiro monthly usage limit reached', exact: true })
+    await heading.waitFor()
+    assert.equal(await heading.count(), 1)
+    await page.getByText(/after your Kiro allowance resets/).waitFor()
+    assert.doesNotMatch(await page.locator('body').innerText(), /-32603|request id|fixture-quota-id|the monthly usage limit has been reached|Kiro exited/i)
+    assert.equal(await retry.count(), 0)
+    await page.getByRole('button', { name: 'Back to project setup', exact: true }).click()
+    await name.waitFor()
+    assert.equal(await name.inputValue(), 'Quota Checklist')
+    assert.equal(builds, 1, 'Back must not submit another build')
+
+    await start.click()
+    await page.getByRole('heading', { name: 'Build Failed', exact: true }).waitFor()
+    await page.getByText(transient, { exact: true }).waitFor()
+    await retry.click()
+    await name.waitFor()
+    assert.equal(await name.inputValue(), 'Quota Checklist')
+    assert.equal(builds, 2, 'only the two explicit Start Building clicks submit')
   })
 
   await t.test('reference images: inline description replaces window.prompt and travels with the build', async subtest => {
@@ -1436,6 +1655,11 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     let routeRequests = 0
     let failRoutes = false
     const bulkSaves: { route: string }[][] = []
+    const retained: { route: string; filename: string }[] = []
+    let partialSave = false
+    const successfulLists: number[] = []
+    const failedLists: number[] = []
+    const zipCounts: number[] = []
     const exportSaves: string[] = []
     await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
       const path = new URL(route.request().url()).pathname
@@ -1451,7 +1675,26 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
       else if (path.endsWith('/start')) await json({ url: 'http://localhost:3300/shop' })
       else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
       else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
-      else if (path.endsWith('/screenshots/bulk')) { bulkSaves.push(route.request().postDataJSON().items as { route: string }[]); await json({ saved: 0 }) }
+      else if (path.endsWith('/screenshots/bulk')) {
+        const items = route.request().postDataJSON().items as { route: string }[]
+        bulkSaves.push(items)
+        // Re-capturing a route updates its thumbnail index but retains the old file for ZIP export.
+        const accepted = partialSave ? items.slice(0, -1) : items
+        const saved = accepted.map(({ route }, i) => ({ route, filename: `screenshot_manual_${retained.length + i + 1}.png` }))
+        retained.push(...saved)
+        await json({ status: 'saved', saved, failures: items.slice(accepted.length).map(({ route }) => ({ route, error: 'save failed' })) })
+      } else if (path.endsWith('/shop/screenshots')) {
+        if (partialSave) {
+          failedLists.push(retained.length)
+          await route.fulfill({ status: 503, json: { error: 'list unavailable' }, headers: cors })
+        } else {
+          successfulLists.push(retained.length)
+          await json({ screenshots: retained, count: retained.length, manualCount: retained.length })
+        }
+      } else if (path.endsWith('/shop/screenshots-zip')) {
+        zipCounts.push(retained.length)
+        await route.fulfill({ contentType: 'application/zip', headers: { ...cors, 'content-disposition': 'attachment; filename="shop-mockups.zip"' }, body: '' })
+      }
       else if (path.endsWith('/shop/architecture')) await json({ content: '# Shop Architecture\n\n## Overview\n\nA shop that sells things.\n\n```mermaid\ngraph TD\n  A[User] --> B[Shop]\n```\n\n| Part | Role |\n|---|---|\n| Cart | Holds items |\n' })
       else if (path.endsWith('/shop/exports')) {
         const { filename } = route.request().postDataJSON() as unknown as { filename: string }
@@ -1494,6 +1737,19 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     // PowerPoint gives it back. The project's Documentation is offered and on
     // by default, and ends up in the PDF — text, table and the rendered diagram.
     const dialog = page.getByRole('dialog')
+    const assertScreenshotExport = async (count: number) => {
+      assert.equal(retained.length, count, 'fixture confirmed retained files')
+      await page.getByTitle('Actions').click()
+      const menu = page.getByRole('button', { name: /^Export Screenshots/ })
+      const label = `Export Screenshots (${count})`
+      // Deck save and screenshot persistence can finish independently.
+      await menu.filter({ hasText: label }).waitFor({ timeout: 2000 }).catch(() => {})
+      assert.equal((await menu.innerText()).trim(), label, 'screenshot menu must count confirmed files')
+      const [download] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }), menu.click()])
+      assert.equal(download.suggestedFilename(), 'shop-mockups.zip')
+      assert.equal(zipCounts.at(-1), count)
+      await page.getByText(`✓ ${count} mockups exported as ZIP`, { exact: true }).waitFor({ timeout: 2000 })
+    }
     // Appearance starts at what the preview is showing.
     assert.equal(await dialog.getByRole('button', { name: 'Light', exact: true }).getAttribute('aria-pressed'), 'true')
     const notes = dialog.getByRole('checkbox', { name: /Speaker notes/ })
@@ -1517,6 +1773,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     assert.equal(await notes.isDisabled(), false)
     assert.equal(await notes.isChecked(), true)
     await page.keyboard.press('Escape')
+    await assertScreenshotExport(4) // Deck-only: no standalone capture or project reopen to refresh the badge.
     await page.evaluate(() => { const w = window as unknown as { __captured: string[][]; __themes: unknown[] }; w.__captured = []; w.__themes = [] })
     bulkSaves.length = 0
 
@@ -1530,6 +1787,28 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     assert.deepEqual(captured, [['/', '/orders', '/orders/ord-1', '/*']])
     assert.deepEqual(await page.evaluate(() => (window as unknown as { __themes: unknown[] }).__themes), ['light'], 'Capture all uses the preview scheme, not the dark project setting')
     assert.deepEqual(bulkSaves.map(items => items.map(i => i.route)), [['/', '/orders', '/orders/:id', '/*']])
+    await assertScreenshotExport(8)
+    await page.getByTitle('Actions').click()
+    await page.getByRole('button', { name: 'Capture all pages', exact: true }).click()
+    await page.getByText(/Captured 4\/4 pages · 1 dynamic route skipped/).nth(1).waitFor()
+    await assertScreenshotExport(12)
+
+    for (const [format, filename, count] of [
+      ['PowerPoint (.pptx)', 'shop.pptx', 16], ['PDF', 'shop.pdf', 19],
+    ] as const) {
+      partialSave = format === 'PDF' // Four captured, only three persisted on this last export.
+      await page.getByTitle('Actions').click()
+      await page.getByRole('button', { name: /Export deck/ }).click()
+      await dialog.getByRole('button', { name: format, exact: true }).click()
+      await exportButton.click()
+      await dialog.getByText(filename, { exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      await assertScreenshotExport(count)
+      partialSave = false
+    }
+    assert.deepEqual(zipCounts, [4, 8, 12, 16, 19])
+    for (const count of [4, 8, 12, 16]) assert.ok(successfulLists.includes(count), `list confirmed ${count} retained files`)
+    assert.deepEqual(failedLists, [19], 'only the final PDF refresh fails; its bulk response confirms three new files')
 
     // (3) When discovery fails, the dialog says so and offers a retry that
     //     recovers once the backend answers again.
@@ -1547,7 +1826,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.close()
   })
 
-  await t.test('exports: the ZIP export shows a building row, downloads on success, and surfaces the backend error', async subtest => {
+  await t.test('exports: the ZIP export shows a building row, reports download preparation, and surfaces the backend error', async subtest => {
     // Exports used an <a download> pointing at the API, which cannot show
     // progress or a non-2xx body, so a slow export "did nothing".
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } })
@@ -1606,22 +1885,26 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     const downloads = () => page.evaluate(() => (window as unknown as { __downloads: string[] }).__downloads)
 
     // Slow success: a building row is visible while the backend works, then
-    // the file downloads under the project's name and the row goes away.
+    // the renderer dispatches the download and removes the building row.
     const buildingRow = () => page.getByText('Export source code as ZIP…', { exact: true })
+    const prepared = page.getByText('Prepared shop.zip for download', { exact: true })
     await page.getByTitle('Actions').click()
     await page.getByRole('button', { name: 'Export source code as ZIP', exact: true }).click()
     await buildingRow().waitFor()
     assert.deepEqual(await downloads(), [])
+    assert.equal(await prepared.count(), 0)
     releaseZip()
-    await page.getByText(/Exported shop\.zip/).waitFor()
+    await prepared.waitFor()
     assert.deepEqual(await downloads(), ['shop.zip'])
     assert.equal(await buildingRow().count(), 0)
 
-    // Failure: the backend's message is shown; nothing is downloaded.
+    // Failure leaves only the previous prepared entry and download dispatch.
     zipMode = 'fail'
     await page.getByTitle('Actions').click()
     await page.getByRole('button', { name: 'Export source code as ZIP', exact: true }).click()
-    await page.getByText(/Failed to create ZIP: disk full/).waitFor()
+    await page.getByText('Export source code as ZIP failed: Failed to create ZIP: disk full', { exact: true }).waitFor()
+    assert.equal(await prepared.count(), 1)
+    assert.equal(await buildingRow().count(), 0)
     assert.deepEqual(await downloads(), ['shop.zip'])
 
     // Generate handoff bundle: ~2 minutes of SSE generation used to show
@@ -1719,7 +2002,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.getByTitle('Actions').click()
     await page.getByRole('button', { name: 'Export source code as ZIP', exact: true }).click()
     await chatPanel.waitFor()
-    await page.getByText(/Exported shop\.zip/).waitFor()
+    await page.getByText('Prepared shop.zip for download', { exact: true }).waitFor()
     assert.equal(await page.getByTitle('Actions').count(), 1)
 
     // A pasted screenshot is attached to the chat, so it shows a hidden chat too.
@@ -1744,7 +2027,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.close()
   })
 
-  await t.test('device menu: one control sets plain sizes and framed devices', async subtest => {
+  await t.test('device menu: one frame per device and full width to reset', async subtest => {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } })
     const errors: string[] = []
     subtest.after(async () => { if (!page.isClosed()) await page.close() })
@@ -1786,21 +2069,22 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     const full = await width()
     assert.ok(full > 800, `full width by default, got ${full}`)
 
-    await pick(/^Phone/)
-    assert.equal(await width(), 375)
-    assert.match(await menu.innerText(), /Phone/)
-    await pick(/^Tablet/)
-    assert.equal(await width(), 768)
+    await menu.click()
+    assert.deepEqual((await page.getByRole('option').allTextContents()), [
+      'Full width', 'Phone frame375 × 800', 'Tablet frame768 × 1024', 'Laptop frame1280 × 800',
+    ])
+    await page.keyboard.press('Escape')
+    for (const [label, w, h] of [['Phone frame', 375, 800], ['Tablet frame', 768, 1024], ['Laptop frame', 1280, 800]] as const) {
+      await pick(new RegExp(`^${label}`))
+      const box = await preview.boundingBox()
+      assert.deepEqual([box!.width, box!.height], [w, h])
+      assert.ok(await preview.evaluate((node: HTMLElement) => node.parentElement!.clientHeight >= node.clientHeight))
+      await page.getByText(`${label} — ${w}×${h}`, { exact: true }).waitFor()
+      assert.match(await menu.innerText(), new RegExp(label))
+    }
 
-    // A frame draws the bezel at its own size and replaces the plain size.
-    await pick(/^iPhone 15/)
-    assert.equal(await width(), 390)
-    await page.getByText(/iPhone 15 — 390×844/).waitFor()
-    assert.match(await menu.innerText(), /iPhone 15/)
-
-    // A size removes the frame again.
     await pick(/^Full width/)
-    assert.equal(await page.getByText(/iPhone 15 — 390×844/).count(), 0)
+    assert.equal(await page.getByText(/frame — \d+×\d+/).count(), 0)
     assert.equal(await width(), full)
     assert.deepEqual(errors, [])
     await page.close()

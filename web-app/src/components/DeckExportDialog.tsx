@@ -35,7 +35,7 @@ type Props = {
   /** Fetch a PNG (base64) of the flow map in the deck's scheme, or null when unavailable. */
   renderFlowPng?: (theme: 'light' | 'dark') => Promise<string | null>
   /** Called with the capture results so the caller can persist screenshots / surface errors. */
-  onCaptured: (results: CaptureResult[]) => void
+  onCaptured: (results: CaptureResult[]) => Promise<void>
   onLog: (type: 'complete' | 'error' | 'info', content: string) => void
   onClose: () => void
 }
@@ -110,9 +110,8 @@ export function DeckExportDialog({
       // Re-key by route path: a parameterised route was visited at its sample
       // URL, and the catch-all at '/*'; everything downstream wants the route.
       const results = remapCaptureResults(res.results, targets)
-      onCaptured(results)
-
       setPhase('building')
+      await onCaptured(results)
       const byRoute = new Map(results.map(r => [r.route, r]))
       const deckRoutes: DeckRoute[] = routes.map(r => {
         // remapCaptureResults re-keyed every result by route path, so this

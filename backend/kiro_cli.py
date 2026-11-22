@@ -28,7 +28,7 @@ from typing import Any
 from config import logger
 from global_agent_config import AgentConfigError, read_global_agents
 from kiro_parse import extract_json_object
-from platform_utils import USE_WSL, windows_to_wsl_path, get_kiro_bin
+from platform_utils import IS_WINDOWS, USE_WSL, windows_to_wsl_path, get_kiro_bin
 from project_agent import ensure_project_agent
 
 
@@ -455,12 +455,18 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
         # project after its consumer is gone, and always reap the child.
         if process is not None and process.poll() is None:
             try:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=3)
+                if IS_WINDOWS and USE_WSL:
+                    # Stop Windows interop children while their launcher still
+                    # exists; killing wsl.exe first can orphan an npm writer.
+                    from process_manager import kill_process_tree
+                    kill_process_tree(process)
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=3)
                 logger.info('run_kiro_stream: killed kiro-cli after early stream close')
             except (OSError, subprocess.SubprocessError) as exc:
                 logger.warning('run_kiro_stream: could not kill kiro-cli: %s', exc)

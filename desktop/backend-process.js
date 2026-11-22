@@ -82,7 +82,9 @@ function defaultShowErrorBox(title, content) {
  * @param {(pid: number, signal: string) => void} [options.killPid] process.kill
  * @param {(ms: number) => void} [options.sleepSync] synchronous delay
  * @param {Function} [options.httpGet] http.get
+ * @param {Function} [options.httpRequest] http.request
  * @param {Function} [options.setTimeoutFn] setTimeout
+ * @param {Function} [options.clearTimeoutFn] clearTimeout
  * @param {() => number} [options.now] Date.now
  * @param {(p: string) => boolean} [options.exists] fs.existsSync
  * @param {object} [options.baseEnv] process.env
@@ -107,7 +109,9 @@ function createBackendProcess(options = {}) {
     killPid = (pid, signal) => process.kill(pid, signal),
     sleepSync = sleepSyncDefault,
     httpGet = http.get,
+    httpRequest = http.request,
     setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
     now = Date.now,
     exists = fs.existsSync,
     baseEnv = process.env,
@@ -121,6 +125,7 @@ function createBackendProcess(options = {}) {
 
   let flaskProcess = null;
   let isQuitting = false;  // Track intentional shutdown to suppress false "crash" errors
+  let shutdownPromise = null;
 
   // Kill any orphaned processes on the Flask port
   function killOrphanedProcesses() {
@@ -150,8 +155,11 @@ function createBackendProcess(options = {}) {
         // macOS/Linux: use lsof to find processes, then signal them directly
         // (the PIDs are known, so no `kill` subprocess is needed).
         try {
-          const result = execFile('lsof', ['-ti', `:${port}`], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-          const pids = result.trim().split('\n').filter(p => p);
+          // Electron is a client of this port during shutdown, not the server.
+          const result = execFile('lsof', ['-nP', '-t', '-a', `-iTCP:${port}`, '-sTCP:LISTEN'], {
+            encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          const pids = result.trim().split('\n').filter(p => /^\d+$/.test(p) && Number(p) > 1 && Number(p) !== process.pid);
 
           for (const pid of pids) {
             logger.info(`Killing orphaned process PID ${pid} on port ${port}`);
@@ -431,6 +439,57 @@ function createBackendProcess(options = {}) {
     killOrphanedProcesses();
   }
 
+  function requestProjectCleanup() {
+    return new Promise((resolve) => {
+      let settled = false;
+      let request;
+      const finish = (success) => {
+        if (settled) return;
+        settled = true;
+        clearTimeoutFn(timer);
+        if (!success) request?.destroy();
+        resolve(success);
+      };
+      // An absolute deadline also covers a response that sends data forever.
+      const timer = setTimeoutFn(() => finish(false), 15000);
+      try {
+        request = httpRequest({
+          hostname: '127.0.0.1',
+          port,
+          path: '/api/projects/stop-all',
+          method: 'POST',
+          headers: { [tokenHeader]: token, 'Content-Length': '0' },
+        }, (response) => {
+          response.on('end', () => finish(response.statusCode === 200));
+          response.on('error', () => finish(false));
+          response.on('aborted', () => finish(false));
+          response.resume();
+        });
+        request.on('error', () => finish(false));
+        request.end();
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
+    isQuitting = true;
+    shutdownPromise = (async () => {
+      if (!flaskProcess) return;
+      try {
+        if (!await requestProjectCleanup()) {
+          logger.warn('Backend cleanup did not complete; using process cleanup fallback');
+        }
+      } finally {
+        killAllProjectDevServers();
+        killFlaskProcess();
+      }
+    })();
+    return shutdownPromise;
+  }
+
   return {
     port,
     token,
@@ -439,7 +498,23 @@ function createBackendProcess(options = {}) {
     killFlaskProcess,
     killOrphanedProcesses,
     startFlask,
+    shutdown,
     waitForFlask,
+  };
+}
+
+function createQuitHandler(shutdown, quit) {
+  let pending = false;
+  let finished = false;
+  return (event) => {
+    if (finished) return;
+    event.preventDefault();
+    if (pending) return;
+    pending = true;
+    Promise.resolve().then(shutdown).finally(() => {
+      finished = true;
+      quit();
+    }).catch(() => {});
   };
 }
 
@@ -472,5 +547,6 @@ module.exports = {
   FLASK_API_TOKEN_HEADER,
   FLASK_PORT,
   createBackendProcess,
+  createQuitHandler,
   listeningPidsOnPort,
 };

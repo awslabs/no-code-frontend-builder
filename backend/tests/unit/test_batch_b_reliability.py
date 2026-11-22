@@ -6,7 +6,11 @@ early stream-close cleanup, and .env variant exclusion."""
 
 import sys
 import time
+from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 import kiro_cli
 from kiro_integration import parse_kiro_output, run_kiro_stream
@@ -38,6 +42,41 @@ class TestNoiseFilterAnchoring:
 
 
 class TestRunKiroStreamLifecycle:
+    @pytest.mark.parametrize(
+        ('cancel', 'tree_stops_launcher', 'expected'),
+        [(True, True, ['tree']), (True, False, ['tree', 'terminate']), (False, False, [])],
+    )
+    def test_windows_wsl_tree_is_stopped_before_launcher(self, monkeypatch, tmp_path,
+                                                         cancel, tree_stops_launcher, expected):
+        import process_manager
+
+        events = []
+        proc = Mock(stdout=StringIO('working\n'), returncode=None)
+        proc.poll.side_effect = lambda: proc.returncode
+        proc.wait.side_effect = lambda **_: setattr(proc, 'returncode', 0)
+        proc.terminate.side_effect = lambda: events.append('terminate')
+
+        def stop_tree(owned):
+            assert owned is proc and owned.poll() is None
+            events.append('tree')
+            if tree_stops_launcher:
+                proc.returncode = -1
+
+        monkeypatch.setattr(kiro_cli, 'IS_WINDOWS', True)
+        monkeypatch.setattr(kiro_cli, 'USE_WSL', True)
+        monkeypatch.setattr(kiro_cli, '_kiro_default_agent_name', lambda: '')
+        monkeypatch.setattr(kiro_cli, 'ensure_project_agent', lambda *a, **kw: None)
+        monkeypatch.setattr(kiro_cli, 'build_kiro_command', lambda *a, **kw: (['wsl.exe'], False))
+        monkeypatch.setattr(kiro_cli.subprocess, 'Popen', lambda *a, **kw: proc)
+        monkeypatch.setattr(process_manager, 'kill_process_tree', stop_tree)
+        gen = run_kiro_stream('prompt', str(tmp_path))
+        assert next(gen) == 'working'
+        if cancel:
+            gen.close()
+        else:
+            assert list(gen) == []
+        assert events == expected
+
     def test_exit_info_reports_nonzero_code(self, monkeypatch, tmp_path):
         monkeypatch.setattr(kiro_cli, 'build_kiro_command',
                             lambda args, cwd=None: ([sys.executable, '-c', 'print("hi"); raise SystemExit(3)'], None))

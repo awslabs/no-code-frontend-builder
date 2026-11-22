@@ -25,6 +25,7 @@ from pathlib import Path
 
 from config import logger
 from errors import InvalidRequest, NotFound
+from platform_utils import IS_WINDOWS
 from project_files import SELF_IGNORE, is_app_internal_file, iter_project_dirs_and_files, iter_project_files, project_fingerprint, should_exclude, resolve_project_path
 from settings_service import load_project_metadata, update_project_metadata
 from validation import validate_unlinked_project_path
@@ -32,6 +33,7 @@ from sse import sse_event
 
 
 _SNAPSHOT_TIMESTAMP_RE = re.compile(r'^\d{8}_\d{6}(?:_\d{6})?$')
+_SNAPSHOT_RENAME_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
 
 VERSION_KINDS = ('build', 'edit', 'failed', 'rewind', 'data', 'external')
 
@@ -176,6 +178,19 @@ def _copy_project(src_root: Path, dest_root: Path) -> None:
         shutil.copy2(abs_path, target)
 
 
+def _publish_snapshot(stage_dir: Path, snapshot_dir: Path) -> None:
+    """Allow short-lived Windows file handles to close before publication."""
+    for attempt in range(len(_SNAPSHOT_RENAME_DELAYS) + 1):
+        try:
+            stage_dir.rename(snapshot_dir)
+            return
+        except OSError as exc:
+            if (not IS_WINDOWS or getattr(exc, 'winerror', None) not in (5, 32, 33)
+                    or attempt == len(_SNAPSHOT_RENAME_DELAYS)):
+                raise
+            time.sleep(_SNAPSHOT_RENAME_DELAYS[attempt])
+
+
 def _clear_project_files(project_path: Path) -> None:
     """Remove every included file (and now-empty dirs) so a restore is exact."""
     dirs: list[Path] = []
@@ -249,7 +264,7 @@ def create_version(project_path: Path, message: str, kind: str = 'edit', *,
             'fingerprint': fingerprint,
         }
         (stage_dir / 'metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-        stage_dir.rename(snapshot_dir)
+        _publish_snapshot(stage_dir, snapshot_dir)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise

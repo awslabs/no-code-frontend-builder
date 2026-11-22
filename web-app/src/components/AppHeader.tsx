@@ -3,28 +3,18 @@
 
 import { Loader2, ArrowLeft, Monitor, Tablet, Smartphone, RefreshCw, ExternalLink, Settings2, Sun, Moon, Laptop, SunMoon, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import type { BuilderTheme } from '@/lib/builderTheme'
+import { previewFrames, type DeviceFrame } from '@/lib/previewFrames'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 
 type AppView = 'home' | 'building' | 'importing'
 type BuildPhase = 'naming' | 'setup' | 'starting' | 'building' | 'ready' | 'error'
-type Viewport = 'desktop' | 'tablet' | 'mobile'
-type DeviceFrame = 'none' | 'iphone15' | 'galaxy-s24' | 'macbook'
-
-// The header's one Device menu. Sizes narrow the preview to a width; frames
-// draw a device bezel at a fixed size. Each option sets the same two values
-// (viewport, deviceFrame) the preview already reads, so a size clears the
-// frame and a frame overrides the size.
-type DeviceOption = { value: string; label: string; size: string; Icon: typeof Smartphone }
-const SIZE_OPTIONS: (DeviceOption & { viewport: Viewport })[] = [
-  { value: 'desktop', viewport: 'desktop', label: 'Full width', size: 'window width', Icon: Monitor },
-  { value: 'tablet', viewport: 'tablet', label: 'Tablet', size: '768 wide', Icon: Tablet },
-  { value: 'mobile', viewport: 'mobile', label: 'Phone', size: '375 wide', Icon: Smartphone },
-]
-const FRAME_OPTIONS: (DeviceOption & { frame: Exclude<DeviceFrame, 'none'> })[] = [
-  { value: 'iphone15', frame: 'iphone15', label: 'iPhone 15', size: '390 × 844', Icon: Smartphone },
-  { value: 'galaxy-s24', frame: 'galaxy-s24', label: 'Galaxy S24', size: '360 × 780', Icon: Smartphone },
-  { value: 'macbook', frame: 'macbook', label: 'MacBook', size: '1440 × 900', Icon: Laptop },
+const frameIcons = { phone: Smartphone, tablet: Tablet, laptop: Laptop }
+const deviceOptions = [
+  { value: 'none' as const, label: 'Full width', size: '', Icon: Monitor },
+  ...previewFrames.map(({ frame, label, width, height }) => ({
+    value: frame, label, size: `${width} × ${height}`, Icon: frameIcons[frame],
+  })),
 ]
 
 interface AppHeaderProps {
@@ -35,9 +25,6 @@ interface AppHeaderProps {
   // Navigation
   goHome: () => void
   goingHome: boolean
-  // Viewport (building view)
-  viewport: Viewport
-  setViewport: (v: Viewport) => void
   // Device frame
   deviceFrame: DeviceFrame
   setDeviceFrame: (d: DeviceFrame) => void
@@ -70,8 +57,6 @@ export function AppHeader({
   isMac,
   goHome,
   goingHome,
-  viewport,
-  setViewport,
   deviceFrame,
   setDeviceFrame,
   refreshPreview,
@@ -88,6 +73,7 @@ export function AppHeader({
   iconSrc,
 }: AppHeaderProps) {
   const isBuilding = appView === 'building'
+  const shown = deviceOptions.find(o => o.value === deviceFrame) ?? deviceOptions[0]
 
   return (
     <div className="flex-shrink-0">
@@ -145,55 +131,34 @@ export function AppHeader({
                   </TooltipContent>
                 </Tooltip>
               )}
-              {(() => {
-                const current = deviceFrame !== 'none'
-                  ? FRAME_OPTIONS.find(o => o.frame === deviceFrame)
-                  : SIZE_OPTIONS.find(o => o.viewport === viewport)
-                const shown = current ?? SIZE_OPTIONS[0]
-                const choose = (value: string) => {
-                  const size = SIZE_OPTIONS.find(o => o.value === value)
-                  if (size) { setViewport(size.viewport); setDeviceFrame('none'); return }
-                  const frame = FRAME_OPTIONS.find(o => o.value === value)
-                  if (frame) setDeviceFrame(frame.frame)
-                }
-                const item = (o: DeviceOption) => (
-                  <SelectItem key={o.value} value={o.value}>
-                    <span className="inline-flex items-center gap-2">
-                      <o.Icon className="w-3.5 h-3.5 text-fg-50" />
-                      <span>{o.label}</span>
-                      <span className="text-fg-40 text-[11px]">{o.size}</span>
+              <Select value={deviceFrame} onValueChange={value => {
+                const option = deviceOptions.find(o => o.value === value)
+                if (option) setDeviceFrame(option.value)
+              }}>
+                <SelectTrigger
+                  aria-label="Device"
+                  title="Choose a preview frame or return to full width"
+                  className={`h-7 w-auto gap-1.5 rounded-lg border-0 px-2 text-xs focus:ring-0 transition-all duration-200 ${deviceFrame !== 'none' ? 'bg-violet-500/10 text-violet-300' : 'bg-transparent text-fg-40 hover:text-fg-70 hover:bg-surface-2'}`}
+                >
+                  <SelectValue>
+                    <span className="inline-flex items-center gap-1.5">
+                      <shown.Icon className="w-3.5 h-3.5" />
+                      <span>{deviceFrame === 'none' ? 'Device' : shown.label}</span>
                     </span>
-                  </SelectItem>
-                )
-                const changed = shown.value !== 'desktop'
-                return (
-                  <Select value={shown.value} onValueChange={choose}>
-                    <SelectTrigger
-                      aria-label="Device"
-                      title="Preview at a device size, with or without a device frame"
-                      className={`h-7 w-auto gap-1.5 rounded-lg border-0 px-2 text-xs focus:ring-0 transition-all duration-200 ${changed ? 'bg-violet-500/10 text-violet-300' : 'bg-transparent text-fg-40 hover:text-fg-70 hover:bg-surface-2'}`}
-                    >
-                      <SelectValue>
-                        <span className="inline-flex items-center gap-1.5">
-                          <shown.Icon className="w-3.5 h-3.5" />
-                          <span>{changed ? shown.label : 'Device'}</span>
-                        </span>
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent position="popper" className="bg-elevated border-line-2 rounded-lg min-w-[220px]">
-                      <SelectGroup>
-                        <SelectLabel className="text-fg-40 text-[11px]">Size</SelectLabel>
-                        {SIZE_OPTIONS.map(item)}
-                      </SelectGroup>
-                      <SelectSeparator />
-                      <SelectGroup>
-                        <SelectLabel className="text-fg-40 text-[11px]">With device frame</SelectLabel>
-                        {FRAME_OPTIONS.map(item)}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                )
-              })()}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent position="popper" className="bg-elevated border-line-2 rounded-lg min-w-[220px]">
+                  {deviceOptions.map(o => (
+                    <SelectItem key={o.value} value={o.value}>
+                      <span className="inline-flex items-center gap-2">
+                        <o.Icon className="w-3.5 h-3.5 text-fg-50" />
+                        <span>{o.label}</span>
+                        {o.size && <span className="text-fg-40 text-[11px]">{o.size}</span>}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <button onClick={openInBrowser} className="p-1.5 rounded-lg text-fg-40 hover:text-blue-400 hover:bg-blue-500/10 transition-all duration-200">

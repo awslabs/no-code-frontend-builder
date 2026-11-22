@@ -68,6 +68,8 @@ export function applyFrameHeaders(headers) {
 }
 
 export default function ncfbInspector() {
+  let historyDirectory
+
   return {
     name: 'ncfb-inspector',
     apply: 'serve',
@@ -80,6 +82,23 @@ export default function ncfbInspector() {
       userConfig.server ??= {}
       userConfig.server.headers ??= {}
       applyFrameHeaders(userConfig.server.headers)
+      if (userConfig.server.watch === null) return
+      const watch = (userConfig.server.watch ??= {})
+      const ignored = watch.ignored
+      watch.ignored = [
+        ...(Array.isArray(ignored) ? ignored : ignored === undefined ? [] : [ignored]),
+        (file) => {
+          const normalized = path.posix.normalize(file.replace(/\\/g, '/'))
+          return historyDirectory !== undefined &&
+            (normalized === historyDirectory || normalized.startsWith(`${historyDirectory}/`))
+        },
+      ]
+    },
+
+    configResolved(config) {
+      // A history preview lives inside an ancestor's .history; only ignore
+      // the resolved root's own history so that preview's sources stay watched.
+      historyDirectory = path.posix.join(config.root.replace(/\\/g, '/'), '.history')
     },
 
     transformIndexHtml() {

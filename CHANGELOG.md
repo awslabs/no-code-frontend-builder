@@ -32,6 +32,10 @@ Initial public release.
 
 ### Fixed
 
+- Quitting on macOS no longer mistakes the app's own backend connection for an orphaned server and terminates the app before shutdown finishes.
+- Export Screenshots now counts captures saved by PowerPoint and PDF exports.
+  Previously, the menu and export message could show fewer files than the ZIP contained.
+- Exported screen-flow diagrams keep return arrows and their labels within the image.
 - Windows packages retain npm and its dependencies from the bundled Node.js
   runtime. The packaging tool previously omitted the runtime's top-level
   `node_modules` directory, leaving npm's launchers without their code.

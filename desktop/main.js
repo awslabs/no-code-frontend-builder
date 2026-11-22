@@ -7,7 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
 const { getNodePath, getNpmPath, getPythonPath } = require('./runtime-paths');
-const { createBackendProcess } = require('./backend-process');
+const { createBackendProcess, createQuitHandler } = require('./backend-process');
 const { registerIpcHandlers } = require('./ipc-handlers');
 const { readBuilderThemePreference, resolveBuilderTheme, backgroundColorFor } = require('./builder-theme');
 const { createLogger } = require('./logger');
@@ -310,68 +310,6 @@ function checkWslInstalled() {
     return false;
   }
 }
-
-// Set a recommended default model when none is configured — never overriding
-// a model the user has chosen (any model kiro-cli supports). Users change
-// models via: kiro-cli settings chat.defaultModel "<model>"
-//
-// Platform split: on Mac, kiro-cli reads ~/.kiro/settings/cli.json directly.
-// On Windows, kiro-cli lives inside WSL and reads the LINUX-side config, so
-// writing %USERPROFILE%\.kiro\... would be a no-op; the check-and-set must
-// run inside WSL instead — fire-and-forget, because booting the WSL VM
-// synchronously (15-30s cold start) must never block launch (see the wizard
-// note near runWindowsSetupWizard's return).
-function checkAndOfferModelSetup() {
-  const RECOMMENDED_MODEL = 'claude-opus-4.8';
-
-  if (isWindows) {
-    // `kiro-cli settings <key>` exits 0 when the key is set, non-zero when
-    // unset — so `||` applies the default only when nothing is configured.
-    // Login shell (-l) so the user's PATH resolves kiro-cli. If kiro-cli
-    // isn't installed yet, both commands fail silently and a later launch
-    // applies the default once it exists.
-    const script =
-      `kiro-cli settings chat.defaultModel >/dev/null 2>&1 || ` +
-      `kiro-cli settings chat.defaultModel ${RECOMMENDED_MODEL} >/dev/null 2>&1`;
-    try {
-      const child = spawn('wsl.exe', ['bash', '-lc', script], {
-        detached: true,
-        stdio: 'ignore'
-      });
-      child.on('error', () => {}); // WSL absent — point-of-use gates handle it
-      child.unref();
-    } catch {}
-    return;
-  }
-
-  const kiroSettingsDir = path.join(process.env.HOME, '.kiro', 'settings');
-  const cliConfigPath = path.join(kiroSettingsDir, 'cli.json');
-
-  // Read current config
-  let config = {};
-  try {
-    if (fs.existsSync(cliConfigPath)) {
-      config = JSON.parse(fs.readFileSync(cliConfigPath, 'utf8'));
-    }
-  } catch {}
-
-  if (config['chat.defaultModel']) {
-    return; // User already has a model preference — never override it
-  }
-
-  // No model configured — set the recommended default
-  try {
-    fs.mkdirSync(kiroSettingsDir, { recursive: true });
-    config['chat.defaultModel'] = RECOMMENDED_MODEL;
-    fs.writeFileSync(cliConfigPath, JSON.stringify(config, null, 2));
-    log.info('Set default model to', RECOMMENDED_MODEL);
-  } catch (err) {
-    // Recoverable: kiro-cli falls back to its own default model.
-    log.warn('Failed to set model:', err);
-  }
-}
-
-
 
 // Set up environment with bundled tools
 function setupEnvironment() {
@@ -731,9 +669,6 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Check if this is first launch and offer to set recommended model
-  checkAndOfferModelSetup();
-
   // Kill any orphaned Flask processes from previous runs
   backend.killOrphanedProcesses();
 
@@ -760,8 +695,6 @@ app.on('window-all-closed', () => {
   // mainWindow BEFORE this event fires, which used to make this a no-op and
   // leave Flask + project dev servers running headless after window close.
   if (!mainWindowCreated) return;
-  backend.killAllProjectDevServers();
-  backend.killFlaskProcess();
   app.quit();
 });
 
@@ -771,9 +704,9 @@ app.on('activate', () => {
   }
 });
 
-app.on('before-quit', () => {
+const finishQuit = createQuitHandler(() => backend.shutdown(), () => app.quit());
+app.on('before-quit', (event) => {
   if (!hasInstanceLock) return;
-  backend.killAllProjectDevServers();
-  backend.killFlaskProcess();
+  finishQuit(event);
 });
 

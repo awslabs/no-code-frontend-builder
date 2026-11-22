@@ -12,6 +12,7 @@ const {
   FLASK_API_TOKEN_HEADER,
   FLASK_PORT,
   createBackendProcess,
+  createQuitHandler,
 } = require('../backend-process.js');
 
 // ---------------------------------------------------------------------------
@@ -290,8 +291,9 @@ describe('waitForFlask', () => {
 // ---------------------------------------------------------------------------
 
 describe('killOrphanedProcesses', () => {
-  it('POSIX: asks lsof for the port and signals each PID SIGTERM, waits, then SIGKILL', () => {
-    const { calls: execCalls, execFile } = execFileRecorder({ lsof: '123\n456\n' });
+  it('POSIX: selects only TCP listeners, never signalling Electron itself', () => {
+    const first = process.pid + 1, second = process.pid + 2;
+    const { calls: execCalls, execFile } = execFileRecorder({ lsof: `${first}\n${process.pid}\n${second}\n` });
     const { calls: kills, killPid } = killRecorder();
     const sleeps = [];
     const backend = make({
@@ -300,11 +302,11 @@ describe('killOrphanedProcesses', () => {
 
     backend.killOrphanedProcesses();
 
-    assert.deepEqual(execCalls[0].args, ['-ti', ':5050']);
+    assert.deepEqual(execCalls[0].args, ['-nP', '-t', '-a', '-iTCP:5050', '-sTCP:LISTEN']);
     assert.equal(execCalls[0].cmd, 'lsof');
     assert.deepEqual(kills, [
-      [123, 'SIGTERM'], [123, 'SIGKILL'],
-      [456, 'SIGTERM'], [456, 'SIGKILL'],
+      [first, 'SIGTERM'], [first, 'SIGKILL'],
+      [second, 'SIGTERM'], [second, 'SIGKILL'],
     ]);
     assert.deepEqual(sleeps, [500, 500], 'grace period between SIGTERM and SIGKILL');
   });
@@ -492,6 +494,135 @@ describe('killAllProjectDevServers', () => {
     assert.match(script, /OrdinalIgnoreCase/);
     assert.match(script, /Stop-Process -Id \$_\.ProcessId -Force/);
     assert.ok(calls[0].opts.timeout > 0, 'a hung PowerShell cannot stall quitting');
+  });
+});
+
+describe('graceful shutdown', () => {
+  function setup({ failure } = {}) {
+    const events = [];
+    const child = fakeChild();
+    const timers = [];
+    const requests = [];
+    const responses = [];
+    const backend = make({
+      platform: 'win32',
+      token: 'private-test-token',
+      spawnProcess: () => child,
+      httpRequest: (options, callback) => {
+        if (failure === 'throw') throw new Error('private-test-token');
+        const request = new EventEmitter();
+        request.destroy = () => { events.push('destroy'); };
+        request.end = () => {
+          events.push('request');
+          if (failure === 'connection') request.emit('error', new Error('private-test-token'));
+        };
+        requests.push(options);
+        responses.push((status = 200, event = 'end') => {
+          const response = new EventEmitter();
+          response.statusCode = status;
+          response.resume = () => {};
+          callback(response);
+          response.emit(event);
+        });
+        return request;
+      },
+      setTimeoutFn: (fn, ms) => {
+        const timer = { fn, ms };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeoutFn: (timer) => { timer.cleared = true; },
+      execFile: (command) => { events.push(command); return ''; },
+      logger: recordingLogger(),
+    });
+    backend.startFlask();
+    return { backend, events, timers, requests, responses, child };
+  }
+
+  it('awaits authenticated loopback cleanup before force-killing processes', async () => {
+    const { backend, events, requests, responses, timers } = setup();
+    const completion = backend.shutdown();
+    assert.deepEqual(events, ['request']);
+    assert.deepEqual(requests[0], {
+      hostname: '127.0.0.1', port: 5050, path: '/api/projects/stop-all', method: 'POST',
+      headers: { 'X-No-Code-Frontend-Builder-Token': 'private-test-token', 'Content-Length': '0' },
+    });
+    responses[0]();
+    await completion;
+    assert.deepEqual(events, ['request', 'powershell.exe', 'taskkill', 'netstat']);
+    assert.equal(timers[0].cleared, true);
+  });
+
+  it('coalesces concurrent and subsequent shutdown calls', async () => {
+    const { backend, requests, responses, events } = setup();
+    const first = backend.shutdown();
+    assert.equal(backend.shutdown(), first);
+    responses[0]();
+    await first;
+    assert.equal(backend.shutdown(), first);
+    assert.equal(requests.length, 1);
+    assert.equal(events.filter((value) => value === 'taskkill').length, 1);
+  });
+
+  for (const failure of ['throw', 'connection', 'http', 'aborted', 'response-error', 'timeout']) {
+    it(`falls back without hanging on ${failure}`, async () => {
+      const { backend, timers, responses, events } = setup({ failure });
+      const completion = backend.shutdown();
+      if (failure === 'http') responses[0](500);
+      if (failure === 'aborted') responses[0](200, 'aborted');
+      if (failure === 'response-error') responses[0](200, 'error');
+      if (failure === 'timeout') {
+        assert.equal(timers[0].ms, 15000);
+        timers[0].fn();
+        responses[0]();
+      }
+      await completion;
+      assert.ok(events.includes('powershell.exe'));
+      assert.equal(events.filter((value) => value === 'taskkill').length, 1);
+      assert.equal(timers[0].cleared, true);
+    });
+  }
+
+  it('does not contact or kill another backend when none was started', async () => {
+    const backend = make({
+      httpRequest: () => assert.fail('must not contact an unowned backend'),
+      execFile: () => assert.fail('must not kill unowned processes'),
+    });
+    await backend.shutdown();
+  });
+});
+
+describe('quit coordination', () => {
+  it('prevents exit until cleanup finishes, then permits the final quit', async () => {
+    let resolve;
+    let shutdowns = 0;
+    let quits = 0;
+    let prevented = 0;
+    const event = { preventDefault: () => { prevented += 1; } };
+    const handler = createQuitHandler(() => {
+      shutdowns += 1;
+      return new Promise((done) => { resolve = done; });
+    }, () => { quits += 1; });
+    handler(event);
+    handler(event);
+    await Promise.resolve();
+    assert.equal(shutdowns, 1);
+    assert.equal(prevented, 2);
+    assert.equal(quits, 0);
+    resolve();
+    await new Promise((done) => setImmediate(done));
+    assert.equal(quits, 1);
+    handler(event);
+    assert.equal(prevented, 2);
+    assert.equal(shutdowns, 1);
+  });
+
+  it('still quits once if cleanup unexpectedly rejects', async () => {
+    let quits = 0;
+    const handler = createQuitHandler(() => Promise.reject(new Error('failed')), () => { quits += 1; });
+    handler({ preventDefault: () => {} });
+    await new Promise((done) => setImmediate(done));
+    assert.equal(quits, 1);
   });
 });
 

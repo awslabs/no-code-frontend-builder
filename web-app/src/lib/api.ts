@@ -177,7 +177,7 @@ const jsonInit = (method: string, body: unknown, signal?: AbortSignal): RequestI
 // optional here; `error` appears wherever a site reads it.
 // ---------------------------------------------------------------------------
 
-export type ProjectSummary = { id: string; name: string; port?: number; mtime?: number }
+export type ProjectSummary = { id: string; name: string; port?: number; mtime?: number; status?: string }
 
 export type StartProjectResponse = ErrorBody & { url?: string; type?: string }
 
@@ -386,7 +386,7 @@ export const api = {
       requestJson<ScreenshotsResponse>(apiUrl, `/projects/${projectId}/screenshots`),
     save: (apiUrl: string, projectId: string, body: { image: string; description: string; source: string; annotates?: string }) =>
       requestJson<SaveScreenshotResponse>(apiUrl, `/projects/${projectId}/screenshot`, jsonInit('POST', body)),
-    /** Callers read the body only on failure. */
+    /** The bulk result identifies the files that were actually saved. */
     saveBulk: (apiUrl: string, projectId: string, items: { route: string; image: string }[]) =>
       apiFetch(apiUrl, `/projects/${projectId}/screenshots/bulk`, jsonInit('POST', { items })),
     /** The stored image file itself (a binary body, not JSON). */

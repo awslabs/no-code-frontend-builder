@@ -8,8 +8,6 @@ export type BuildMode = 'freeflow' | 'spec' | 'backwards'
 export type Message = { role: 'user' | 'assistant'; content: string }
 export type AppView = 'home' | 'building' | 'importing'
 export type BuildPhase = 'naming' | 'setup' | 'starting' | 'building' | 'ready' | 'error'
-export type Viewport = 'desktop' | 'tablet' | 'mobile'
-export type DeviceFrame = 'none' | 'iphone15' | 'galaxy-s24' | 'macbook'
 export type VersionKind = 'build' | 'edit' | 'failed' | 'rewind' | 'data' | 'external'
 export type Version = {
   timestamp: string

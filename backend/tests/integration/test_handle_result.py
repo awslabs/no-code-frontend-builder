@@ -139,8 +139,9 @@ class TestRouteCompleteness:
                       if r.rule != '/static/<path:filename>']
         # 68 after mock-props was removed, +1 for GET design-critique (the
         # saved review; POST on the same path runs a new one), +1 for the
-        # debug-mode log download, -1 for the removed standalone HTML export.
-        assert len(registered) == 69
+        # debug-mode log download, -1 for the removed standalone HTML export,
+        # +1 for authenticated desktop shutdown cleanup.
+        assert len(registered) == 70
 
     def test_mock_props_route_is_gone(self, client):
         # The builder's Components panel no longer previews with generated

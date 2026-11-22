@@ -21,6 +21,9 @@ export const NODE_H = 170
 export const THUMB_H = 124
 const COL_GAP = 120
 const ROW_GAP = 40
+const SVG_PAD = 40
+const SVG_TITLE_H = 48
+const RETURN_BEND = 60
 
 export type LayoutNode = FlowRoute & { x: number; y: number; depth: number }
 export type Layout = { nodes: LayoutNode[]; edges: FlowEdge[]; width: number; height: number }
@@ -70,10 +73,9 @@ const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
  * `thumbs` maps route path → data URL.
  */
 export function flowToSvg(layout: Layout, thumbs: Record<string, string>, opts: { dark?: boolean; title?: string } = {}): string {
-  const pad = 40
-  const titleH = opts.title ? 48 : 0
-  const W = layout.width + pad * 2
-  const H = layout.height + pad * 2 + titleH
+  const pad = SVG_PAD
+  const titleH = opts.title ? SVG_TITLE_H : 0
+  const { width: W, height: H } = svgSize(layout, !!opts.title)
   const bg = opts.dark ? '#0f172a' : '#ffffff'
   const fg = opts.dark ? '#f8fafc' : '#0f172a'
   const muted = opts.dark ? '#94a3b8' : '#64748b'
@@ -92,12 +94,12 @@ export function flowToSvg(layout: Layout, thumbs: Record<string, string>, opts: 
     const x2 = pad + b.x, y2 = oy + b.y + NODE_H / 2
     const backwards = x2 <= x1
     const d = backwards
-      ? `M ${x1 - NODE_W} ${y1 + NODE_H / 2} C ${x1 - NODE_W} ${y1 + NODE_H / 2 + 60}, ${x2 + NODE_W} ${y2 + NODE_H / 2 + 60}, ${x2 + NODE_W} ${y2 + NODE_H / 2}`
+      ? `M ${x1 - NODE_W} ${y1 + NODE_H / 2} C ${x1 - NODE_W} ${y1 + NODE_H / 2 + RETURN_BEND}, ${x2 + NODE_W} ${y2 + NODE_H / 2 + RETURN_BEND}, ${x2 + NODE_W} ${y2 + NODE_H / 2}`
       : `M ${x1} ${y1} C ${x1 + COL_GAP / 2} ${y1}, ${x2 - COL_GAP / 2} ${y2}, ${x2} ${y2}`
     parts.push(`<path d="${d}" fill="none" stroke="${accent}" stroke-width="2" opacity="0.8" marker-end="url(#arrow)"/>`)
     if (e.label) {
-      const mx = backwards ? (x1 + x2) / 2 : (x1 + x2) / 2
-      const my = backwards ? y1 + NODE_H / 2 + 52 : (y1 + y2) / 2 - 8
+      const mx = (x1 + x2) / 2
+      const my = (y1 + y2) / 2 + (backwards ? NODE_H / 2 + RETURN_BEND : -8)
       parts.push(`<text x="${mx}" y="${my}" font-size="11" fill="${muted}" text-anchor="middle" font-family="-apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">${esc(e.label.slice(0, 28))}</text>`)
     }
   }
@@ -117,13 +119,20 @@ export function flowToSvg(layout: Layout, thumbs: Record<string, string>, opts: 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${parts.join('')}</svg>`
 }
 
-export function svgToHtml(svg: string, width: number, height: number): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:transparent}svg{display:block}</style></head><body style="width:${width}px;height:${height}px">${svg}</body></html>`
+export function svgToHtml(svg: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;width:100%;height:100%;background:transparent}body>svg{display:block;width:100%;height:100%}</style></head><body>${svg}</body></html>`
 }
 
 /** Pixel size of the SVG produced by flowToSvg for a layout. */
 export function svgSize(layout: Layout, withTitle: boolean) {
-  return { width: layout.width + 80, height: layout.height + 80 + (withTitle ? 48 : 0) }
+  const byPath = new Map(layout.nodes.map(n => [n.path, n]))
+  let bottom = layout.height
+  for (const e of layout.edges) {
+    const a = byPath.get(e.from)!, b = byPath.get(e.to)!
+    // A return curve and its label can extend below the last row of cards.
+    if (b.x <= a.x + NODE_W) bottom = Math.max(bottom, Math.max(a.y, b.y) + NODE_H + RETURN_BEND)
+  }
+  return { width: layout.width + 2 * SVG_PAD, height: bottom + 2 * SVG_PAD + (withTitle ? SVG_TITLE_H : 0) }
 }
 
 async function toDataUrl(apiUrl: string, projectId: string, file: string): Promise<string | null> {
@@ -151,6 +160,6 @@ export async function renderFlowMapPng(apiUrl: string, projectId: string, map: N
   }))
   const svg = flowToSvg(layout, thumbs, { dark: theme === 'dark', title })
   const { width, height } = svgSize(layout, !!title)
-  const res = await bridge.renderImage(svgToHtml(svg, width, height), { width: Math.min(8000, width), height: Math.min(8000, height) })
+  const res = await bridge.renderImage(svgToHtml(svg), { width: Math.min(8000, width), height: Math.min(8000, height) })
   return res.success && res.data ? res.data : null
 }

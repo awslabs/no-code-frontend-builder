@@ -50,6 +50,97 @@ def test_failed_cut_leaves_no_half_version(project, monkeypatch):
     assert leftovers == [], leftovers
 
 
+@pytest.mark.parametrize('winerror', [5, 32, 33])
+def test_windows_snapshot_publication_retries_without_recopying(project, monkeypatch, winerror):
+    real_rename = Path.rename
+    real_copy = svc._copy_project
+    publications = []
+    copies = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(svc, 'IS_WINDOWS', True)
+    monkeypatch.setattr(svc.time, 'sleep', sleeps.append)
+
+    def tracked_copy(source, destination):
+        copies.append(destination)
+        return real_copy(source, destination)
+
+    def busy_rename(source, destination):
+        publications.append((source, destination))
+        assert _versions(project) == []
+        if len(publications) < 3:
+            error = PermissionError(errno.EACCES, 'Temporary Windows handle')
+            monkeypatch.setattr(error, 'winerror', winerror, raising=False)
+            raise error
+        return real_rename(source, destination)
+
+    monkeypatch.setattr(svc, '_copy_project', tracked_copy)
+    monkeypatch.setattr(Path, 'rename', busy_rename)
+    version = svc.create_version(project, 'initial', 'build')
+
+    assert len(copies) == 1
+    assert len(set(publications)) == 1
+    assert len(publications) == 3
+    assert sleeps == list(svc._SNAPSHOT_RENAME_DELAYS[:2])
+    assert [v['version'] for v in _versions(project)] == [0]
+    assert version['timestamp'] == publications[-1][1].name
+    assert not list((project / '.history').glob('.stage-*'))
+
+
+def test_persistent_windows_rename_denial_keeps_previous_version(project, monkeypatch):
+    original = svc.create_version(project, 'original', 'build')
+    (project / 'src' / 'App.tsx').write_text('new source')
+    attempts = []
+    sleeps: list[float] = []
+    records = []
+    monkeypatch.setattr(svc, 'IS_WINDOWS', True)
+    monkeypatch.setattr(svc.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(svc, '_record_project_version', lambda *args: records.append(args))
+    error = PermissionError(errno.EACCES, 'Persistent denial')
+    monkeypatch.setattr(error, 'winerror', 5, raising=False)
+
+    def denied(source, destination):
+        attempts.append((source, destination))
+        raise error
+
+    monkeypatch.setattr(Path, 'rename', denied)
+    with pytest.raises(PermissionError) as caught:
+        svc.create_version(project, 'cannot publish')
+
+    assert caught.value is error
+    assert len(attempts) == len(svc._SNAPSHOT_RENAME_DELAYS) + 1
+    assert len(set(attempts)) == 1
+    assert sleeps == list(svc._SNAPSHOT_RENAME_DELAYS)
+    assert records == []
+    assert _versions(project) == [original]
+    assert (project / 'src' / 'App.tsx').read_text() == 'new source'
+    assert not list((project / '.history').glob('.stage-*'))
+
+
+@pytest.mark.parametrize('windows,winerror', [(False, 5), (True, None), (True, 183)])
+def test_other_rename_errors_are_not_retried(project, monkeypatch, windows, winerror):
+    attempts = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(svc, 'IS_WINDOWS', windows)
+    monkeypatch.setattr(svc.time, 'sleep', sleeps.append)
+    error = OSError(errno.EACCES, 'Not a transient Windows rename')
+    if winerror is not None:
+        monkeypatch.setattr(error, 'winerror', winerror, raising=False)
+
+    def denied(source, destination):
+        attempts.append((source, destination))
+        raise error
+
+    monkeypatch.setattr(Path, 'rename', denied)
+    with pytest.raises(OSError) as caught:
+        svc.create_version(project, 'cannot publish')
+
+    assert caught.value is error
+    assert len(attempts) == 1
+    assert sleeps == []
+    assert _versions(project) == []
+    assert not list((project / '.history').glob('.stage-*'))
+
+
 def test_coalesce_crash_window_keeps_a_version(project, monkeypatch):
     first = svc.create_or_coalesce_text_edit_version(project, 'src/App.tsx')
     (project / 'src' / 'App.tsx').write_text('v-two')

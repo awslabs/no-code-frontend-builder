@@ -256,10 +256,8 @@ test('svgSize matches the width/height the SVG actually declares', () => {
   }
 })
 
-test('svgToHtml wraps the SVG in a page sized to the given pixels', () => {
-  const html = svgToHtml('<svg xmlns="http://www.w3.org/2000/svg"></svg>', 640, 480)
+test('svgToHtml wraps the complete SVG in a standalone page', () => {
+  const html = svgToHtml('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
   assert.ok(html.startsWith('<!doctype html>'))
   assert.ok(html.includes('<svg xmlns="http://www.w3.org/2000/svg"></svg>'))
-  assert.ok(html.includes('width:640px'))
-  assert.ok(html.includes('height:480px'))
 })

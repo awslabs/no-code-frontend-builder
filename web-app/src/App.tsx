@@ -24,6 +24,8 @@ import { SettingsPanel } from '@/components/SettingsPanel'
 import { StarterGallery } from '@/components/StarterGallery'
 import { fetchStarter, type StarterSummary } from '@/lib/starters'
 import { createInlineEditSession } from '@/lib/previewMessages'
+import { buildFailurePresentation } from '@/lib/buildFailure'
+import { previewFrames, type DeviceFrame } from '@/lib/previewFrames'
 import { DesignSystemsDialog } from '@/components/DesignSystemsDialog'
 import { InspectorOverlay } from '@/components/InspectorOverlay'
 import { MockDataPanel } from '@/components/MockDataPanel'
@@ -33,7 +35,7 @@ import { captureTargets, remapCaptureResults, skippedRoutes } from '@/lib/deck'
 import appIcon from '@/assets/icon.png'
 import { readCritiqueStream, parseSavedCritique, reviewedAgo, formatElapsed, type CritiqueFinding } from '@/lib/designCritique'
 import { readSseStream } from '@/lib/sse'
-import { API_URL, api, errorMessage, readJsonOrEmpty, type ErrorBody, downloadFromApi, saveBlobAsFile } from '@/lib/api'
+import { API_URL, api, errorMessage, readJsonOrEmpty, type ErrorBody, type ProjectSummary, downloadFromApi, saveBlobAsFile } from '@/lib/api'
 const CodeViewPanel = lazy(() => import('@/components/CodeViewPanel').then(m => ({ default: m.CodeViewPanel })))
 const FlowMapPanel = lazy(() => import('@/components/FlowMapPanel').then(m => ({ default: m.FlowMapPanel })))
 const Markdown = lazy(() => import('@/components/Markdown').then(m => ({ default: m.Markdown })))
@@ -47,10 +49,10 @@ import {
   type DesignSystem, fetchDesignSystems, saveProjectAsDesignSystem, createDesignSystem,
 } from '@/lib/settings'
 import type {
-  BuildMode, Message, AppView, Viewport, DeviceFrame, VersionKind,
+  BuildMode, Message, AppView, VersionKind,
   Version, StreamEvent, ChatHistoryEntry,
 } from '@/types/api'
-import { useBuildSession } from '@/hooks/useBuildSession'
+import { useBuildSession, type BuildSession } from '@/hooks/useBuildSession'
 import { useChatStream } from '@/hooks/useChatStream'
 import { useVersions } from '@/hooks/useVersions'
 import { usePreviewBridge, type RuntimeError } from '@/hooks/usePreviewBridge'
@@ -178,7 +180,8 @@ function App() {
   const [chatLoading, setChatLoading] = useState(false)
   const [streamingContent, setStreamingContent] = useState('')
   const [projectsOpen, setProjectsOpen] = useState(false)
-  const [projectsList, setProjectsList] = useState<{id: string, name: string, port?: number, mtime?: number}[]>([])
+  const [projectsList, setProjectsList] = useState<ProjectSummary[]>([])
+  const [cancelledBuild, setCancelledBuild] = useState<Pick<BuildSession, 'projectId' | 'name'> | null>(null)
   const [selectMode, setSelectMode] = useState(false)
   const [selectedProjects, setSelectedProjects] = useState<Set<string>>(new Set())
   const [deletingProjects, setDeletingProjects] = useState<Set<string>>(new Set())
@@ -681,11 +684,42 @@ function App() {
   const [brandColors, setBrandColors] = useState({ primary: '#8b5cf6', secondary: '#ec4899', accent: '#06b6d4' })
   const [goingHome, setGoingHome] = useState(false)
   const [currentProjectId, setCurrentProjectIdState] = useState<string | null>(null)
+  const currentProjectIdRef = useRef<string | null>(null)
   const setCurrentProjectId = (id: string | null) => {
     abortProjectStreams()
+    currentProjectIdRef.current = id
     setCurrentProjectIdState(id)
   }
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+
+  // Aborting SSE is not an acknowledgement that the backend has removed the
+  // directory. Before preview_ready we can watch a building row by name, but
+  // never infer that a saved namesake should be removed.
+  useEffect(() => {
+    if (appView !== 'home' || !cancelledBuild) return
+    const { projectId, name } = cancelledBuild
+    let active = true
+    let delay = 500
+    let timer: number | undefined
+    async function refresh() {
+      try {
+        const { ok, data } = await api.projects.list(API_URL)
+        if (!active) return
+        if (ok && Array.isArray(data) && !data.some(p => p.status === 'building' &&
+          (projectId ? p.id === projectId : p.name === name))) {
+          setProjectsList(data)
+          setCancelledBuild(null)
+          return
+        }
+      } catch { /* Retry transient list failures while Home is visible. */ }
+      if (active) {
+        timer = window.setTimeout(refresh, delay)
+        delay = Math.min(delay * 2, 5000)
+      }
+    }
+    void refresh()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [appView, cancelledBuild, projectsList])
 
   // Load app defaults and pre-fill the build screen from them
   const applyAppDefaultsToBuildScreen = useCallback((s: Settings) => {
@@ -856,7 +890,6 @@ function App() {
     isAbort,
   }))
   const [hasConversation, setHasConversation] = useState(false)  // Track if project has conversation history
-  const [viewport, setViewport] = useState<Viewport>('desktop')
   const [deviceFrame, setDeviceFrame] = useState<DeviceFrame>('none')
   const [actionsOpen, setActionsOpen] = useState(false)
   const [generatingSpec, setGeneratingSpec] = useState(false)
@@ -1125,6 +1158,16 @@ function App() {
         if (!r.ok) {
           const d = await readJsonOrEmpty<ErrorBody>(r)
           setEditLogs(prev => [...prev, {type: 'error', content: `Saving captures failed: ${errorMessage(d, String(r.status))}`}])
+        } else {
+          // The route index keeps the newest thumbnail, but the ZIP retains every saved file.
+          const { saved } = await readJsonOrEmpty<{ saved: unknown[] }>(r)
+          const added = Array.isArray(saved) ? saved.length : 0
+          const total = await api.screenshots.list(API_URL, currentProjectId)
+            .then(({ ok, data }) => ok ? data.manualCount : undefined)
+            .catch(() => undefined)
+          if (currentProjectIdRef.current === currentProjectId) {
+            setScreenshotCount(prev => total ?? prev + added)
+          }
         }
       } catch (e) {
         setEditLogs(prev => [...prev, {type: 'error', content: `Saving captures failed: ${String(e)}`}])
@@ -1178,12 +1221,6 @@ function App() {
       await persistCaptureResults(results)
       const ok = results.filter(r => r.png).length
       const errs = results.reduce((n, r) => n + r.errors.length, 0)
-      // Re-read the count rather than add `ok`: a re-capture replaces the
-      // previous file for each route, so the badge must reflect what is on disk.
-      try {
-        const { data: shots } = await api.screenshots.list(API_URL, currentProjectId)
-        setScreenshotCount(shots.manualCount || 0)
-      } catch { setScreenshotCount(prev => prev + ok) }
       setEditLogs(prev => [...prev, {type: 'complete', content: `📸 Captured ${ok}/${routes.length} pages${errs ? ` · ${errs} runtime error${errs === 1 ? '' : 's'} found` : ''}${skipped.length ? ` · ${skipped.length} dynamic route${skipped.length === 1 ? '' : 's'} skipped (${skipped.map(r => r.path).join(', ')}) — no sample id in the project's data` : ''}`}])
     } catch (e) {
       setEditLogs(prev => [...prev, {type: 'error', content: `Capture failed: ${e instanceof Error ? e.message : String(e)}`}])
@@ -1658,6 +1695,11 @@ function App() {
         secondaryText: 'Cancel build',
         onSecondary: () => {
           setConfirmDialog(prev => ({ ...prev, open: false }))
+          const cancelled = session && session.phase !== 'ready' && session.phase !== 'error'
+            ? { projectId: session.projectId, name: session.name.trim() } : undefined
+          if (cancelled?.projectId) {
+            setProjectsList(prev => prev.filter(p => p.id !== cancelled.projectId || p.status !== 'building'))
+          }
           if (session) {
             // Aborting the stream makes the backend kill Kiro, stop the dev
             // server, and remove the partial project.
@@ -1665,7 +1707,7 @@ function App() {
             buildSessionRef.current = null
           }
           setBackgroundBuild(null)
-          doGoHome({ skipStop: true })
+          doGoHome({ skipStop: true, cancelled })
         },
         onConfirm: () => {
           setConfirmDialog(prev => ({ ...prev, open: false }))
@@ -1682,13 +1724,14 @@ function App() {
     doGoHome()
   }
 
-  const doGoHome = async (opts?: { skipStop?: boolean }) => {
+  const doGoHome = async (opts?: { skipStop?: boolean; cancelled?: Pick<BuildSession, 'projectId' | 'name'> }) => {
     setGoingHome(true)
     abortProjectStreams()
     try {
       if (currentProjectId && !opts?.skipStop) {
         await api.projects.stop(API_URL, currentProjectId)
       }
+      setCancelledBuild(opts?.cancelled ?? null)
       setAppView('home')
       setPreviewUrl(null)
       setVersionPreview(null)
@@ -1702,11 +1745,13 @@ function App() {
       setGeneratedSpec(null)
       setGeneratingSpec(false)
       
-      // Refresh projects list
-      try {
-        const { data } = await api.projects.list(API_URL)
-        setProjectsList(data)
-      } catch { /* empty */ }
+      // Cancel has its own refresh above, which waits out directory cleanup.
+      if (!opts?.cancelled) {
+        try {
+          const { ok, data } = await api.projects.list(API_URL)
+          if (ok && Array.isArray(data)) setProjectsList(data)
+        } catch { /* empty */ }
+      }
     } finally {
       setGoingHome(false)
     }
@@ -1963,7 +2008,7 @@ function App() {
     setBackgroundTask({ label })
     try {
       await downloadFromApi(API_URL, `/projects/${currentProjectId}${path}`, filename)
-      setEditLogs(prev => [...prev, {type: 'complete', content: `📦 Exported ${filename}`}])
+      setEditLogs(prev => [...prev, {type: 'complete', content: `Prepared ${filename} for download`}])
     } catch (e) {
       setEditLogs(prev => [...prev, {type: 'error', content: `${label} failed: ${e instanceof Error ? e.message : String(e)}`}])
     } finally {
@@ -2264,14 +2309,7 @@ function App() {
     }
   }
 
-  const viewportWidths = { desktop: 'w-full', tablet: 'w-[768px]', mobile: 'w-[375px]' }
-
-  const deviceFrameConfig: Record<DeviceFrame, { width: number; height: number; label: string; bezel: boolean } | null> = {
-    none: null,
-    iphone15: { width: 390, height: 844, label: 'iPhone 15', bezel: true },
-    'galaxy-s24': { width: 360, height: 780, label: 'Galaxy S24', bezel: true },
-    macbook: { width: 1440, height: 900, label: 'MacBook', bezel: true },
-  }
+  const frame = previewFrames.find(option => option.frame === deviceFrame)
   
   const phases = [
     { id: 'setup', label: 'Setup' },
@@ -2446,6 +2484,7 @@ function App() {
 
   // Building View
   if (appView === 'building') {
+    const failure = buildPhase === 'error' ? buildFailurePresentation(buildLogs) : null
     return (
       <TooltipProvider>
       <DisclaimerModal />
@@ -2619,8 +2658,6 @@ function App() {
           isMac={isMac}
           goHome={goHome}
           goingHome={goingHome}
-          viewport={viewport}
-          setViewport={setViewport}
           deviceFrame={deviceFrame}
           setDeviceFrame={setDeviceFrame}
           refreshPreview={refreshPreview}
@@ -2925,25 +2962,27 @@ function App() {
         )}
 
         {/* Error Phase - show error message with option to go back */}
-        {buildPhase === 'error' && (
+        {failure && (
           <div className="flex-1 flex items-center justify-center">
             <div className="w-full max-w-lg space-y-6 p-8">
               <div className="text-center space-y-3">
                 <div className="w-20 h-20 rounded-2xl bg-gradient-to-br from-red-500 to-orange-500 flex items-center justify-center mx-auto mb-6">
                   <X className="w-10 h-10 text-fg" />
                 </div>
-                <h1 className="text-2xl font-semibold text-fg">Build Failed</h1>
-                <p className="text-fg-50">Something went wrong while creating your project.</p>
+                <h1 className="text-2xl font-semibold text-fg">{failure.title}</h1>
+                <p className="text-fg-50">{failure.message}</p>
               </div>
 
               {/* Error Details */}
-              <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-4">
-                <div className="text-sm text-red-400 space-y-1">
-                  {buildLogs.filter(log => log.startsWith('Error:')).map((log, i) => (
-                    <div key={i}>{log}</div>
-                  ))}
+              {failure.details.length > 0 && (
+                <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-4">
+                  <div className="text-sm text-red-400 space-y-1">
+                    {failure.details.map((log, i) => (
+                      <div key={i}>{log}</div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+              )}
 
               <Button 
                 onClick={() => {
@@ -2952,7 +2991,7 @@ function App() {
                 }}
                 className="w-full h-12 bg-violet-600 hover:bg-violet-700 text-white font-medium"
               >
-                Try Again
+                {failure.backLabel}
               </Button>
             </div>
           </div>
@@ -3496,18 +3535,17 @@ function App() {
               </div>
 
               {/* Content */}
-              <div className="flex-1 bg-surface-3 p-6 flex justify-center overflow-auto">
+              <div className="flex-1 bg-surface-3 p-6 flex justify-center-safe overflow-auto">
                 {activeTab === 'preview' ? (
                   <div
                     ref={presentStageRef}
                     tabIndex={presenting ? 0 : -1}
                     onMouseMove={presenting ? showPresentControls : undefined}
                     className={presenting
-                      ? 'fixed inset-0 z-[100] bg-background flex items-center justify-center p-6 outline-none'
-                      : `${deviceFrame !== 'none' ? '' : viewportWidths[viewport]} h-full transition-all duration-300 relative`}
-                    style={!presenting && deviceFrame !== 'none' && deviceFrameConfig[deviceFrame] ? {
-                      width: deviceFrameConfig[deviceFrame]!.width + (deviceFrame === 'macbook' ? 48 : 24),
-                      maxWidth: '100%',
+                      ? 'fixed inset-0 z-[100] bg-background flex items-center-safe justify-center-safe overflow-auto p-6 outline-none'
+                      : `${frame ? 'shrink-0' : 'w-full'} h-full transition-all duration-300 relative`}
+                    style={!presenting && frame ? {
+                      width: frame.width + (deviceFrame === 'laptop' ? 80 : 24),
                     } : undefined}
                   >
                     {presenting && (
@@ -3560,59 +3598,43 @@ function App() {
                     )}
                     <div className="contents">
                     {previewUrl ? (
-                      deviceFrame !== 'none' && deviceFrameConfig[deviceFrame]?.bezel ? (
-                        <div className="flex flex-col items-center h-full">
+                      frame ? (
+                        <div className="flex shrink-0 flex-col items-center">
                           {/* Device frame label */}
                           {!presenting && (
                             <div className="text-fg-30 text-xs mb-2 font-medium">
-                              {deviceFrameConfig[deviceFrame]!.label} — {deviceFrameConfig[deviceFrame]!.width}×{deviceFrameConfig[deviceFrame]!.height}
+                              {frame.label} — {frame.width}×{frame.height}
                             </div>
                           )}
                           {/* Device bezel */}
                           <div
-                            className={`relative bg-elevated flex-1 flex items-stretch ${
-                              deviceFrame === 'macbook'
+                            className={`relative bg-elevated flex shrink-0 items-stretch ${
+                              deviceFrame === 'laptop'
                                 ? 'rounded-t-xl border-t-[16px] border-x-[16px] border-line-2'
-                                : 'rounded-[40px] border-[12px] border-line-2'
+                                : 'rounded-[24px] border-[12px] border-line-2'
                             }`}
                             style={{
-                              width: deviceFrameConfig[deviceFrame]!.width + (deviceFrame === 'macbook' ? 32 : 24),
-                              maxHeight: deviceFrame === 'macbook' ? undefined : deviceFrameConfig[deviceFrame]!.height + 24,
+                              width: frame.width + (deviceFrame === 'laptop' ? 32 : 24),
                               overflow: 'hidden',
                             }}
                           >
-                            {/* Phone notch */}
-                            {deviceFrame !== 'macbook' && (
-                              <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[120px] h-[28px] bg-surface-3 rounded-b-2xl z-10" />
-                            )}
-                            {/* Camera dot for macbook */}
-                            {deviceFrame === 'macbook' && (
-                              <div className="absolute top-[-12px] left-1/2 -translate-x-1/2 w-[8px] h-[8px] bg-surface-5 rounded-full z-10" />
-                            )}
                             <iframe
                               ref={iframeRef}
                               onLoad={onPreviewLoad}
                               src={versionPreview?.url ?? previewUrl}
                               className="w-full h-full bg-elevated"
                               style={{
-                                width: deviceFrameConfig[deviceFrame]!.width,
-                                height: deviceFrameConfig[deviceFrame]!.height,
-                                borderRadius: deviceFrame === 'macbook' ? '0' : '28px',
+                                width: frame.width,
+                                height: frame.height,
+                                borderRadius: deviceFrame === 'laptop' ? '0' : '12px',
                               }}
                               title="Preview"
                             />
                           </div>
-                          {/* MacBook base/hinge */}
-                          {deviceFrame === 'macbook' && (
+                          {deviceFrame === 'laptop' && (
                             <div className="w-full flex flex-col items-center">
-                              <div className="h-[4px] bg-surface-4 rounded-b-sm" style={{ width: deviceFrameConfig[deviceFrame]!.width + 32 }} />
-                              <div className="h-[10px] bg-surface-3 rounded-b-lg" style={{ width: deviceFrameConfig[deviceFrame]!.width + 80 }} />
-                            </div>
-                          )}
-                          {/* Phone home indicator */}
-                          {deviceFrame !== 'macbook' && (
-                            <div className="mt-[-20px] z-10">
-                              <div className="w-[100px] h-[4px] bg-surface-5 rounded-full" />
+                              <div className="h-[4px] bg-surface-4 rounded-b-sm" style={{ width: frame.width + 32 }} />
+                              <div className="h-[10px] bg-surface-3 rounded-b-lg" style={{ width: frame.width + 80 }} />
                             </div>
                           )}
                         </div>
@@ -4631,8 +4653,6 @@ a { color: #6d28d9; }
         isMac={isMac}
         goHome={goHome}
         goingHome={goingHome}
-        viewport={viewport}
-        setViewport={setViewport}
         deviceFrame={deviceFrame}
         setDeviceFrame={setDeviceFrame}
         refreshPreview={refreshPreview}

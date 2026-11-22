@@ -80,7 +80,7 @@ a chat turn. The preview updates immediately and a version is recorded. For
 imported projects that hard-code their sample data, the panel offers a
 one-click request to move it into `data/`.
 
-**Show it off.** Wrap the preview in an iPhone, Galaxy, or MacBook frame from
+**Show it off.** Wrap the preview in a generic phone, tablet, or laptop frame from
 the header, then use **Presentation mode** (screen icon, or ⌘⇧P) to go
 fullscreen with the builder hidden. Arrow keys step through the app's pages;
 Esc returns to the builder without losing your place in the app. To give the
@@ -141,9 +141,8 @@ New prototypes are built to support both schemes, with the project's colour
 mode as the default. If a prototype only has styles for one scheme (for
 example one built before this release), a notice appears over the preview
 with an "Add dark mode" button that drafts the request for Kiro.
-The Device menu in the header sets the preview size: full width, a tablet
-(768 wide) or a phone (375 wide), or an iPhone 15, Galaxy S24 or MacBook drawn
-with its device frame.
+In the **Device** menu, choose **Phone frame**, **Tablet frame**, or **Laptop
+frame**. Choose **Full width** to remove the frame and fill the preview pane.
 
 ## Settings
 

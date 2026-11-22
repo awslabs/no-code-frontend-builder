@@ -68,11 +68,20 @@ describe('main.js single-instance wiring', () => {
   });
 
   it('every handler that kills processes is skipped without the lock', () => {
-    for (const marker of ['app.whenReady().then(async () => {', "app.on('window-all-closed', () => {", "app.on('before-quit', () => {"]) {
+    for (const marker of ['app.whenReady().then(async () => {', "app.on('window-all-closed', () => {", "app.on('before-quit', (event) => {"]) {
       const at = main.indexOf(marker);
       assert.ok(at > 0, marker);
       const body = main.slice(at, at + 400);
       assert.match(body, /if \(!hasInstanceLock\) return/, `${marker} returns early without the lock`);
     }
+  });
+
+  it('window close and application quit use the same graceful shutdown', () => {
+    const close = main.slice(main.indexOf("app.on('window-all-closed'"), main.indexOf("app.on('activate'"));
+    assert.match(close, /if \(!mainWindowCreated\) return/);
+    assert.match(close, /app\.quit\(\)/);
+    assert.doesNotMatch(close, /killAllProjectDevServers|killFlaskProcess/);
+    assert.match(main, /createQuitHandler\(\(\) => backend\.shutdown\(\), \(\) => app\.quit\(\)\)/);
+    assert.match(main, /finishQuit\(event\)/);
   });
 });

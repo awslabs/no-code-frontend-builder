@@ -204,6 +204,22 @@ def stop_project_dev_server(project_id, app_state):
         return _stop_project_dev_server_locked(project_id, app_state)
 
 
+def stop_all_project_dev_servers(app_state):
+    """Stop only registered projects, using their existing lifecycle cleanup."""
+    failed = False
+    for project_id in app_state.list_projects().copy():
+        try:
+            result = stop_project_dev_server(project_id, app_state)
+            if isinstance(result, tuple) and result[1] >= 400:
+                failed = True
+        # Per-project aggregation must continue even if one cleanup fails.
+        except Exception:  # noqa: BLE001
+            failed = True
+    if failed:
+        raise InternalError('Some project dev servers could not be stopped')
+    return {'status': 'stopped'}
+
+
 def _stop_project_dev_server_locked(project_id, app_state):
     """Stop project servers with ``project_lock(project_id)`` already held."""
     project = app_state.get_project(project_id)
