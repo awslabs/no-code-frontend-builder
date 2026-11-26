@@ -69,7 +69,8 @@ export default function ncfbSourceTags() {
         const textKind = literalTextKind(node, open)
         if (textKind) attrs.push(` data-ncfb-text="${textKind}"`)
 
-        s.appendLeft(open.name.end, attrs.join(''))
+        // TSX type arguments belong to the tag name, before any JSX attributes.
+        s.appendLeft((open.typeParameters ?? open.name).end, attrs.join(''))
         changed = true
       })
 

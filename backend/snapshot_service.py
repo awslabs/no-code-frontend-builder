@@ -17,8 +17,10 @@ import json
 import errno
 import re
 import shutil
+import stat
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -122,6 +124,38 @@ def _iter_versions(project_path: Path) -> list[dict]:
     return sorted(by_version.values(), key=lambda m: m['version'])
 
 
+def has_published_version(project_path: Path) -> bool:
+    """Whether the project has a published version on disk, or may have.
+
+    For deciding whether a folder may be deleted, not for listing versions:
+    it checks presence and reads no metadata. Publishing renames a complete
+    stage directory to its timestamp name, so a directory under such a name
+    means a version exists, whatever its metadata.json reads as at the
+    moment (a read that fails once is not a missing version). Only a
+    history that is absent, or listed and holding no such directory (a
+    ``.stage-`` directory is unpublished), has none. One that cannot be
+    listed or checked counts as having one: keeping a folder without a
+    version loses nothing, deleting one with a version loses the user's
+    work.
+    """
+    history = project_path / '.history'
+    try:
+        _require_safe_path(history, project_path)
+        try:
+            entries = list(history.iterdir())
+        except FileNotFoundError:
+            return False
+        for entry in entries:
+            if _is_valid_snapshot_timestamp(entry.name):
+                _require_safe_path(entry, project_path)
+                if stat.S_ISDIR(entry.lstat().st_mode):
+                    return True
+    except OSError as exc:
+        logger.warning(f'[VERSION] Could not read the history of {project_path.name}: {exc}')
+        return True
+    return False
+
+
 def _dir_size(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -191,6 +225,25 @@ def _publish_snapshot(stage_dir: Path, snapshot_dir: Path) -> None:
             time.sleep(_SNAPSHOT_RENAME_DELAYS[attempt])
 
 
+def _may_have_published(snapshot_dir: Path) -> bool:
+    """After the publishing rename raised: whether the version may exist anyway.
+
+    A network file system can report a rename that took effect as failed
+    (the reply was lost and the retry found no source). The snapshot
+    directory's name belongs to this cut alone, so its presence means the
+    rename happened. A check that fails itself cannot rule that out, and
+    counts as published: keeping a version that may not exist loses
+    nothing, deleting one that does loses the user's work.
+    """
+    try:
+        snapshot_dir.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        logger.warning(f'[VERSION] Could not check whether {snapshot_dir.name} was published: {exc}')
+    return True
+
+
 def _clear_project_files(project_path: Path) -> None:
     """Remove every included file (and now-empty dirs) so a restore is exact."""
     dirs: list[Path] = []
@@ -219,11 +272,19 @@ def create_version(project_path: Path, message: str, kind: str = 'edit', *,
                    files_modified: list[str] | None = None,
                    summary: str | None = None,
                    rewind_of: int | None = None,
+                   on_published: Callable[[], None] | None = None,
                    _reuse_version: int | None = None) -> dict:
     """Cut a new version of the project. Returns its metadata.
 
-    ``_reuse_version`` is only used by coalescing (a just-deleted version's
-    number is reissued so rapid inline edits collapse into one entry).
+    ``on_published`` is called as soon as the rename that publishes the
+    version has returned, before the bookkeeping after it, and also when
+    the rename raised but the version may exist anyway
+    (``_may_have_published``). A caller that must not lose a published
+    version (a first build's cleanup) learns from it that the version
+    exists, or may, even when this then raises, without reading the
+    history back. ``_reuse_version`` is only used by
+    coalescing (a just-deleted version's number is reissued so rapid
+    inline edits collapse into one entry).
     """
     if kind not in VERSION_KINDS:
         raise ValueError(f'Unknown version kind: {kind}')
@@ -264,10 +325,18 @@ def create_version(project_path: Path, message: str, kind: str = 'edit', *,
             'fingerprint': fingerprint,
         }
         (stage_dir / 'metadata.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-        _publish_snapshot(stage_dir, snapshot_dir)
+        try:
+            _publish_snapshot(stage_dir, snapshot_dir)
+        except BaseException:
+            if on_published is not None and _may_have_published(snapshot_dir):
+                on_published()
+            raise
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+    # Published: the version exists from here on, whatever raises below.
+    if on_published is not None:
+        on_published()
     metadata['timestamp'] = timestamp
     _record_project_version(project_path, next_version)
     logger.info(f"[VERSION] v{next_version} ({kind}) cut for {project_path.name}: {metadata['message']}")
@@ -282,12 +351,15 @@ def _record_project_version(project_path: Path, version: int) -> None:
     deleted, so this keeps the field current. Projects without build metadata
     are left alone: metadata is not backfilled. ``ncfb/`` is outside the
     snapshot and the fingerprint, so this write is not itself a change. Best
-    effort: the version is already committed, so a failed write is logged.
+    effort: the version is already committed, so a failed read or write is
+    logged and never fails the cut.
     """
     try:
         if load_project_metadata(project_path):
             update_project_metadata(project_path, {'project_version': version})
-    except OSError as e:
+    # Deliberately broad: the version is published before this runs, so a
+    # raise here would report a committed version as a failed cut.
+    except Exception as e:  # noqa: BLE001
         logger.warning(f'[VERSION] Could not record project_version for {project_path.name}: {e}')
 
 

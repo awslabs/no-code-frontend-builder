@@ -16,6 +16,7 @@ import { useRef, useState } from 'react'
 import type { Dispatch, RefObject, SetStateAction } from 'react'
 import { api, errorMessage, readJsonOrEmpty, type ErrorBody } from '@/lib/api'
 import { readSseStream } from '@/lib/sse'
+import { buildNotification, previewUnavailable, streamWarning } from '@/lib/previewStatus'
 import type { AppView, BuildMode, BuildPhase, StreamEvent } from '@/types/api'
 import type { BuildSettings } from '@/lib/settings'
 
@@ -29,6 +30,8 @@ export type BuildSession = {
   phase: BuildPhase
   logs: string[]
   previewUrl: string | null
+  /** Set when the source was saved but the preview server did not come up. */
+  previewError: string | null
   controller: AbortController
 }
 
@@ -67,6 +70,8 @@ export type BuildSessionDeps = {
   onBuildComplete?: (projectId: string) => void
   setCurrentProjectId: (id: string | null) => void
   setPreviewUrl: (url: string | null) => void
+  /** Show (message) or clear (null) the "source saved, preview unavailable" panel. */
+  setPreviewUnavailable: (message: string | null) => void
   setHasConversation: (value: boolean) => void
   setProjectsList: (list: { id: string, name: string, port?: number, mtime?: number }[]) => void
   setProjectName: (name: string) => void
@@ -103,6 +108,7 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
       phase: 'setup',
       logs: [],
       previewUrl: null,
+      previewError: null,
       controller: new AbortController(),
     }
     buildSessionRef.current = session
@@ -127,6 +133,7 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
     deps.setDebugLogs([])
     deps.setActiveTab('preview')
     deps.setArchitectureContent(null)
+    deps.setPreviewUnavailable(null)
     let buildSawTerminal = false
 
     try {
@@ -166,8 +173,14 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
           if (data.status === 'starting') phase('starting')
           if (data.status === 'building') phase('building')
         }
-        if (data.type === 'warning') {
-          log(`⚠️ ${data.message}`)
+        // Both warning shapes: the restart and a failed first install send
+        // `status`, older events `type`.
+        const warning = streamWarning(data)
+        if (warning) log(`⚠️ ${warning}`)
+        const unavailable = previewUnavailable(data)
+        if (unavailable) {
+          session.previewError = unavailable
+          log(`⚠️ Source saved, preview unavailable: ${unavailable}`)
         }
         if (data.status === 'preview_ready') {
           // Store URL locally — don't show preview until build completes
@@ -202,13 +215,16 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
         }
         if (data.status === 'complete') {
           buildSawTerminal = true
+          // The source and v0 are saved either way; without a preview the
+          // project opens on the Retry preview panel instead of a dead iframe.
           phase('ready')
           if (!session.background) {
-            deps.setPreviewUrl(session.previewUrl)
+            deps.setPreviewUrl(session.previewError ? null : session.previewUrl)
+            deps.setPreviewUnavailable(session.previewError)
             deps.setActiveFiles([])
             deps.setHasConversation(true)  // Build was a conversation with Kiro, so resume context on next message
             // Refresh the preview iframe after a short delay to ensure server is ready
-            setTimeout(() => {
+            if (!session.previewError) setTimeout(() => {
               if (deps.iframeRef.current) {
                 // Re-assigning the same URL forces the iframe to reload
                 const currentSrc = deps.iframeRef.current.src
@@ -219,12 +235,11 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
             // Home screen shows the finished project once the list refreshes
             api.projects.list(deps.apiUrl).then(r => deps.setProjectsList(r.data)).catch(() => {})
           }
-          // Show native notification (works even when app is in background)
+          // Show native notification (works even when app is in background).
+          // "Your app is ready" only when the preview really is.
           if (window.noCodeFrontendBuilder?.showNotification) {
-            window.noCodeFrontendBuilder.showNotification(
-              '✨ Your app is ready!',
-              `${session.name} has been built. Come take a look!`
-            )
+            const note = buildNotification(session.name, session.previewError)
+            window.noCodeFrontendBuilder.showNotification(note.title, note.body)
           }
           // Start the documentation document now, so the tab is instant when
           // the user gets there. The backend declines to re-run Kiro if a
@@ -262,7 +277,8 @@ export function useBuildSession(getDeps: () => BuildSessionDeps) {
     deps.setActiveFiles([])
     deps.setEditLogs([])
     deps.setCurrentProjectId(session.projectId)
-    deps.setPreviewUrl(session.phase === 'ready' ? session.previewUrl : null)
+    deps.setPreviewUrl(session.phase === 'ready' && !session.previewError ? session.previewUrl : null)
+    deps.setPreviewUnavailable(session.phase === 'ready' ? session.previewError : null)
     deps.setHasConversation(session.phase === 'ready')
     deps.setActiveTab('preview')
     deps.setAppView('building')

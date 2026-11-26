@@ -11,6 +11,7 @@ mocked, so nothing here invokes kiro-cli or npm.
 """
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,9 @@ import process_manager
 import settings_service
 import snapshot_service
 from state import AppState
+
+# The real restart, captured before chat_env replaces it with a fake.
+REAL_RESTART = process_manager.restart_dev_server_after_change
 
 
 @pytest.fixture
@@ -304,3 +308,125 @@ def test_the_version_event_reports_the_snapshot_left_after_the_fold(chat_env, mo
     assert version['timestamp'] == latest['timestamp']
     assert '## Build mode — Change the heading' in (project / 'TRANSCRIPT.md').read_text(encoding='utf-8')
     assert snapshot_service.ensure_baseline_version(project) is None
+
+
+def test_edit_whose_preview_cannot_restart_keeps_the_version_and_says_so(chat_env, monkeypatch):
+    """The edit/restart path: the version is cut, then the restart warns about
+    the install and reports preview_unavailable before the final complete."""
+    project, state, _ = chat_env
+
+    class Proc:
+        pid = 4242
+
+        def __init__(self, code):
+            self.code = code
+
+        def poll(self):
+            return self.code
+
+    state.get_project('proj').update({'port': 5999, 'dev_process': Proc(None)})
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None, raising=False)  # 5999 is a stand-in
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 1, stdout='', stderr='npm ERR! offline\n'))
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', lambda argv, **k: Proc(1))
+
+    def editing_kiro(prompt, cwd, app_state=None, **kw):
+        Path(cwd, 'src', 'App.tsx').write_text('export default () => <h1>Hello</h1>\n', encoding='utf-8')
+        yield '[tool] Creating src/App.tsx'
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', editing_kiro)
+    events = _chat(state, 'Say hello')
+
+    statuses = [e.get('status') for e in events if e.get('status')]
+    assert statuses[-5:] == ['version', 'restarting', 'warning', 'preview_unavailable', 'complete']
+    assert events[-1] == {'status': 'complete', 'changed': True}
+    assert _version_numbers(project) == [0, 1]
+    assert state.get_project('proj')['port'] is None
+
+
+def test_edit_whose_preview_cannot_spawn_keeps_the_version_and_says_so(chat_env, monkeypatch):
+    """M3 on the edit path: a restart whose spawn raises (instead of
+    starting and exiting) still ends preview_unavailable then complete,
+    rather than truncating the stream after the version was cut."""
+    project, state, _ = chat_env
+
+    class Proc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    state.get_project('proj').update({'port': 5999, 'dev_process': Proc()})
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None, raising=False)  # 5999 is a stand-in
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 0, stdout='', stderr=''))
+
+    def no_spawn(argv, **k):
+        raise OSError('spawn failed')
+
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', no_spawn)
+
+    def editing_kiro(prompt, cwd, app_state=None, **kw):
+        Path(cwd, 'src', 'App.tsx').write_text('export default () => <h1>Hello</h1>\n', encoding='utf-8')
+        yield '[tool] Creating src/App.tsx'
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', editing_kiro)
+    events = _chat(state, 'Say hello')
+
+    statuses = [e.get('status') for e in events if e.get('status')]
+    assert statuses[-4:] == ['version', 'restarting', 'preview_unavailable', 'complete']
+    assert 'spawn failed' in events[-2]['message']
+    assert events[-1] == {'status': 'complete', 'changed': True}
+    assert _version_numbers(project) == [0, 1]
+    entry = state.get_project('proj')
+    assert entry['port'] is None and entry['dev_process'] is None
+
+
+def test_rewind_whose_preview_cannot_spawn_keeps_the_version_and_says_so(chat_env, monkeypatch):
+    """M3 on the rewind path: the rewind version is cut, then a restart whose
+    spawn raises ends preview_unavailable then complete, instead of the
+    OSError cutting the stream off after the version was saved."""
+    project, state, _ = chat_env
+    (project / 'src' / 'App.tsx').write_text('export default () => <h1>Edited</h1>\n', encoding='utf-8')
+    snapshot_service.create_version(project, 'Edit', 'edit')
+    v0 = snapshot_service._iter_versions(project)[0]
+
+    class Proc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    state.get_project('proj').update({'port': 5999, 'dev_process': Proc()})
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None, raising=False)  # 5999 is a stand-in
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 0, stdout='', stderr=''))
+
+    def no_spawn(argv, **k):
+        raise OSError('spawn failed')
+
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', no_spawn)
+
+    rewind = snapshot_service.restore_project_snapshot('proj', v0['timestamp'], state)
+    assert callable(rewind)
+    events = _events(rewind())
+
+    assert [e.get('status') for e in events] == ['version', 'restarting', 'preview_unavailable', 'complete']
+    assert 'spawn failed' in events[2]['message']
+    assert events[-1]['version']['rewind_of'] == 0
+    assert _version_numbers(project) == [0, 1, 2]
+    assert (project / 'src' / 'App.tsx').read_text(encoding='utf-8') == 'export default () => null\n'
+    entry = state.get_project('proj')
+    assert entry['port'] is None and entry['dev_process'] is None

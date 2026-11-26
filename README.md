@@ -8,9 +8,9 @@ preview where you can request changes, point to the element you mean, and
 revisit earlier versions. You don't need to write code to shape the prototype,
 and you can export the React project when you're ready to develop it further.
 
-For example, a retail bank used the builder to mock up an assistant for branch
-staff. The team used the screens to decide what the prototype should cover,
-and the subsequent engineering build kept the layout from that first demo.
+For example, a community workshop could prototype a stockroom desk: receive
+a delivery, see the on-hand count change, and check which supplies still
+need reordering.
 
 The application uses an installed `kiro-cli` at the point where a build, chat
 edit, specification, or discovery conversation requires it. It runs locally
@@ -40,6 +40,10 @@ The desktop app stores generated projects under your Documents folder:
 ```text
 ~/Documents/No-Code Frontend Builder/projects/
 ```
+
+Reopening a project restores its source and version history. Data entered
+in a preview may not survive reopening: if the preview starts on a new port,
+the browser uses a different `localStorage` for that preview.
 
 ## User Guides
 
@@ -129,8 +133,22 @@ flow.
 
 The application runs a local backend, starts local development servers for
 previews, and invokes an installed Kiro CLI for generation workflows.
-Generated projects run in a local development preview and are treated as
+Generated projects run in a local development preview and must be treated as
 untrusted code.
+
+Builds and previews are not sandboxed. With the default tool setting, Kiro
+runs shell commands without asking, with your user account's access, and those
+commands are not limited to the project folder. npm, the preview's
+development server and the project's own scripts also run with your account's
+access. The app gives Kiro a project agent whose settings keep Kiro's file
+tools inside the project folder, but on Kiro CLI 3.x that limit may not hold,
+because the default tool setting passes `--trust-tools` (see
+[Kiro CLI compatibility](SECURITY.md#kiro-cli-compatibility)). None of this is
+an operating-system sandbox.
+
+Import only projects you trust: import analysis sends project content to
+Kiro, and installs, previews and Kiro's commands then run with your user
+account's access.
 
 ### Reporting Security Issues
 

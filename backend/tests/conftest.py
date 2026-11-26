@@ -22,6 +22,19 @@ import pytest
 def allow_unauthenticated_local_api(monkeypatch):
     import app
     monkeypatch.setattr(app, 'API_ALLOW_UNAUTHENTICATED', True)
+    # That mode admits only the backend's own loopback Host; the Flask test
+    # client sends ``Host: localhost``. The Host and Origin checks themselves
+    # are tested in ``test_local_api_security.py`` without this addition.
+    monkeypatch.setattr(app, 'API_DEV_ALLOWED_HOSTS', (*app.API_DEV_ALLOWED_HOSTS, 'localhost'))
+
+
+@pytest.fixture(autouse=True)
+def _stub_kiro_agent_engine(monkeypatch):
+    """Building ``kiro-cli chat`` arguments reads ``kiro-cli --version`` and
+    ``chat --help`` to pin the agent engine; no test should shell out for it.
+    ``test_kiro_cli_compat.py`` restores the real lookup against stub CLIs."""
+    import kiro_cli
+    monkeypatch.setattr(kiro_cli, 'kiro_agent_engine_args', lambda: [], raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -59,6 +72,14 @@ def _skip_design_system_seeding(monkeypatch):
     ``test_starter_service.py`` redirect the store and clear this flag."""
     import starter_service
     monkeypatch.setattr(starter_service, '_seed_done', True)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_project_catalog(tmp_path_factory, monkeypatch):
+    """The app-owned project catalog lives under DATA_DIR, which for a test
+    run is the repository root. Give every test its own empty catalog."""
+    import project_catalog
+    monkeypatch.setattr(project_catalog, 'CATALOG_DIR', tmp_path_factory.mktemp('catalog') / 'project-catalog')
 
 
 class TestingConfig:

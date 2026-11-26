@@ -11,6 +11,7 @@
 import { useState } from 'react'
 import { api, errorMessage } from '@/lib/api'
 import { readSseStream } from '@/lib/sse'
+import { previewUnavailable, PREVIEW_UNAVAILABLE_TITLE, streamWarning } from '@/lib/previewStatus'
 import type { StreamEvent, Version } from '@/types/api'
 
 export type VersionsDeps = {
@@ -24,6 +25,10 @@ export type VersionsDeps = {
   setInlineEditing: (editing: boolean) => void
   editLoading: boolean
   refreshPreview: () => void
+  /** Why the preview is down when the "source saved, preview unavailable" panel shows; otherwise null. */
+  previewUnavailable: string | null
+  /** Show (message) or clear (null) the "source saved, preview unavailable" panel. */
+  setPreviewUnavailable: (message: string | null) => void
   isAbort: (error: unknown) => boolean
   /** Bring the chat log into view: rewind reports its progress there. */
   showChat: () => void
@@ -104,6 +109,9 @@ export function useVersions(getDeps: () => VersionsDeps) {
     deps.setEditLogs(prev => [...prev, {type: 'user', content: `Rewind to v${target.version}`}])
     try {
       const response = await api.versions.restoreStream(deps.apiUrl, deps.currentProjectId, target.timestamp, deps.projectStreamSignal().signal)
+      // As in chat: a preview that was already down is not restarted by the
+      // rewind, so there is nothing to refresh.
+      let previewError: string | null = deps.previewUnavailable
       await readSseStream<StreamEvent>(response, data => {
         if (data.status === 'version' && data.version) {
           const version = data.version
@@ -113,7 +121,15 @@ export function useVersions(getDeps: () => VersionsDeps) {
         if (data.status === 'restarting') {
           deps.setEditLogs(prev => [...prev, {type: 'detail', content: '🔄 Refreshing dev server...'}])
         }
-        if (data.status === 'complete') {
+        const warning = streamWarning(data)
+        if (warning) deps.setEditLogs(prev => [...prev, {type: 'error', content: `⚠ ${warning}`}])
+        const unavailable = previewUnavailable(data)
+        if (unavailable) {
+          previewError = unavailable
+          deps.setPreviewUnavailable(unavailable)
+          deps.setEditLogs(prev => [...prev, {type: 'error', content: `⚠ ${PREVIEW_UNAVAILABLE_TITLE}: ${unavailable}`}])
+        }
+        if (data.status === 'complete' && !previewError) {
           setTimeout(deps.refreshPreview, 1000)
         }
         if (data.error) deps.setEditLogs(prev => [...prev, {type: 'error', content: data.error}])

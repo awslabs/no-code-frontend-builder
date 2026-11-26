@@ -55,8 +55,8 @@ describe('claimSingleInstance', () => {
 });
 
 // main.js needs Electron, so its wiring is checked at the source level:
-// a second instance must quit before it can kill the first one's backend
-// (killOrphanedProcesses frees port 5050) or its dev servers (quit handlers).
+// a second instance must quit before it can start a backend on the first
+// one's port 5050 or kill the first one's dev servers (quit handlers).
 describe('main.js single-instance wiring', () => {
   const dir = path.dirname(fileURLToPath(import.meta.url));
   const main = fs.readFileSync(path.join(dir, '..', 'main.js'), 'utf8');

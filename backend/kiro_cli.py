@@ -72,6 +72,11 @@ def build_kiro_command(kiro_args: list[str], cwd: str | None = None):
     return [kiro_bin, *kiro_args], False
 
 
+def _is_resolved_executable(program: str) -> bool:
+    """True when ``program`` is an absolute path to an existing file (POSIX)."""
+    return not USE_WSL and os.path.isabs(program) and os.path.isfile(program)
+
+
 def check_kiro_auth() -> dict:
     """Check whether kiro-cli is installed and signed in via `kiro-cli whoami`.
 
@@ -103,8 +108,12 @@ def check_kiro_auth() -> dict:
             _kiro_auth_cache['at'] = time.time()
             return status
 
-        # Non-zero: distinguish "not installed" from "not logged in"
-        not_found = 'not found' in output.lower() or 'no such file' in output.lower()
+        # Non-zero: distinguish "not installed" from "not logged in". A
+        # resolved executable that ran is installed whatever it printed; the
+        # text check covers the bare-token and WSL login-shell cases, where
+        # the shell reports a missing command.
+        not_found = not _is_resolved_executable(cmd[0]) and (
+            'not found' in output.lower() or 'no such file' in output.lower())
         logger.warning(f"[KIRO] whoami failed (rc={result.returncode}): {output[:200]}")
         return {
             'installed': not not_found,
@@ -119,6 +128,137 @@ def check_kiro_auth() -> dict:
     except (OSError, subprocess.SubprocessError) as e:
         logger.warning(f"[KIRO] whoami check failed: {e}")
         return {'installed': False, 'logged_in': False, 'detail': str(e)}
+
+
+# =============================================================================
+# Version and agent-engine compatibility
+# =============================================================================
+
+# The project agent (project_agent.py) is written in Kiro's V2 agent format:
+# its toolsSettings.*.allowedPaths scope the file tools to the project
+# (verified on 2.x; not re-verified on 3.x, see SECURITY.md).
+# kiro-cli 3.x also ships a V3 engine, which ignores toolsSettings, and can
+# select it by itself (a chat.agentEngine setting, or --trust-all-tools).
+# Every chat run therefore pins the V2 engine when the CLI offers the
+# selector, and refuses to run when the app cannot tell which engine would
+# read the agent: an unreadable version, a 3.x CLI without the selector, or a
+# major version this app has not been checked against.
+KIRO_AGENT_ENGINE = 'v2'
+_KIRO_MAX_SUPPORTED_MAJOR = 3
+_KIRO_FIRST_MAJOR_WITH_V3 = 3
+_KIRO_VERSION_RE = re.compile(r'\bkiro-cli\S*\s+v?(\d+)\.(\d+)(?:\.(\d+))?')
+_BARE_VERSION_RE = re.compile(r'^v?(\d+)\.(\d+)(?:\.(\d+))?\b')
+# An option line in clap's help: indented at most six spaces, unlike the
+# ten-space description lines that follow it.
+_OPTION_LINE_RE = re.compile(r'^ {0,6}(?:-[A-Za-z], )?--[A-Za-z]')
+_POSSIBLE_VALUES_RE = re.compile(r'\[possible values: ([^\]]*)\]')
+# Whether ``chat --help`` offers ``--agent-engine v2``, per (executable,
+# version). The help text changes only with the binary, so it is read once
+# per installed version rather than on every run.
+_kiro_engine_support_cache: dict[tuple[str, str], bool] = {}
+
+
+class KiroCliIncompatible(RuntimeError):
+    """The installed kiro-cli cannot be run safely by this app version."""
+
+
+def _run_kiro_probe(kiro_args: list[str]) -> str | None:
+    """Output of a short, read-only kiro-cli call, or None when it fails."""
+    cmd, _ = build_kiro_command(kiro_args)
+    try:
+        result = subprocess.run(cmd, shell=False, capture_output=True, text=True,
+                                timeout=20, encoding='utf-8', errors='replace')
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(f"[KIRO] kiro-cli {' '.join(kiro_args)} failed: {exc}")
+        return None
+    if result.returncode != 0:
+        logger.warning(f"[KIRO] kiro-cli {' '.join(kiro_args)} exited with {result.returncode}")
+        return None
+    return _ANSI_RE.sub('', (result.stdout or '') + (result.stderr or ''))
+
+
+def parse_kiro_version(output: str) -> tuple[int, int, int] | None:
+    """``(major, minor, patch)`` from ``kiro-cli --version`` output, or None.
+
+    The CLI prints ``kiro-cli 3.6.0``. A login shell (WSL) may print profile
+    noise first, so a line naming kiro-cli is preferred; a lone version
+    number is accepted only when it is the whole output.
+    """
+    lines = [line.strip() for line in (output or '').splitlines() if line.strip()]
+    for line in reversed(lines):
+        match = _KIRO_VERSION_RE.search(line)
+        if match:
+            break
+    else:
+        match = _BARE_VERSION_RE.match(lines[0]) if len(lines) == 1 else None
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch or 0)
+
+
+def help_offers_agent_engine(help_text: str, engine: str = KIRO_AGENT_ENGINE) -> bool:
+    """True when ``chat --help`` lists ``--agent-engine`` with ``engine`` as a choice.
+
+    The option's ``[possible values: ...]`` list decides when it is printed;
+    otherwise the engine must at least be named in the option's description.
+    """
+    lines = (help_text or '').splitlines()
+    for index, line in enumerate(lines):
+        if _OPTION_LINE_RE.match(line) and re.search(r'--agent-engine\b', line):
+            block = [line]
+            for following in lines[index + 1:]:
+                if _OPTION_LINE_RE.match(following):
+                    break
+                block.append(following)
+            text = '\n'.join(block)
+            listed = _POSSIBLE_VALUES_RE.search(text)
+            if listed:
+                return engine in [value.strip() for value in listed.group(1).split(',')]
+            return re.search(rf'\b{re.escape(engine)}\b', text) is not None
+    return False
+
+
+def kiro_agent_engine_args() -> list[str]:
+    """The engine pin for ``kiro-cli chat``: ``['--agent-engine', 'v2']`` or ``[]``.
+
+    Reads ``kiro-cli --version`` on every call (a version change must not
+    reuse an old answer) and ``chat --help`` once per executable and version.
+    A 2.x CLI without the selector runs unpinned, as before. Raises
+    KiroCliIncompatible, with a message the user can act on, when the version
+    cannot be read, when a 3.x or later CLI does not offer the V2 engine, or
+    when the major version is above the newest one this app supports.
+    """
+    version = parse_kiro_version(_run_kiro_probe(['--version']) or '')
+    if version is None:
+        raise KiroCliIncompatible(
+            'Could not read the Kiro CLI version, so No-Code Frontend Builder cannot check '
+            'that it supports the agent engine this app needs. Make sure "kiro-cli --version" '
+            'works in a terminal, then try again.')
+    label = '.'.join(str(part) for part in version)
+    major = version[0]
+    if major > _KIRO_MAX_SUPPORTED_MAJOR:
+        raise KiroCliIncompatible(
+            f'Kiro CLI {label} is newer than this version of No-Code Frontend Builder supports '
+            f'(Kiro CLI {_KIRO_MAX_SUPPORTED_MAJOR}.x and earlier). Update No-Code Frontend '
+            f'Builder, or install Kiro CLI {_KIRO_MAX_SUPPORTED_MAJOR}.x, then try again.')
+
+    key = (get_kiro_bin(), label)
+    supported = _kiro_engine_support_cache.get(key)
+    if supported is None:
+        help_text = _run_kiro_probe(['chat', '--help'])
+        supported = help_text is not None and help_offers_agent_engine(help_text)
+        if help_text is not None:
+            _kiro_engine_support_cache[key] = supported
+    if supported:
+        return ['--agent-engine', KIRO_AGENT_ENGINE]
+    if major >= _KIRO_FIRST_MAJOR_WITH_V3:
+        raise KiroCliIncompatible(
+            f'Kiro CLI {label} does not offer the {KIRO_AGENT_ENGINE.upper()} agent engine '
+            f'("--agent-engine {KIRO_AGENT_ENGINE}") that No-Code Frontend Builder\'s project '
+            'agent is written for. Update Kiro CLI, then try again.')
+    logger.info(f"[KIRO] kiro-cli {label} has no --agent-engine option; running unpinned")
+    return []
 
 
 def list_kiro_models() -> dict:
@@ -370,6 +510,15 @@ def _capture_session_model(since_ts: float) -> str | None:
         return None
 
 
+# Raised (or logged) when ensure_project_agent cannot prepare the project's
+# agent file; the run is then never started.
+_AGENT_NOT_PREPARED = ('Could not prepare the {kind}Kiro agent for this project, so Kiro was not '
+                       'started. Check that the project folder exists and that its .kiro and '
+                       '.kiro/agents folders are ordinary, writable folders, not links. With All '
+                       'tools, its MCP config (.kiro/settings/mcp.json) must also be an ordinary '
+                       'file, not a link.')
+
+
 def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None = None, model: str = '',
                     settings: dict | None = None, read_only: bool = False, exit_info: dict | None = None):
     """Run kiro-cli with a prompt and stream output
@@ -402,10 +551,11 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
     default_agent = '' if (settings.get('agent') or '').strip() else _kiro_default_agent_name()
     agent_override = ensure_project_agent(Path(cwd), settings, default_agent_name=default_agent,
                                           read_only=read_only)
-    if read_only and not agent_override:
-        # Without the read-only rendering the run would use the user's own
-        # agent, which may pre-approve shell; refuse instead.
-        raise RuntimeError('Could not prepare the read-only Kiro agent for this project.')
+    if not agent_override:
+        # Without the project agent the run would use the user's own agent and
+        # the command-line trust flag, with no project path limit (and, for a
+        # read-only run, an agent that may pre-approve shell); refuse instead.
+        raise RuntimeError(_AGENT_NOT_PREPARED.format(kind='read-only ' if read_only else ''))
     kiro_args = kiro_chat_args(settings, resume_id=resume_id, read_only=read_only, agent_override=agent_override)
     cmd, _ = build_kiro_command(kiro_args, cwd=cwd)
     if USE_WSL:
@@ -491,8 +641,9 @@ def run_kiro_for_json(prompt: str, cwd: str, app_state=None, timeout: int = 60,
     default_agent = '' if (effective.get('agent') or '').strip() else _kiro_default_agent_name()
     agent_override = ensure_project_agent(Path(cwd), effective, default_agent_name=default_agent,
                                           read_only=read_only)
-    if read_only and not agent_override:
-        logger.warning('run_kiro_for_json: could not prepare the read-only agent in %s; not running', cwd)
+    if not agent_override:
+        # Same refusal as run_kiro_stream; callers treat None as "no result".
+        logger.warning('run_kiro_for_json: %s', _AGENT_NOT_PREPARED.format(kind='read-only ' if read_only else ''))
         return None
     cmd, _ = build_kiro_command(
         kiro_chat_args(effective, read_only=read_only, agent_override=agent_override),

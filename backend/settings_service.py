@@ -12,12 +12,22 @@ Two layers, both stored as plain JSON on the local filesystem:
   project (the same rule this codebase already applies to the user's kiro-cli
   model default).
 
+The tool-trust preset and the selected agent are the exception: the
+project folder travels with an import, so its ``project.json`` cannot grant
+trust. Both come from the app-owned ``project_catalog`` record, which only
+the settings API and the build request write; a project without a record
+gets ``files_and_shell`` and no agent. ``project.json`` keeps a copy of them
+as data. A settings save writes the record only when it chooses one of them,
+and binds the choice to the directory whose settings the user was shown
+(see ``update_project_settings``).
+
 Every field maps to a ``kiro-cli chat`` flag or to existing generation
 inputs. Nothing here touches ``~/.kiro`` settings: the user's own kiro-cli
 configuration is never read or written, only overridden per invocation via
 command-line flags.
 """
 
+import hashlib
 import json
 import re
 from copy import deepcopy
@@ -25,8 +35,11 @@ from pathlib import Path
 from typing import Any
 
 from config import DATA_DIR, logger
-from errors import InternalError, InvalidRequest
+from errors import Conflict, InternalError, InvalidRequest
 from project_files import app_state_dir, ensure_app_state_dir, resolve_project_path
+from safe_write import write_text_atomic
+from validation import validate_unlinked_project_path
+import project_catalog
 
 APP_SETTINGS_FILE = DATA_DIR / 'settings.json'
 PROJECT_SETTINGS_FILE = 'project.json'
@@ -220,21 +233,37 @@ def validate_settings(payload: dict, base: dict | None = None) -> dict:
 # =============================================================================
 
 def _read_json(path: Path) -> dict | None:
+    """The JSON object in ``path``, or None when it is missing or unreadable.
+
+    Unreadable includes bytes that are not UTF-8 (UnicodeDecodeError) as well
+    as text that is not JSON: both are ValueErrors. A project file can hold
+    either after a Kiro run with shell access.
+    """
     try:
         if not path.is_file():
             return None
         data = json.loads(path.read_text(encoding='utf-8'))
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         logger.warning(f"[SETTINGS] Could not read {path}: {e}")
         return None
 
 
-def _write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-    tmp.replace(path)
+def _write_json(path: Path, data: dict, *, root: Path) -> None:
+    """Atomically replace ``path``, which must sit in an unlinked directory
+    at or below ``root`` and must not itself be a link (see safe_write)."""
+    write_text_atomic(path, json.dumps(data, indent=2) + '\n', root=root)
+
+
+def _read_project_json(project_path: Path) -> dict | None:
+    """``ncfb/project.json`` as a dict, or None when missing, unreadable or
+    reached through a link (the file is inside the project, and a planted link
+    would otherwise feed a host file's contents in as the project's settings)."""
+    path = project_settings_path(project_path)
+    if not validate_unlinked_project_path(path, Path(project_path)):
+        logger.warning(f"[SETTINGS] Ignoring linked {path}")
+        return None
+    return _read_json(path)
 
 
 def _coerce_stored(data: dict | None) -> dict:
@@ -264,7 +293,10 @@ def get_app_settings() -> dict:
 
 def update_app_settings(payload: dict) -> dict:
     settings = validate_settings(payload, base=get_app_settings())
-    _write_json(APP_SETTINGS_FILE, settings)
+    # The data directory is app-owned (and may be a link the user chose); only
+    # the file and its temporary sibling are guarded.
+    APP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(APP_SETTINGS_FILE, settings, root=APP_SETTINGS_FILE.parent)
     logger.info("[SETTINGS] App defaults updated")
     return settings
 
@@ -285,15 +317,15 @@ def _write_project_settings(project_path: Path, settings: dict) -> None:
     # effective-settings auto-persist) must never drop build metadata, which
     # update_project_metadata() owns and which lives outside the settings schema.
     out = dict(settings)
-    existing = _read_json(path)
+    existing = _read_project_json(project_path)
     if isinstance(existing, dict) and isinstance(existing.get('metadata'), dict):
         out['metadata'] = existing['metadata']
-    _write_json(path, out)
+    _write_json(path, out, root=Path(project_path))
 
 
 def load_project_settings(project_path: Path) -> dict | None:
     """Return the stored settings for a project, or None if it has none yet."""
-    data = _read_json(project_settings_path(project_path))
+    data = _read_project_json(project_path)
     return _coerce_stored(data) if data is not None else None
 
 
@@ -322,7 +354,7 @@ def create_project_settings(project_path: Path, overrides: dict | None = None) -
 
 def load_project_metadata(project_path: Path) -> dict:
     """Return the project's metadata sub-object, or ``{}`` if it has none."""
-    data = _read_json(project_settings_path(project_path))
+    data = _read_project_json(project_path)
     md = data.get('metadata') if isinstance(data, dict) else None
     return md if isinstance(md, dict) else {}
 
@@ -337,7 +369,7 @@ def update_project_metadata(project_path: Path, patch: dict) -> dict:
     """
     ensure_app_state_dir(Path(project_path))
     path = project_settings_path(project_path)
-    data = _read_json(path)
+    data = _read_project_json(project_path)
     if not isinstance(data, dict):
         data = {}
     md = data.get('metadata')
@@ -345,8 +377,40 @@ def update_project_metadata(project_path: Path, patch: dict) -> dict:
         md = {}
     md.update(patch)
     data['metadata'] = md
-    _write_json(path, data)
+    _write_json(path, data, root=Path(project_path))
     return md
+
+
+def catalog_trust(project_id, project_path=None) -> tuple[str, str]:
+    """``(tool_trust, agent)`` from the project's catalog record.
+
+    The only source of either value for an existing project. No record, or a
+    value that no longer validates, gives the restricted default: the
+    ``files_and_shell`` preset and no agent. So does a record whose
+    ``dir_identity`` is missing or no longer matches the directory at
+    ``project_path`` (default: the project's conventional location): a
+    folder put at the same path outside the app, or a link now pointing
+    elsewhere, is not the directory the trust was chosen for. It keeps the
+    default until the trust is chosen again for it.
+    """
+    record = project_catalog.get(project_id) if project_id else None
+    tool_trust, agent = TOOL_TRUST_FILES_AND_SHELL, ''
+    if record and not project_catalog.same_directory(
+            record['dir_identity'], project_path or resolve_project_path(project_id)):
+        record = None
+    if record:
+        if record['tool_trust'] in TOOL_TRUST_PRESETS:
+            tool_trust = record['tool_trust']
+        if record['agent'] and AGENT_NAME_RE.match(record['agent']):
+            agent = record['agent']
+    return tool_trust, agent
+
+
+def _with_catalog_trust(project: dict, settings: dict) -> dict:
+    tool_trust, agent = catalog_trust(project.get('id'), project.get('path') or None)
+    if settings.get('tool_trust') == tool_trust and settings.get('agent') == agent:
+        return settings
+    return {**settings, 'tool_trust': tool_trust, 'agent': agent}
 
 
 def effective_project_settings(project: dict) -> dict:
@@ -354,11 +418,16 @@ def effective_project_settings(project: dict) -> dict:
 
     Prefers the persisted file; falls back to legacy top-level keys the
     in-memory entry may carry (component_lib, theme_mode, brand_colors, model)
-    and finally to the app defaults. The result is cached on the entry.
+    and finally to the app defaults. ``tool_trust`` and ``agent`` always come
+    from the catalog (see ``catalog_trust``), never from the file. The result
+    is cached on the entry.
     """
     cached = project.get('settings')
     if isinstance(cached, dict) and cached.get('schema_version') == SETTINGS_VERSION:
-        return cached
+        settings = _with_catalog_trust(project, cached)
+        if settings is not cached:
+            apply_settings_to_project(project, settings)
+        return settings
 
     stored = None
     project_path = Path(project['path']) if project.get('path') else None
@@ -381,11 +450,14 @@ def effective_project_settings(project: dict) -> dict:
             stored = validate_settings(legacy, base=get_app_settings())
         except SettingsValidationError:
             stored = get_app_settings()
+        stored = _with_catalog_trust(project, stored)
         if project_path and project_path.exists():
             try:
                 _write_project_settings(project_path, stored)
             except OSError as e:
                 logger.warning(f"[SETTINGS] Could not persist settings for {project.get('id')}: {e}")
+    else:
+        stored = _with_catalog_trust(project, stored)
 
     apply_settings_to_project(project, stored)
     return stored
@@ -400,13 +472,77 @@ def apply_settings_to_project(project: dict, settings: dict) -> None:
     project['model'] = settings['model']
 
 
+# A project settings payload that carries either key is the explicit choice
+# that grants trust; any other save leaves the catalog record alone.
+TRUST_FIELDS = ('tool_trust', 'agent')
+FOLDER_NOT_CONFIRMED = ('Could not confirm that the project folder is still the one whose settings '
+                        'were loaded, so the tool trust and agent were not changed. Reopen the '
+                        'settings and choose them again.')
+
+
+def directory_token(identity: list[int] | None) -> str | None:
+    """Opaque token for a directory identity (``project_catalog.directory_identity``),
+    or None when the identity is unknown.
+
+    ``GET`` hands it out with the settings it read; a save that chooses the
+    trust must echo it, so the choice applies to the directory the user was
+    shown, not to whatever is at the path when the save arrives.
+    """
+    if identity is None:
+        return None
+    return hashlib.sha256(f'{identity[0]}:{identity[1]}'.encode('ascii')).hexdigest()[:32]
+
+
+def _confirm_directory(identity: list[int] | None, project_path: Path) -> None:
+    if identity is None or not project_catalog.same_directory(identity, project_path):
+        raise Conflict(FOLDER_NOT_CONFIRMED)
+
+
+def _bind_trust(project_id: str, project_path: Path, identity: list[int] | None, settings: dict) -> None:
+    """Write the chosen ``tool_trust`` and ``agent`` bound to ``identity``.
+
+    The directory is checked again just before the write and right after it.
+    If it changed, the record is put back as it was and the save is refused,
+    so the choice is bound neither to the replacement nor, unasked, to the
+    folder moved away.
+    """
+    _confirm_directory(identity, project_path)
+    previous = project_catalog.get(project_id)
+    record = project_catalog.update(project_id, tool_trust=settings['tool_trust'],
+                                    agent=settings['agent'], dir_identity=identity)
+    if project_catalog.same_directory(identity, project_path):
+        return
+    if previous is None:
+        project_catalog.remove(project_id, instance_id=record['instance_id'])
+    else:
+        project_catalog.update(project_id, tool_trust=previous['tool_trust'], agent=previous['agent'],
+                               dir_identity=previous['dir_identity'])
+    raise Conflict(FOLDER_NOT_CONFIRMED)
+
+
 def update_project_settings(project_id: str, payload: dict, app_state):
     """Route handler body: validate, persist, refresh app_state. Returns
-    (dict, status), None for a missing project, or raises InvalidRequest."""
+    (dict, status), None for a missing project, or raises InvalidRequest.
+
+    A payload without ``tool_trust`` or ``agent`` never writes the catalog
+    record: an unrelated save cannot rewrite or rebind the grant. A payload
+    with either one is an explicit choice. It must carry the
+    ``directory_token`` from the ``GET`` whose settings the user chose from,
+    and the directory at the path must keep that identity from the start of
+    the request through the catalog write; otherwise it raises ``Conflict``
+    and the record is left as it was.
+    """
     project = app_state.get_project(project_id)
     project_path = resolve_project_path(project_id, project=project)
+    # Before anything is read or written: the directory this request is about.
+    identity = project_catalog.directory_identity(project_path)
     if not project_path.exists():
         return None
+    chooses_trust = isinstance(payload, dict) and any(k in payload for k in TRUST_FIELDS)
+    if chooses_trust:
+        token = payload.get('directory_token')
+        if identity is None or not isinstance(token, str) or token != directory_token(identity):
+            raise Conflict(FOLDER_NOT_CONFIRMED)
     if not project:
         app_state.set_project(project_id, {'id': project_id, 'name': project_id,
                                            'path': str(project_path), 'status': 'built'})
@@ -418,30 +554,48 @@ def update_project_settings(project_id: str, payload: dict, app_state):
     except SettingsValidationError as e:
         raise InvalidRequest(str(e)) from e
     try:
+        if chooses_trust:
+            _confirm_directory(identity, project_path)
         _write_project_settings(project_path, settings)
+        if chooses_trust:
+            # The catalog record, the only place tool_trust and agent are
+            # read from. Written last, so a failed save never leaves the
+            # record wider than the file.
+            _bind_trust(project_id, project_path, identity, settings)
     except OSError as e:
         logger.warning(f"[SETTINGS] Could not persist settings for {project_id}: {e}")
         raise InternalError('Could not save project settings') from e
     apply_settings_to_project(project, settings)
     logger.info(f"[SETTINGS] Project {project_id} settings updated")
-    return {'settings': settings}, 200
+    return {'settings': settings, 'directory_token': directory_token(identity)}, 200
 
 
 def get_project_settings(project_id: str, app_state):
+    """The effective settings and the ``directory_token`` of the directory
+    they were read from (taken first, so a folder replaced while they are
+    read gets a token that no longer matches)."""
     project = app_state.get_project(project_id)
     project_path = resolve_project_path(project_id, project=project)
+    identity = project_catalog.directory_identity(project_path)
     if not project_path.exists():
         return None
     if not project:
         app_state.set_project(project_id, {'id': project_id, 'name': project_id,
                                            'path': str(project_path), 'status': 'built'})
         project = app_state.get_project(project_id)
-    return {'settings': effective_project_settings(project)}
+    return {'settings': effective_project_settings(project), 'directory_token': directory_token(identity)}
 
 
 # =============================================================================
 # Kiro CLI argument construction
 # =============================================================================
+
+def _kiro_agent_engine_args() -> list[str]:
+    # Deferred on purpose, like _validate_model: kiro_cli imports this module
+    # at call time.
+    from kiro_cli import kiro_agent_engine_args
+    return kiro_agent_engine_args()
+
 
 def kiro_chat_args(settings: dict | None, resume_id: str | None = None, read_only: bool = False,
                    agent_override: str | None = None) -> list[str]:
@@ -464,14 +618,20 @@ def kiro_chat_args(settings: dict | None, resume_id: str | None = None, read_onl
     instead (see ``project_agent``), whose name arrives as ``agent_override``
     and replaces the user's agent choice for the run.
 
-    That agent also confines the file tools to the project directory through
-    ``toolsSettings.*.allowedPaths``. ``--trust-all-tools`` overrides those
+    That agent also scopes the file tools to the project directory through
+    ``toolsSettings.*.allowedPaths`` (verified on kiro-cli 2.x only; see
+    SECURITY.md for 3.x). ``--trust-all-tools`` overrides those
     paths (kiro-cli applies the flag over the agent's settings), so with a
     project agent the ``all_tools`` preset emits no trust flag at all: the
     agent's own ``allowedTools`` pre-approve the MCP and web tools and its
     ``toolsSettings`` pre-approve shell and in-project file access, and anything
     else is refused in non-interactive mode. ``--trust-tools=<names>`` does
     not override the paths, so the other presets are passed unchanged.
+
+    That agent is in the V2 agent format, so the V2 engine is pinned with
+    ``--agent-engine v2`` when the installed CLI offers the option (see
+    ``kiro_cli.kiro_agent_engine_args``, which raises ``KiroCliIncompatible``
+    for a CLI the app cannot run safely). The trust flags are unaffected.
     """
     settings = settings or BUILTIN_DEFAULTS
     args = ['chat']
@@ -484,6 +644,7 @@ def kiro_chat_args(settings: dict | None, resume_id: str | None = None, read_onl
     agent = agent_override or settings.get('agent')
     if agent:
         args.extend(['--agent', agent])
+    args.extend(_kiro_agent_engine_args())
     args.append('--no-interactive')
 
     if read_only:
@@ -516,7 +677,8 @@ def settings_options() -> dict:
                             'MCP servers and web search are off.'},
             {'id': TOOL_TRUST_ALL, 'label': 'All tools (experimental)', 'experimental': True,
              'description': 'Also lets Kiro use your MCP servers and web search without asking. '
-                            "Kiro's file tools still stay inside this project."},
+                            "Kiro's agent settings scope its file tools to this project, but on "
+                            'Kiro CLI 3.x they may not stay inside it.'},
         ],
         'component_libs': list(COMPONENT_LIBS),
         'theme_modes': list(THEME_MODES),

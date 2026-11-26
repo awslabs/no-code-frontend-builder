@@ -1,5 +1,10 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2023 shadcn
+// Modifications Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT AND Apache-2.0
+//
+// Adapted from shadcn/ui (https://github.com/shadcn-ui/ui), which is licensed
+// under the MIT License; THIRD_PARTY_LICENSES.md has its full text. The
+// modifications are licensed under Apache-2.0.
 
 "use client"
 

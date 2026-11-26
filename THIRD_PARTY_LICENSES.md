@@ -11550,6 +11550,53 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Source Code Copied into the Web App
+
+Unlike the packages above, this code was copied into the web app's source tree
+and modified there, and it ships in the web bundle. Each copied file keeps the
+upstream copyright notice and names its source in its header; the
+modifications are licensed under Apache-2.0, like the rest of this project.
+
+### shadcn/ui
+
+- shadcn/ui; version 055aa6b7837b1808456a24beb4c97a677864aa82 -- https://github.com/shadcn-ui/ui/tree/055aa6b7837b1808456a24beb4c97a677864aa82/apps/v4/registry/new-york-v4/ui (components from its new-york style registry, copied and modified; checked against this revision)
+
+Copied into:
+
+- `web-app/src/components/ui/button-variants.ts`, from `button.tsx`
+- `web-app/src/components/ui/button.tsx`, from `button.tsx`
+- `web-app/src/components/ui/dialog.tsx`, from `dialog.tsx`
+- `web-app/src/components/ui/input.tsx`, from `input.tsx`
+- `web-app/src/components/ui/select.tsx`, from `select.tsx`
+- `web-app/src/components/ui/textarea.tsx`, from `textarea.tsx`
+- `web-app/src/components/ui/tooltip.tsx`, from `tooltip.tsx`
+
+License: MIT. License file: https://github.com/shadcn-ui/ui/blob/055aa6b7837b1808456a24beb4c97a677864aa82/LICENSE.md
+
+```text
+MIT License
+
+Copyright (c) 2023 shadcn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Source Parser Runtime Dependency
 
 Bundled with the backend's source parser.

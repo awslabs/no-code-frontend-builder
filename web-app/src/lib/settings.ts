@@ -89,7 +89,7 @@ export const DEFAULT_SETTINGS_OPTIONS: SettingsOptions = {
   effort_levels: ['low', 'medium', 'high', 'xhigh', 'max'],
   tool_trust_presets: [
     { id: 'files_and_shell', label: 'Files and shell only (default)', description: "Kiro edits this project's files and runs commands, such as npm, without asking. Commands are not limited to this folder. MCP servers and web search are off." },
-    { id: 'all_tools', label: 'All tools (experimental)', experimental: true, description: "Also lets Kiro use your MCP servers and web search without asking. Kiro's file tools still stay inside this project." },
+    { id: 'all_tools', label: 'All tools (experimental)', experimental: true, description: "Also lets Kiro use your MCP servers and web search without asking. Kiro's agent settings scope its file tools to this project, but on Kiro CLI 3.x they may not stay inside it." },
   ],
   component_libs: ['cloudscape', 'shadcn', 'mui', 'chakra', 'antd'],
   theme_modes: ['dark', 'light'],
@@ -122,6 +122,40 @@ export function pickBuildSettings(s: Settings): BuildSettings {
   return { model: s.model, effort: s.effort, agent: s.agent, tool_trust: s.tool_trust, reflection: s.reflection }
 }
 
+/** The fields of `next` that differ from `base`, the settings a dialog was
+ *  opened with. The project dialog saves only these, so a tool trust or agent
+ *  it showed from an earlier read (the folder since replaced outside the
+ *  app) is never written back as a new grant unless the user picks it. */
+export function changedSettings(base: Settings, next: Settings): Partial<Settings> {
+  const changed: Record<string, unknown> = {}
+  for (const key of Object.keys(next) as (keyof Settings)[]) {
+    if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) changed[key] = next[key]
+  }
+  return changed as Partial<Settings>
+}
+
+/** Project settings as the backend returns them, with an opaque token for
+ *  the directory they were read from (null when its identity is unknown). */
+export interface ProjectSettings {
+  settings: Settings
+  directory_token: string | null
+}
+
+/** A project settings save: changed fields, plus the directory token when
+ *  it chooses the tool trust or agent. */
+export type ProjectSettingsPatch = Partial<Settings> & { directory_token?: string }
+
+/** What the project dialog saves: the fields the user changed (see
+ *  changedSettings) and, when the tool trust or agent is among them, the
+ *  directory token of the read the dialog showed. The backend grants a trust
+ *  or agent choice only to that directory and refuses it (409) without the
+ *  token or once another folder is at the project's path. */
+export function projectSettingsPatch(opened: Settings, next: Settings, directoryToken: string | null): ProjectSettingsPatch {
+  const patch: ProjectSettingsPatch = changedSettings(opened, next)
+  if (directoryToken && ('tool_trust' in patch || 'agent' in patch)) patch.directory_token = directoryToken
+  return patch
+}
+
 // The HTTP calls live in lib/api.ts; these keep the signatures callers use.
 // Every one of them throws an ApiError with the body's `error` (or
 // `HTTP <status>`) on a non-2xx, and reads a non-JSON body as `{}`.
@@ -134,11 +168,11 @@ export function saveAppSettings(apiUrl: string, patch: Partial<Settings>): Promi
   return api.settings.saveApp(apiUrl, patch)
 }
 
-export function fetchProjectSettings(apiUrl: string, projectId: string): Promise<Settings> {
+export function fetchProjectSettings(apiUrl: string, projectId: string): Promise<ProjectSettings> {
   return api.settings.getProject(apiUrl, projectId)
 }
 
-export function saveProjectSettings(apiUrl: string, projectId: string, patch: Partial<Settings>): Promise<Settings> {
+export function saveProjectSettings(apiUrl: string, projectId: string, patch: ProjectSettingsPatch): Promise<ProjectSettings> {
   return api.settings.saveProject(apiUrl, projectId, patch)
 }
 

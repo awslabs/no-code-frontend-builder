@@ -16,7 +16,6 @@ const { findKiroCliViaLoginShell } = require('./kiro-cli-path');
 const {
   isAllowedPermission,
   isLoopbackUrl,
-  shouldAttachBackendAuth,
   powershellEncodedCommandArgs,
 } = require('./security-utils');
 
@@ -29,10 +28,11 @@ let mainWindowCreated = false;
 // 'ipc' loggers by default.
 const log = createLogger('main');
 
-// Flask lifecycle (spawn, health probe, shutdown, orphan and dev-server
-// cleanup) lives in backend-process.js; main.js supplies the Electron-side
+// Flask lifecycle (spawn, readiness, shutdown and dev-server cleanup) lives
+// in backend-process.js; main.js supplies the Electron-side
 // path lookups and the kiro-cli resolver. The per-launch API token generated
-// there is the one setupBackendRequestAuth attaches to renderer requests.
+// there is the one setupBackendRequestAuth attaches to renderer requests,
+// and only while that launch's backend is serving.
 const backend = createBackendProcess({
   backendDir: () => getAppPath('backend'),
   baseDir: () => (app.isPackaged ? path.join(process.resourcesPath, 'app') : __dirname),
@@ -44,8 +44,6 @@ const backend = createBackendProcess({
   },
 });
 const FLASK_PORT = backend.port;
-const FLASK_API_TOKEN = backend.token;
-const FLASK_API_TOKEN_HEADER = backend.tokenHeader;
 
 // Platform detection
 const isWindows = process.platform === 'win32';
@@ -110,11 +108,10 @@ function setupBackendRequestAuth() {
     urls: [`http://127.0.0.1:${FLASK_PORT}/api/*`],
   };
 
+  // Token for the main frame while this launch's backend serves; once it has
+  // exited, the request is cancelled (see authorizeRendererRequest).
   session.defaultSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
-    if (shouldAttachBackendAuth(details, getMainFrame(), FLASK_PORT)) {
-      details.requestHeaders[FLASK_API_TOKEN_HEADER] = FLASK_API_TOKEN;
-    }
-    callback({ requestHeaders: details.requestHeaders });
+    callback(backend.authorizeRendererRequest(details, getMainFrame()));
   });
 }
 
@@ -669,10 +666,8 @@ app.whenReady().then(async () => {
     }
   }
 
-  // Kill any orphaned Flask processes from previous runs
-  backend.killOrphanedProcesses();
-
-  // Start Flask backend
+  // Start Flask backend. Whatever else listens on its port is left alone:
+  // when the port is taken the backend exits and waitForFlask says so.
   backend.startFlask();
 
   try {
@@ -683,7 +678,7 @@ app.whenReady().then(async () => {
     createWindow();
 
   } catch (err) {
-    dialog.showErrorBox('Startup Error', err.message);
+    dialog.showErrorBox(err.title || 'Startup Error', err.message);
     app.quit();
   }
 });

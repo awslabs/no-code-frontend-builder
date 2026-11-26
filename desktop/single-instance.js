@@ -4,11 +4,11 @@
 /**
  * Allow one running copy of the app.
  *
- * The backend listens on a fixed port (5050) and startup frees that port
- * (killOrphanedProcesses), so a second copy used to kill the first copy's
- * backend and start its own with a new API token; every request from the
- * first window then failed. macOS coalesces a second launch into the running
- * app, but Windows starts a second process.
+ * The backend listens on a fixed port (5050), so two copies cannot both run
+ * it, and a second copy's quit handlers would stop the first copy's project
+ * dev servers. (Startup used to free the port by killing its listener, so a
+ * second copy killed the first copy's backend outright.) macOS coalesces a
+ * second launch into the running app, but Windows starts a second process.
  *
  * Returns true when this process holds the lock. The caller must quit and
  * skip all startup and shutdown work otherwise. A later launch focuses the

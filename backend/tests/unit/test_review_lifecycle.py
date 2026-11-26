@@ -51,7 +51,7 @@ def preview(tmp_path, monkeypatch):
     monkeypatch.setattr(settings_service, 'APP_SETTINGS_FILE', tmp_path / 'settings.json')
     monkeypatch.setattr('preview_plugins.sync_preview_plugins', lambda path: None)
     monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
-    monkeypatch.setattr(vps, '_port_open', lambda port: True)
+    monkeypatch.setattr(vps, '_serves', lambda process, port: True)
     monkeypatch.setattr(project_service.time, 'sleep', lambda seconds: None)
     process = FakeProcess()
     launch = Mock(return_value=(process, 5555))
@@ -465,7 +465,7 @@ def test_real_preview_process_is_serializable_and_stopped(tmp_path, monkeypatch)
         assert json.loads(json.dumps(project_service.get_project('project', state)))['id'] == 'project'
         assert process_manager.stop_project_dev_server('project', state) == {'status': 'stopped'}
         assert process.poll() is not None
-        assert not vps._port_open(result['port'])
+        assert not process_manager._port_accepts(result['port'])
         entry = state.get_project('project')
         assert entry is not None and vps.PREVIEW_KEY not in entry
     finally:

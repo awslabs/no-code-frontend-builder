@@ -98,6 +98,7 @@ def test_rejects_commands_that_choose_the_program(dev_command):
     'pnpm install --frozen-lockfile', 'yarn install --ignore-scripts',
     'npm run dev', 'npm start', 'yarn dev', 'pnpm run dev', 'bun run dev',
     'npm run dev -- --strictPort',
+    'npm --legacy-peer-deps true run dev', 'npm --legacy-peer-deps false run dev',
 ])
 def test_accepts_ordinary_launcher_commands(cmd):
     cfg = _good()
@@ -241,6 +242,9 @@ def spy(monkeypatch):
     monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/bin/npm')
     monkeypatch.setattr(process_manager.shutil, 'which', lambda name: f'/fake/bin/{name}')
     monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    # These tests pin argv/cwd/env; readiness has its own tests.
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: 'child')
     return s
 
 
@@ -296,3 +300,46 @@ def test_start_with_config_env_port_sets_only_the_port(tmp_path, spy):
 
     (_argv, kw), = spy.popen_calls
     assert kw['env']['PORT'].isdigit()
+
+
+@pytest.mark.parametrize('dev_command, before_port', [
+    ('npm run dev', ['run', 'dev', '--', '-p']),
+    ('npm --legacy-peer-deps true run dev', ['--legacy-peer-deps', 'true', 'run', 'dev', '--', '-p']),
+    ('pnpm dev', ['dev', '-p']),
+    ('pnpm --legacy-peer-deps true run dev', ['--legacy-peer-deps', 'true', 'run', 'dev', '-p']),
+    ('yarn dev', ['dev', '-p']),
+    ('bun run dev', ['run', 'dev', '-p']),
+], ids=['npm', 'npm-option-value', 'pnpm', 'pnpm-option-value', 'yarn', 'bun'])
+def test_start_with_config_binds_a_nextjs_import_to_loopback(tmp_path, spy, dev_command, before_port):
+    """next dev without -H listens like Node's listen(port): one dual-stack
+    socket on '::', on every interface. lsof shows it as one IPv6 wildcard,
+    which proves ::1 only, so its 127.0.0.1 answer was never the preview's
+    and the import never previewed. A Next.js import is bound to 127.0.0.1,
+    as a Vite one is with --host."""
+    cfg = _good()
+    cfg.update({'type': 'nextjs', 'dev_command': dev_command, 'port_arg': 'cli:-p', 'install_commands': []})
+
+    process_manager.start_with_config('p', tmp_path, cfg, {'id': 'p', 'dev_process': None}, AppState())
+
+    (argv, _kw), = spy.popen_calls
+    assert argv[1:1 + len(before_port)] == before_port, argv
+    assert argv[1 + len(before_port)].isdigit(), argv
+    assert argv[2 + len(before_port):] == ['-H', '127.0.0.1'], argv
+
+
+@pytest.mark.parametrize('overrides', [
+    {},  # Vite: --strictPort --host 127.0.0.1, as before
+    {'type': 'cra', 'dev_command': 'npm start', 'port_arg': 'env:PORT'},
+    {'type': 'unknown', 'port_arg': 'cli:--port'},
+], ids=['vite', 'cra', 'unknown'])
+def test_start_with_config_gives_the_host_flag_to_nextjs_only(tmp_path, spy, overrides):
+    """Control: other import types get no -H, which their CLIs may not take."""
+    cfg = _good()
+    cfg.update({'install_commands': [], **overrides})
+
+    process_manager.start_with_config('p', tmp_path, cfg, {'id': 'p', 'dev_process': None}, AppState())
+
+    (argv, _kw), = spy.popen_calls
+    assert '-H' not in argv, argv
+    if not overrides:
+        assert argv[-3:] == ['--strictPort', '--host', '127.0.0.1'], argv

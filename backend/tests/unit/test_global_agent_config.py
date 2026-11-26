@@ -22,6 +22,8 @@ def isolated_agents(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'native-home')
     monkeypatch.setattr(kiro_cli, '_kiro_agents_cache', {'result': None, 'at': 0.0})
     monkeypatch.setattr(kiro_cli, '_kiro_default_agent_name', lambda: 'restricted')
+    # ensure_project_agent never creates the project root itself.
+    (tmp_path / 'project').mkdir()
 
 
 def write_agent(home, name, config):

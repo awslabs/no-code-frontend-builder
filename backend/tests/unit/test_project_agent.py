@@ -21,6 +21,8 @@ def native_agent_home(tmp_path, monkeypatch):
     monkeypatch.setattr(global_agent_config, 'USE_WSL', False)
     monkeypatch.setattr(pa, 'USE_WSL', False)
     monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'home')
+    # ensure_project_agent never creates the project root itself.
+    (tmp_path / 'proj').mkdir()
 
 
 def _scope(project: Path) -> str:
@@ -68,7 +70,20 @@ def test_file_tools_are_scoped_to_the_absolute_project_path(tmp_path):
     assert 'trustAllTools' not in data
     assert 'allowedTools' not in data
     assert 'permissions' not in data, 'the V3 block is ignored by kiro-cli 2.x and must not suggest otherwise'
-    assert 'limited to this project directory' in data['description']
+    assert 'scope the file tools to this project directory' in data['description']
+
+
+@pytest.mark.parametrize('read_only', [False, True])
+def test_the_description_does_not_promise_that_file_tools_stay_in_the_project(tmp_path, read_only):
+    # The folder limit was verified on kiro-cli 2.x only; on 3.x the default
+    # --trust-tools may not keep the file tools inside (see SECURITY.md).
+    project = tmp_path / 'proj'
+    pa.ensure_project_agent(project, BUILTIN_DEFAULTS, read_only=read_only)
+    description = json.loads(pa.agent_file_for(project, read_only=read_only).read_text(encoding='utf-8'))['description']
+    assert 'limited to this project' not in description
+    assert ('Its settings scope the file tools to this project directory; '
+            'on Kiro CLI 3.x that limit may not hold.') in description
+    assert ('Read-only: its only tools are read, glob and grep.' in description) is read_only
 
 
 def test_blanket_trust_is_stripped_from_a_user_agent(tmp_path):
@@ -84,6 +99,7 @@ def test_blanket_trust_is_stripped_from_a_user_agent(tmp_path):
         'permissions': {'rules': [{'capability': 'fs_write', 'effect': 'allow'}]},
     }))
     project = tmp_path / 'videoplayer-clone'
+    project.mkdir()
     # Default preset (files and shell only): no MCP, no blanket trust, no V3 block.
     name = pa.ensure_project_agent(project, {**BUILTIN_DEFAULTS, 'model': 'gpt-5.6-sol', 'agent': 'ankit'})
     assert name == 'ncfb-videoplayer-clone'
@@ -160,8 +176,9 @@ def test_other_presets_keep_their_flags_with_a_project_agent():
 
 
 def test_without_a_project_agent_the_historical_flag_remains():
-    # ensure_project_agent returns None only when the agent file cannot be
-    # written; the run then falls back to the preset's command-line flag.
+    # kiro_chat_args itself still emits the preset's flag without an agent;
+    # run_kiro_stream and run_kiro_for_json never get that far (see
+    # test_unwritable_agent_file_refuses_the_run).
     assert kiro_chat_args(BUILTIN_DEFAULTS) == [
         'chat', '--no-interactive', '--trust-tools=read,write,shell,glob,grep,code']
 
@@ -190,29 +207,26 @@ def test_run_kiro_stream_passes_only_the_scoped_agent(tmp_path, monkeypatch):
     assert _rendered(tmp_path)['toolsSettings']['write'] == {'allowedPaths': [_scope(tmp_path)]}
 
 
-def test_unwritable_agent_file_falls_back_to_the_flag(tmp_path, monkeypatch):
-    import io
+@pytest.mark.parametrize('runner', ['stream', 'json'])
+def test_unwritable_agent_file_refuses_the_run(tmp_path, monkeypatch, runner):
+    # Without the project agent, the run would fall back to the user's agent
+    # and the command-line trust flag with no project path limit.
     import kiro_cli
-    import kiro_integration
-    captured: dict = {}
-
-    class FakeProc:
-        stdout = io.StringIO('')
-        returncode = 0
-        def wait(self):
-            return 0
-        def poll(self):
-            return 0
+    started: list = []
 
     def no_mkdir(self, *args, **kwargs):
         raise PermissionError('read-only project')
     monkeypatch.setattr(Path, 'mkdir', no_mkdir)
-    monkeypatch.setattr(kiro_cli.subprocess, 'Popen', lambda cmd, **kw: captured.setdefault('cmd', cmd) and FakeProc())
+    monkeypatch.setattr(kiro_cli.subprocess, 'Popen', lambda *a, **k: started.append(a))
+    monkeypatch.setattr(kiro_cli.subprocess, 'run', lambda *a, **k: started.append(a))
     monkeypatch.setattr(kiro_cli, 'get_kiro_bin', lambda: '/bin/kiro-cli')
     monkeypatch.setattr(kiro_cli, 'USE_WSL', False)
-    list(kiro_integration.run_kiro_stream('hello', str(tmp_path), None, settings=BUILTIN_DEFAULTS))
-    assert captured['cmd'] == ['/bin/kiro-cli', 'chat', '--no-interactive',
-                               '--trust-tools=read,write,shell,glob,grep,code']
+    if runner == 'stream':
+        with pytest.raises(RuntimeError, match='Kiro was not started'):
+            list(kiro_cli.run_kiro_stream('hello', str(tmp_path), None, settings=BUILTIN_DEFAULTS))
+    else:
+        assert kiro_cli.run_kiro_for_json('hello', str(tmp_path), settings=BUILTIN_DEFAULTS) is None
+    assert started == []
 
 
 # ---------------------------------------------------------------------------

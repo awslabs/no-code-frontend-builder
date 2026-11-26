@@ -83,13 +83,15 @@ export function SettingsPanel({
   // An experimental tool-trust preset is confirmed before it is applied.
   const [confirmTrust, setConfirmTrust] = useState<ToolTrust | null>(null)
 
-  // Reset the draft whenever the dialog opens with a new value
+  // Reset the draft whenever the dialog opens with a new value. The error is
+  // cleared only on opening: a failed project save can reload the value
+  // (another folder is at the project's path) and its message must stay.
   useEffect(() => {
-    if (open) {
-      setDraft(value)
-      setError(null)
-    }
+    if (open) setDraft(value)
   }, [open, value])
+  useEffect(() => {
+    if (open) setError(null)
+  }, [open])
 
   const patch = (p: Partial<Settings>) => setDraft(d => ({ ...d, ...p }))
   const brand: BrandColors = draft.brand_colors ?? DEFAULT_BRAND_COLORS

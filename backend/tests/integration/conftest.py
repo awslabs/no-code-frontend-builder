@@ -27,9 +27,11 @@ def signed_in_kiro(monkeypatch):
 @pytest.fixture(autouse=True)
 def allow_unauthenticated_local_api(monkeypatch):
     """The local API fails closed; route tests opt into the credential-free
-    source-development mode explicitly (see backend/conftest.py)."""
+    source-development mode explicitly (see backend/conftest.py), which
+    admits the Flask test client's ``Host: localhost`` only by this addition."""
     import app
     monkeypatch.setattr(app, 'API_ALLOW_UNAUTHENTICATED', True)
+    monkeypatch.setattr(app, 'API_DEV_ALLOWED_HOSTS', (*app.API_DEV_ALLOWED_HOSTS, 'localhost'))
 
 
 @pytest.fixture

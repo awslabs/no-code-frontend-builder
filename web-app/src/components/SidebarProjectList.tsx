@@ -6,10 +6,11 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { FolderOpen, ChevronDown, Search, X, Loader2, Plus, ArrowRight, PenLine, Copy } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { IMPORT_HINT } from '@/lib/importHint'
+import { BUILDING_ACTION_HINT, isProjectBuilding } from '@/lib/projectActions'
 
 const MAX_SIDEBAR_PROJECTS = 5
 
-type Project = { id: string; name: string; port?: number; mtime?: number }
+type Project = { id: string; name: string; port?: number; mtime?: number; status?: string }
 
 interface SidebarProjectListProps {
   projectsList: Project[]
@@ -37,6 +38,12 @@ export function SidebarProjectList({
   onViewAllProjects,
 }: SidebarProjectListProps) {
   const [searchQuery, setSearchQuery] = useState('')
+  // Rename, duplicate and delete wait for a running first build to finish.
+  const actionsLocked = (p: Project) => deletingProjects.has(p.id) || isProjectBuilding(p)
+  const actionTitle = (p: Project, label: string) => (isProjectBuilding(p) ? `${label}: ${BUILDING_ACTION_HINT.toLowerCase()}` : label)
+  const actionOpacity = (p: Project, whileDeleting: string) => deletingProjects.has(p.id)
+    ? whileDeleting
+    : isProjectBuilding(p) ? 'opacity-0 group-hover:opacity-40' : 'opacity-0 group-hover:opacity-100'
 
   const filteredProjects = useMemo(() => {
     if (!searchQuery.trim()) return projectsList.slice(0, MAX_SIDEBAR_PROJECTS)
@@ -120,31 +127,31 @@ export function SidebarProjectList({
                     </button>
                     <button
                       onClick={e => renameProject(p.id, e)}
-                      className={`p-1 rounded-md hover:bg-violet-500/20 text-fg-40 hover:text-violet-400 transition-all ${
-                        deletingProjects.has(p.id) ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'
+                      className={`p-1 rounded-md hover:bg-violet-500/20 text-fg-40 hover:text-violet-400 transition-all disabled:cursor-not-allowed ${
+                        actionOpacity(p, 'opacity-0')
                       }`}
-                      disabled={deletingProjects.has(p.id)}
-                      title="Rename project"
+                      disabled={actionsLocked(p)}
+                      title={actionTitle(p, 'Rename project')}
                     >
                       <PenLine className="w-3 h-3" />
                     </button>
                     <button
                       onClick={e => duplicateProject(p.id, e)}
-                      className={`p-1 rounded-md hover:bg-violet-500/20 text-fg-40 hover:text-violet-400 transition-all ${
-                        deletingProjects.has(p.id) ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'
+                      className={`p-1 rounded-md hover:bg-violet-500/20 text-fg-40 hover:text-violet-400 transition-all disabled:cursor-not-allowed ${
+                        actionOpacity(p, 'opacity-0')
                       }`}
-                      disabled={deletingProjects.has(p.id)}
-                      title="Duplicate project"
+                      disabled={actionsLocked(p)}
+                      title={actionTitle(p, 'Duplicate project')}
                     >
                       <Copy className="w-3 h-3" />
                     </button>
                     <button
                       onClick={e => deleteProject(p.id, e)}
-                      title="Delete project"
-                      className={`p-1 rounded-md hover:bg-red-500/20 text-fg-40 hover:text-red-400 transition-all ${
-                        deletingProjects.has(p.id) ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      title={actionTitle(p, 'Delete project')}
+                      className={`p-1 rounded-md hover:bg-red-500/20 text-fg-40 hover:text-red-400 transition-all disabled:cursor-not-allowed ${
+                        actionOpacity(p, 'opacity-100')
                       }`}
-                      disabled={deletingProjects.has(p.id)}
+                      disabled={actionsLocked(p)}
                     >
                       {deletingProjects.has(p.id) ? (
                         <Loader2 className="w-3 h-3 animate-spin text-red-400" />

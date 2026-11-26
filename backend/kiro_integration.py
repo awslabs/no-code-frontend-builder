@@ -4,16 +4,15 @@
 """Kiro CLI interaction: prompt loading, output parsing, build/chat/spec streaming."""
 
 import re
-import socket
 import subprocess
 import shutil
 import tempfile
-import time
 from datetime import datetime, UTC
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import local_server
 from config import APP_VERSION, PROMPT_DIR, PROJECTS_DIR, logger
 from project_files import project_fingerprint, resolve_project_path
 from sse import sse_event
@@ -24,6 +23,7 @@ from validation import validate_unlinked_project_path
 import chat_log
 import design_system_service
 import kiro_thread
+import project_catalog
 import reference_image_service
 from settings_service import (
     SettingsValidationError, create_project_settings, effective_project_settings,
@@ -548,7 +548,10 @@ def generate_spec(project_id, request_data, app_state):
     system_prompt = load_prompt('generate_spec')
     full_prompt = f"{system_prompt}\n\nAnalyze this application and generate a spec:\n\n{all_code}"
 
-    settings = effective_project_settings(project) if project else get_app_settings()
+    # A project on disk but not yet registered in this process (after a
+    # relaunch, before the list reloads) still takes its tool trust and agent
+    # from the catalog, never from the app defaults.
+    settings = effective_project_settings(project or {'id': project_id, 'path': str(project_path)})
 
     def generate():
         for line in run_kiro_stream(full_prompt, str(project_path), app_state, settings=settings):
@@ -635,17 +638,88 @@ class _BuildRun:
     """Mutable lifecycle state shared by the build phases and cleanup.
 
     ``created_here`` / ``owned_project`` record what this request reserved
-    (and therefore what cleanup may delete); ``completed`` flips only after
-    the finalize phase so ``_cleanup_partial_build`` is a no-op for a
-    successful build; ``dev_process`` is tracked separately so a dev server
-    spawned before registration is still killed on failure.
+    (and therefore what cleanup may delete); ``instance_id`` is the catalog
+    record created with the reservation, checked before every later write;
+    ``project_path`` / ``dir_identity`` are the reserved folder and its
+    ``[st_dev, st_ino]``, checked with it; ``completed`` flips only after the
+    finalize phase so ``_cleanup_partial_build`` is a no-op for a successful
+    build; ``saved`` flips as soon as v0 exists, after which cleanup stops
+    the preview but never deletes the project; ``dev_process`` is the
+    build's first dev server and ``spawned`` every dev server this build
+    started (that one and the final restart's), the only processes its
+    cleanup stops once v0 is saved.
     """
 
     def __init__(self) -> None:
         self.created_here = False
         self.completed = False
+        self.saved = False
         self.dev_process: Any = None
+        self.spawned: list[Any] = []
         self.owned_project: dict[str, Any] | None = None
+        self.instance_id: str | None = None
+        self.project_path: Path | None = None
+        self.dir_identity: list[int] | None = None
+
+
+def _owns_reserved_directory(run: _BuildRun) -> bool:
+    """True while the folder at the reserved path is still the one reserved.
+
+    A folder moved away and replaced outside the app keeps the path, the
+    state entry and the catalog record, but not the directory identity.
+    An identity that is unknown, at reservation or now (no inode number, or
+    a failing stat), never matches: ownership that cannot be established is
+    not ownership.
+    """
+    return (run.dir_identity is not None and run.project_path is not None
+            and project_catalog.same_directory(run.dir_identity, run.project_path))
+
+
+class BuildSuperseded(RuntimeError):
+    """The build can no longer establish that it owns the project it reserved:
+    the project was deleted or replaced under its id, or its folder's
+    identity cannot be read."""
+
+
+def _build_owns_project(run: _BuildRun, app_state, safe_name: str) -> bool:
+    """True while this build still owns ``safe_name``.
+
+    The registered state entry, the catalog instance and the folder itself
+    (its directory identity, so a folder replaced outside the app is caught
+    too) must still be the ones reserved.
+    """
+    with app_state.project_lock(safe_name):
+        owns_entry = run.owned_project is not None and app_state.get_project(safe_name) is run.owned_project
+        owns_record = run.instance_id is not None and project_catalog.instance_id(safe_name) == run.instance_id
+        owns_dir = _owns_reserved_directory(run)
+    return owns_entry and owns_record and owns_dir
+
+
+def _require_build_ownership(run: _BuildRun, app_state, safe_name: str) -> None:
+    """Raise BuildSuperseded unless this build still owns ``safe_name``.
+
+    Delete, rename and duplicate refuse a project that is still building, so
+    this does not fire in normal use. It guards the app's own steps after a
+    long one (npm install, the Kiro run, each reflection pass) against a
+    project that was removed and recreated under the same id meanwhile, or
+    replaced outside the app. It runs between steps: what Kiro itself wrote
+    during a run, before the change was noticed, stays where it was written.
+    """
+    if not _build_owns_project(run, app_state, safe_name):
+        logger.warning(f"[BUILD] {safe_name} was removed or replaced during its build; "
+                       "discarding the rest of the build")
+        raise BuildSuperseded('This project was removed or replaced while it was building, so the '
+                              'build stopped. Files Kiro wrote before that was noticed may remain.')
+
+
+def _own_processes(run: _BuildRun) -> list[Any]:
+    """The dev servers this build started, newest first (the final restart's,
+    then the first one)."""
+    procs: list[Any] = []
+    for proc in (*reversed(run.spawned), run.dev_process):
+        if proc is not None and all(proc is not seen for seen in procs):
+            procs.append(proc)
+    return procs
 
 
 def _cleanup_partial_build(run: _BuildRun, app_state, safe_name: str, project_path: Path) -> None:
@@ -655,14 +729,40 @@ def _cleanup_partial_build(run: _BuildRun, app_state, safe_name: str, project_pa
     early return, any raised exception, AND the GeneratorExit path (client
     cancelled the build). Must stay a no-op on success: a completed build's
     project is preserved.
+
+    Once the build is ``saved`` (v0 is on disk) the project is the user's:
+    only the dev servers this build started are stopped, and the entry it
+    registered becomes a ``built`` project, which the start endpoint can
+    retry. A preview such a retry started meanwhile is not this build's and
+    is left running. Nothing is deleted. If the folder at the path is no
+    longer provably the one reserved (replaced outside the app, or its
+    identity unreadable), or its catalog record is no longer this build's,
+    the entry is dropped instead, so the folder there is not adopted as
+    this project. A version published by another request (opening the
+    project while it builds publishes an ``Imported`` v0), or a history
+    that cannot be read, keeps the folder this build created the same way.
     """
     # Deferred on purpose: tests monkeypatch process_manager.kill_process_tree.
     from process_manager import kill_process_tree
+    from snapshot_service import has_published_version
 
     if run.completed:
         return
-    for proc in {id(pr): pr for pr in ((run.owned_project or {}).get('dev_process'), run.dev_process)
-                 if pr is not None}.values():
+    own = _own_processes(run)
+    stop = list(own)
+    if not run.saved:
+        # Before v0 the project is deleted below together with its entry: a
+        # server a start put on that entry while it was building would
+        # outlive its folder, so it goes with it, as on delete.
+        entry_proc = (run.owned_project or {}).get('dev_process')
+        if entry_proc is not None and all(entry_proc is not proc for proc in stop):
+            stop.insert(0, entry_proc)
+    for proc in stop:
+        if getattr(proc, 'returncode', None) is not None:
+            # Already stopped and reaped (the restart stops the servers it
+            # replaces): its ID may belong to another process by now, such
+            # as the preview a retry started, so it is not signalled again.
+            continue
         try:
             kill_process_tree(proc)
         # Deliberately broad: this is the build's `finally`; a raise here
@@ -674,14 +774,57 @@ def _cleanup_partial_build(run: _BuildRun, app_state, safe_name: str, project_pa
     # the directory between removing the state and deleting the files.
     with app_state.project_lock(safe_name):
         current_project = app_state.get_project(safe_name)
+        # Checked under the lock the start endpoint holds while it publishes
+        # its baseline, so a version it published is seen here.
+        if run.saved or (run.created_here and has_published_version(project_path)):
+            owned = run.owned_project if current_project is run.owned_project else None
+            if not (_owns_reserved_directory(run)
+                    and project_catalog.instance_id(safe_name) == run.instance_id):
+                # v0 left with the folder that was moved away (or the folder
+                # cannot be verified, or its record was removed or replaced).
+                # The one at this path is not provably this build's: drop the
+                # entry (and its Kiro session) rather than describe that
+                # folder with it. The record stays; its identity grants the
+                # folder at the path nothing.
+                if owned is not None:
+                    app_state.remove_project(safe_name)
+                logger.warning(f"[BUILD] {safe_name}: the saved folder or its record was replaced outside "
+                               "the app or cannot be verified; leaving the folder at its path in place")
+                return
+            if owned is not None:
+                owned.update({'status': 'built', 'has_conversation': True})
+                preview = owned.get('dev_process')
+                # ``stop`` is ``own`` once saved; it also holds a server a
+                # start put on the entry, stopped above when only a version
+                # another request published keeps the folder.
+                if preview is None or any(preview is proc for proc in stop):
+                    owned.update({'port': None, 'dev_process': None})
+            logger.info(f"[BUILD] {safe_name} was saved before the build stopped; keeping it")
+            return
         if run.owned_project is not None and current_project is run.owned_project:
             app_state.remove_project(safe_name)
-        if (run.created_here and project_path.exists()
-                and (current_project is None or current_project is run.owned_project)):
+        # Only a folder still carrying this build's catalog instance is ours
+        # to delete; a project created under the same id since then is not,
+        # and neither is a folder put at this path outside the app (a
+        # different directory identity).
+        record_is_ours = (run.instance_id is not None
+                          and project_catalog.instance_id(safe_name) == run.instance_id)
+        deletable = (run.created_here and record_is_ours and project_path.exists()
+                     and (current_project is None or current_project is run.owned_project))
+        if deletable and not _owns_reserved_directory(run):
+            logger.warning(f"[BUILD] {safe_name}: the folder was replaced outside the app; "
+                           "leaving it in place")
+            deletable = False
+        if deletable:
             try:
                 shutil.rmtree(project_path)
             except OSError as exc:
                 logger.warning(f"[BUILD] Could not remove partial project {safe_name}: {exc}")
+        if record_is_ours:
+            try:
+                project_catalog.remove(safe_name, instance_id=run.instance_id)
+            except OSError as exc:
+                logger.warning(f"[BUILD] Could not remove the catalog record of {safe_name}: {exc}")
 
 
 def _reserve_build_directory(run: _BuildRun, app_state, safe_name: str, project_name: str,
@@ -702,6 +845,36 @@ def _reserve_build_directory(run: _BuildRun, app_state, safe_name: str, project_
             # Lost a same-name race with a concurrent build: the
             # other request owns the directory — do not touch it.
             return False
+        # The folder just created; its identity binds the record's trust to
+        # it and is checked, with the instance id, before every later write.
+        dir_identity = project_catalog.directory_identity(project_path)
+        if dir_identity is None:
+            # Without it no later check could tell this folder from one put
+            # here outside the app, so the build writes nothing. It removes
+            # nothing either: the lock does not stop another program, and
+            # without an identity the folder at the path cannot be shown to
+            # be the one just created, so even an empty-folder rmdir could
+            # remove someone else's.
+            logger.warning(f"[BUILD] {safe_name}: the file system reports no directory identity; "
+                           "refusing to build into a folder that cannot be verified, and leaving it in place")
+            raise BuildSuperseded('The build stopped before writing anything: the file system did not '
+                                  'report an identity for the new project folder, so the build could not '
+                                  'verify that the folder stays its own. The folder is left in place; '
+                                  'delete it before using this name again.')
+        # A fresh catalog record: the trust chosen for this build, and the
+        # instance id every later write of this build is checked against.
+        try:
+            record = project_catalog.create(safe_name, tool_trust=settings['tool_trust'],
+                                            agent=settings['agent'], dir_identity=dir_identity)
+        except OSError:
+            try:
+                project_path.rmdir()
+            except OSError as exc:
+                logger.warning(f"[BUILD] Could not remove the reserved folder {safe_name}: {exc}")
+            raise
+        run.instance_id = record['instance_id']
+        run.project_path = project_path
+        run.dir_identity = dir_identity
         run.created_here = True
         run.owned_project = {
             'id': safe_name,
@@ -737,69 +910,90 @@ def _copy_template(project_path: Path, settings: dict) -> None:
     set_initial_color_scheme(project_path, settings.get('theme_mode', 'light'))
 
 
-def _install_dependencies(project_path: Path) -> str | None:
+def _install_dependencies(project_path: Path, warnings: list[str] | None = None) -> str | None:
     """Phase 3: run npm install. Returns the npm path, or None when npm is missing.
 
-    An install *failure* is logged but deliberately not fatal — Kiro's run
-    installs the component library itself and the dev-server restart at the
-    end picks up new dependencies.
+    An install *failure* is deliberately not fatal — Kiro's run installs the
+    component library itself and the dev-server restart at the end installs
+    again — but it is reported: its message is appended to ``warnings`` for
+    the stream to show, so an offline or proxied machine learns why.
     """
     # Deferred on purpose: tests monkeypatch process_manager.find_npm_executable.
-    from process_manager import find_npm_executable
+    from process_manager import INSTALL_TIMEOUT_S, _run_install, find_npm_executable
 
     npm_path = find_npm_executable()
     if not npm_path:
         logger.error("[BUILD] npm not found - cannot proceed")
         return None
 
-    logger.info(f"[BUILD] npm install in {project_path} (ui-only)")
-    try:
-        result = subprocess.run(
-            [npm_path, 'install'],
-            cwd=str(project_path),
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=180
-        )
-        if result.returncode != 0:
-            logger.error(f"[BUILD] npm install failed: {result.stderr[:300] if result.stderr else 'no output'}")
-        else:
-            logger.info("[BUILD] npm install done (ui-only)")
-    except (OSError, subprocess.SubprocessError) as e:
-        logger.error(f"[BUILD] npm install error: {e}")
+    failure = _run_install([npm_path, 'install'], project_path, 'BUILD', INSTALL_TIMEOUT_S)
+    if failure and warnings is not None:
+        warnings.append(f'{failure.message} The build will continue and install again when it finishes.')
     return npm_path
 
 
+# How long the build waits for its first dev server before going on (the old
+# fixed wait), and how many fresh ports it tries when another program
+# answers on the one it was given.
+FIRST_PREVIEW_WAIT_S = 5.0
+FIRST_PREVIEW_ATTEMPTS = 3
+
+
 def _start_dev_server(run: _BuildRun, project_path: Path, npm_path: str) -> int:
-    """Phase 4: start the Vite dev server on a free port and wait for it."""
+    """Phase 4: start the Vite dev server on a free port and wait for it.
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('', 0))
-        port = s.getsockname()[1]
-
-    logger.info("[BUILD] Starting dev server...")
-    logger.info(f"[BUILD] Using port {port}")
-    logger.info("[BUILD] Starting standard dev server")
-    run.dev_process = subprocess.Popen(
-        [npm_path, 'run', 'dev', '--', '--port', str(port), '--host', '127.0.0.1'],
-        cwd=str(project_path),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True
+    Returns the port preview_ready names. It is never a port on which
+    another program was seen answering: a port taken before the spawn, or a
+    listener outside this server's process group while it starts, gets this
+    server stopped and a fresh port tried. A server that exits or is still
+    starting at the deadline is kept, as before, without proof that it
+    serves: the renderer shows the URL only after the final restart, which
+    starts a server on this port again and checks it the same way.
+    """
+    # Deferred on purpose: process_manager -> kiro_integration cycle, and
+    # tests monkeypatch these process_manager helpers.
+    from process_manager import (
+        _find_free_port, _port_accepts, _port_in_use, _port_taken, _wait_for_preview, kill_process_tree,
     )
 
-    for _ in range(10):
-        time.sleep(0.5)
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(('localhost', port)) == 0:
-                    logger.info(f"[BUILD] Standard server ready on port {port}")
-                    break
-        except OSError as exc:
-            logger.debug('dev server wait: ignoring %s', exc, exc_info=True)
-    return port
+    logger.info("[BUILD] Starting dev server...")
+    failure = None
+    for _ in range(FIRST_PREVIEW_ATTEMPTS):
+        port = _find_free_port()
+        logger.info(f"[BUILD] Using port {port}")
+        failure = _port_taken(port)
+        if failure:
+            continue
+        # --strictPort: if another program took the port meanwhile, Vite exits
+        # instead of serving the next port while preview_ready names this one.
+        run.dev_process = subprocess.Popen(
+            [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
+            cwd=str(project_path),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        run.spawned.append(run.dev_process)
+        local_server.report_group_started(run.dev_process)
+        failure = _wait_for_preview(run.dev_process, port, FIRST_PREVIEW_WAIT_S)
+        if failure is None:
+            logger.info(f"[BUILD] Standard server ready on port {port}")
+            return port
+        # A server that exited while something still answers on its port
+        # lost the port (to a listener lsof may not see): try another one.
+        lost_port = failure.kind == 'PortInUse' or (failure.kind == 'PreviewExited' and _port_accepts(port))
+        if not lost_port:
+            logger.warning(f"[BUILD] {failure.message} The build goes on; the final restart starts it again.")
+            return port
+        failure = _port_in_use(port)
+        logger.warning(f"[BUILD] {failure.message} Trying another port.")
+        if getattr(run.dev_process, 'returncode', None) is None:
+            kill_process_tree(run.dev_process)
+        # Otherwise the readiness wait has already reaped it (and reported
+        # its group stopped): its ID may be another process's by now, so it
+        # is not signalled.
+        run.dev_process = None
+    raise failure or RuntimeError('no port for the preview server')
 
 
 def _compose_build_prompt(project_path: Path, requirements: str,
@@ -885,10 +1079,12 @@ def _stream_kiro_build(kiro_prompt: str, project_path: Path, app_state, settings
 
 
 def _run_build_reflection(project_path: Path, modified_files: list, settings: dict, app_state,
-                          resume_id: str | None = None):
+                          resume_id: str | None = None, owns_project=None):
     """Phase 6: reflection/validation loop, honoring the project's settings.
 
     ``resume_id`` is the build's conversation, so the fix passes continue it.
+    ``owns_project`` is checked before each validation and fix pass, which
+    run the project's compiler and Kiro in the folder.
     """
     # Deferred on purpose: code_validator imports this module (cycle), and tests
     # monkeypatch code_validator.run_reflection_loop.
@@ -904,49 +1100,105 @@ def _run_build_reflection(project_path: Path, modified_files: list, settings: di
             app_state=app_state,
             settings=settings,
             resume_id=resume_id,
+            owns_project=owns_project,
         )
 
 
-def _finalize_build(run: _BuildRun, project_path: Path, safe_name: str, file_tracker,
+def _finalize_build(run: _BuildRun, project_path: Path, safe_name: str, file_tracker, app_state,
                     model_used: str | None = None, effort_selected: str = '',
                     chat_entry: dict | None = None):
     """Phase 7: cut v0, restart the dev server, and mark the build complete.
 
     ``run.completed`` flips before the final event so a disconnect at the last
-    yield no longer counts as a partial build for cleanup. ``chat_entry``
+    yield no longer counts as a partial build for cleanup. Each write is
+    preceded by an ownership check (``_require_build_ownership``). ``chat_entry``
     (``request``, ``reply``, ``time``) is written to the chat log with the
     version just cut; a failed build is removed, so it is never logged.
+
+    A preview that cannot start does not fail the build: the source and v0
+    are kept and the restart yields ``preview_unavailable`` before
+    ``complete``, so the client offers a retry instead of announcing a ready
+    app. ``run.saved`` flips as soon as v0 is published, at the rename
+    itself (create_version's ``on_published``), so no later failure (inside
+    create_version after the rename, the chat log or metadata write, the
+    restart, a disconnect) removes the project (see
+    ``_cleanup_partial_build``). A failed metadata write is a stream
+    warning. The chat log writer logs and drops its own filesystem errors,
+    so those reach the log only; anything else it raises is a warning.
+
+    The restart checks ownership before its cache removal, install and
+    spawn, and ownership is checked again after the restart and once more
+    immediately before the build is marked complete, after any
+    ``preview_unavailable`` (the client can hold the stream at that event),
+    so a folder replaced meanwhile is neither used nor adopted. A restart
+    that stopped at a check which passes again by then (a stat that failed
+    once, or a folder moved away and back) has stopped the first server and
+    started none: ``preview_unavailable`` says so.
     """
     # v0: the initial build, cut after reflection and before the dev-server restart.
     # Deferred on purpose: tests monkeypatch snapshot_service.create_version.
     from snapshot_service import create_version
+    _require_build_ownership(run, app_state, safe_name)
+
+    def v0_published() -> None:
+        # Called by create_version right after the rename that publishes
+        # v0, before its own bookkeeping: whatever raises after that, v0
+        # exists and cleanup must keep it. Also called when the rename
+        # raised but v0 may exist anyway (its directory is there, or that
+        # could not be checked). Nothing reads the history back to find
+        # out, so an unreadable history cannot hide v0.
+        run.saved = True
+
     version = create_version(project_path, 'Initial build', 'build',
-                             files_modified=file_tracker.get_modified_files())
+                             files_modified=file_tracker.get_modified_files(),
+                             on_published=v0_published)
+    # v0 exists: from here on the source and v0 are the user's, whatever
+    # happens to the writes below, the preview or the stream.
+    run.saved = True
+    version_number = version.get('version') if isinstance(version, dict) else None
+    warnings: list[str] = []
     if chat_entry is not None:
-        chat_log.append_entry(
-            project_path, mode='build', request=chat_entry.get('request', ''),
-            reply=chat_entry.get('reply', ''), time=chat_entry.get('time'),
-            version=version.get('version') if isinstance(version, dict) else None,
-            files=file_tracker.get_modified_files(),
-        )
-    # Resolve the effort kiro-cli effectively ran at. An explicit build-screen
-    # choice wins; otherwise kiro-cli's default is per-model (chat.modelDefaults),
-    # so look it up for the model actually used. None means "unknown / CLI
-    # built-in default" — the session log records modelId but never effort.
-    effort_used = (effort_selected or '').strip() or None
-    if effort_used is None and model_used:
-        from kiro_cli import _kiro_default_effort_for_model
-        effort_used = _kiro_default_effort_for_model(model_used) or None
-    # Complete the build metadata: finish time, the version just cut, the model
-    # kiro-cli actually used, and the effort it effectively ran at (both None
-    # fall back to the configured settings already stored flat).
-    update_project_metadata(project_path, {
-        'creation_complete': datetime.now(UTC).isoformat(),
-        'project_version': version.get('version') if isinstance(version, dict) else None,
-        'model_used': model_used,
-        'effort_used': effort_used,
-    })
+        _require_build_ownership(run, app_state, safe_name)
+        try:
+            chat_log.append_entry(
+                project_path, mode='build', request=chat_entry.get('request', ''),
+                reply=chat_entry.get('reply', ''), time=chat_entry.get('time'),
+                version=version_number, files=file_tracker.get_modified_files(),
+            )
+        # Deliberately broad: v0 is saved, so a lost chat-log entry never
+        # fails (and removes) the build. append_entry logs and drops its
+        # own filesystem errors without raising, so those show no warning;
+        # anything else it raises (text it cannot encode) is a warning.
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[BUILD] {safe_name}: could not record the build in the chat log: {exc}")
+            warnings.append('The first version is saved, but the build could not be added to the chat history.')
+    _require_build_ownership(run, app_state, safe_name)
+    try:
+        # Resolve the effort kiro-cli effectively ran at. An explicit build-screen
+        # choice wins; otherwise kiro-cli's default is per-model (chat.modelDefaults),
+        # so look it up for the model actually used. None means "unknown / CLI
+        # built-in default" — the session log records modelId but never effort.
+        effort_used = (effort_selected or '').strip() or None
+        if effort_used is None and model_used:
+            from kiro_cli import _kiro_default_effort_for_model
+            effort_used = _kiro_default_effort_for_model(model_used) or None
+        # Complete the build metadata: finish time, the version just cut, the model
+        # kiro-cli actually used, and the effort it effectively ran at (both None
+        # fall back to the configured settings already stored flat).
+        update_project_metadata(project_path, {
+            'creation_complete': datetime.now(UTC).isoformat(),
+            'project_version': version_number,
+            'model_used': model_used,
+            'effort_used': effort_used,
+        })
+    # Deliberately broad: as above, the metadata is informational and v0 is
+    # saved; a failed write must not fail (and remove) the build.
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[BUILD] {safe_name}: could not record the build metadata: {exc}")
+        warnings.append(f'The first version is saved, but the build details could not be recorded: {exc}')
     yield sse_event({'status': 'version', 'version': version})
+    for message in warnings:
+        yield sse_event({'status': 'warning', 'message': message})
 
     # Restart dev server so new deps and Vite's cache reflect the build.
     # Deferred on purpose: tests monkeypatch process_manager.restart_dev_server_after_change.
@@ -954,8 +1206,44 @@ def _finalize_build(run: _BuildRun, project_path: Path, safe_name: str, file_tra
     owned = run.owned_project
     if owned is None:  # pragma: no cover - reservation precedes finalize
         raise RuntimeError('build finalized without a reserved project entry')
-    yield from restart_dev_server_after_change(owned, project_path, 'BUILD')
+    _require_build_ownership(run, app_state, safe_name)
+    # The restart checks ownership before each step that uses the folder and
+    # reports the server it starts, so cleanup can stop exactly that one.
+    # Records every restart check that failed or raised (the restart then
+    # stops without an event).
+    failed_checks: list[bool] = []
 
+    def owns_for_restart() -> bool:
+        try:
+            owns = _build_owns_project(run, app_state, safe_name)
+        except Exception:
+            failed_checks.append(True)
+            raise
+        if not owns:
+            failed_checks.append(True)
+        return owns
+
+    yield from restart_dev_server_after_change(
+        owned, project_path, 'BUILD', owns_project=owns_for_restart, on_spawn=run.spawned.append)
+    # A restart that lost ownership stops quietly; never complete on it.
+    _require_build_ownership(run, app_state, safe_name)
+    if failed_checks:
+        # The folder is provably the build's again, but the restart stopped
+        # at the check that failed: the first server is stopped and none
+        # was started. Without this the client would show the stopped
+        # server's URL as a ready app instead of offering Retry.
+        logger.warning(f"[BUILD] {safe_name}: an ownership check failed during the preview restart and "
+                       "passes again; the build is kept without a preview")
+        yield sse_event({'status': 'preview_unavailable',
+                         'message': 'The preview was not restarted because the project folder could not '
+                                    'be verified at that moment. Retry the preview.'})
+
+    # Last check, after every event above: the client can hold the stream
+    # at preview_unavailable (the restart's or the one just above) for as
+    # long as it likes, and the folder can be replaced, or its identity
+    # become unreadable, meanwhile. A build that no longer owns the folder
+    # is not finished on it; cleanup keeps the files and drops the entry.
+    _require_build_ownership(run, app_state, safe_name)
     owned['status'] = 'built'
     owned['has_conversation'] = True
     run.completed = True
@@ -1042,15 +1330,22 @@ def build_project_stream(request_data, app_state):
             _copy_template(project_path, settings)
 
             yield sse_event({'type': 'step', 'status': 'setup', 'message': 'Installing dependencies...'})
-            npm_path = _install_dependencies(project_path)
+            install_warnings: list[str] = []
+            npm_path = _install_dependencies(project_path, install_warnings)
             if not npm_path:
                 yield sse_event({'error': 'npm not found. Please ensure Node.js is installed and in PATH.'})
                 return
+            for message in install_warnings:
+                yield sse_event({'status': 'warning', 'message': message})
 
             yield sse_event({'type': 'step', 'status': 'starting', 'message': 'Starting implementation...'})
+            # npm install is a long step: never start a dev server (the
+            # folder's own scripts) in a folder that replaced ours meanwhile.
+            _require_build_ownership(run, app_state, safe_name)
             port = _start_dev_server(run, project_path, npm_path)
 
             logger.info(f"[BUILD] Project {safe_name} setup complete, starting Kiro...")
+            _require_build_ownership(run, app_state, safe_name)
             create_project_settings(project_path, settings)
             # Seed build metadata (preserved alongside settings in project.json).
             # created_started is set now; creation_complete/project_version/
@@ -1091,21 +1386,25 @@ def build_project_stream(request_data, app_state):
                 logger.error(f"[BUILD] Kiro exited with code {exit_code} for {safe_name}")
                 yield sse_event({'error': _exit_error(exit_code, build_result, 'the build did not complete')})
                 return
+            _require_build_ownership(run, app_state, safe_name)
             # Before reflection, whose passes start conversations of their own.
             kiro_thread.record_thread(run.owned_project, str(project_path), kiro_prompt, None,
                                       sessions_before, build_result)
 
+            # Each pass runs the project's compiler or Kiro in the folder: stop
+            # at the next one if the folder is no longer this build's.
             yield from _run_build_reflection(project_path, file_tracker.get_modified_files(),
                                              settings, app_state,
-                                             resume_id=kiro_thread.resume_id_for(run.owned_project))
-            yield from _finalize_build(run, project_path, safe_name, file_tracker,
+                                             resume_id=kiro_thread.resume_id_for(run.owned_project),
+                                             owns_project=lambda: _build_owns_project(run, app_state, safe_name))
+            yield from _finalize_build(run, project_path, safe_name, file_tracker, app_state,
                                        model_used=build_result.get('model_used'),
                                        effort_selected=settings.get('effort', ''),
                                        chat_entry={'request': requirements, 'reply': '\n'.join(build_reply),
                                                    'time': sent_at})
 
         except GeneratorExit:
-            if run.created_here and not run.completed:
+            if run.created_here and not run.completed and not run.saved:
                 logger.info(f"[BUILD] Build for {safe_name} cancelled by the client; cleaning up")
             raise
         # SSE error boundary, deliberately broad: a raise would truncate the

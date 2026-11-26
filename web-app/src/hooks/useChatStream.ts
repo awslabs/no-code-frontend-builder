@@ -17,6 +17,7 @@ import { useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { api, errorMessage, readJsonOrEmpty, type ErrorBody } from '@/lib/api'
 import { readSseStream } from '@/lib/sse'
+import { previewUnavailable, PREVIEW_UNAVAILABLE_TITLE, streamWarning } from '@/lib/previewStatus'
 import type { StreamEvent } from '@/types/api'
 
 // Shown when a Build-mode run changed no project files (a question, or a run
@@ -35,6 +36,10 @@ export type ChatStreamDeps = {
   historyOpen: boolean
   fetchHistory: () => void
   refreshPreview: () => void
+  /** Why the preview is down when the "source saved, preview unavailable" panel shows; otherwise null. */
+  previewUnavailable: string | null
+  /** Show (message) or clear (null) the "source saved, preview unavailable" panel. */
+  setPreviewUnavailable: (message: string | null) => void
   projectStreamSignal: () => AbortController
   isAbort: (error: unknown) => boolean
 }
@@ -95,6 +100,10 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
       }
 
       const filesModified: string[] = []
+      // A preview that was already down stays down: with no dev server the
+      // backend restarts nothing and sends no preview_unavailable, so the
+      // edit must not be announced as ready or refresh a preview that is gone.
+      let previewError: string | null = deps.previewUnavailable
 
       await readSseStream<StreamEvent>(response, data => {
         // Track thread status
@@ -116,6 +125,14 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
         if (data.status === 'restarting') {
           setEditLogs(prev => [...prev, {type: 'detail', content: '🔄 Refreshing dev server...'}])
         }
+        const warning = streamWarning(data)
+        if (warning) setEditLogs(prev => [...prev, {type: 'error', content: `⚠ ${warning}`}])
+        const unavailable = previewUnavailable(data)
+        if (unavailable) {
+          previewError = unavailable
+          deps.setPreviewUnavailable(unavailable)
+          setEditLogs(prev => [...prev, {type: 'error', content: `⚠ ${PREVIEW_UNAVAILABLE_TITLE}: ${unavailable}`}])
+        }
         if (data.status === 'version' && data.version) {
           const version = data.version
           deps.setCurrentVersion(version.version)
@@ -136,17 +153,20 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
           deps.setHasConversation(true)  // Mark that we now have conversation history
           if (deps.historyOpen) deps.fetchHistory()
           // Refresh preview after the server restart completes. Nothing
-          // changed and no restart ran, so a reload would only lose state.
-          if (!unchanged) setTimeout(deps.refreshPreview, 2000)
+          // changed and no restart ran, so a reload would only lose state;
+          // a preview that did not come back shows the Retry panel instead.
+          if (!unchanged && !previewError) setTimeout(deps.refreshPreview, 2000)
           // Show native notification (works even when app is in background)
           if (window.noCodeFrontendBuilder?.showNotification) {
             window.noCodeFrontendBuilder.showNotification(
-              unchanged ? 'Kiro replied' : '✨ Updates complete!',
+              unchanged ? 'Kiro replied' : previewError ? 'Preview unavailable' : '✨ Updates complete!',
               unchanged
                 ? NO_CHANGES_MESSAGE
-                : filesModified.length > 0
-                  ? `Modified: ${filesModified.slice(0, 3).join(', ')}${filesModified.length > 3 ? '...' : ''}`
-                  : 'Your changes are ready!'
+                : previewError
+                  ? 'Your changes were saved, but the preview could not restart.'
+                  : filesModified.length > 0
+                    ? `Modified: ${filesModified.slice(0, 3).join(', ')}${filesModified.length > 3 ? '...' : ''}`
+                    : 'Your changes are ready!'
             )
           }
         }

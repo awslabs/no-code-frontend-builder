@@ -18,7 +18,7 @@ async function startup(platform) {
   const commands = [];
   const events = [];
   const backend = {
-    killOrphanedProcesses: noop, startFlask: () => events.push('backend'), waitForFlask: noop,
+    startFlask: () => events.push('backend'), waitForFlask: noop,
   };
   const modules = {
     electron: {

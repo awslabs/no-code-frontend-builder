@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
-const { registerIpcHandlers } = require('../ipc-handlers.js');
+const { registerIpcHandlers, IMPORT_TRUST_MESSAGE } = require('../ipc-handlers.js');
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -176,7 +176,21 @@ describe('select-folder', () => {
       properties: ['openDirectory'],
       title: 'Select Project Folder',
       buttonLabel: 'Import Project',
+      message: IMPORT_TRUST_MESSAGE,
     });
+  });
+
+  it('says to import only trusted projects before analysis starts', async () => {
+    const opened = [];
+    const { ipc, trusted } = setup({
+      dialog: { showOpenDialog: async (win, opts) => { opened.push(opts); return { canceled: true, filePaths: [] }; } },
+    });
+    await ipc.invoke('select-folder', trusted());
+    const { message } = opened[0];
+    assert.match(message, /^Import only projects you trust\./);
+    assert.match(message, /Analysis sends project content to Kiro/);
+    assert.match(message, /installs, previews and Kiro's commands run with your Mac account's access/);
+    assert.doesNotMatch(message, /sandbox/i, 'nothing here is a sandbox');
   });
 
   it('returns null when cancelled and for untrusted senders (no dialog shown)', async () => {

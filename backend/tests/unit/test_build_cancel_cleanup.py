@@ -37,7 +37,9 @@ def build_env(tmp_path, monkeypatch):
     monkeypatch.setattr(kiro_integration, 'PROJECTS_DIR', projects)
     # resolve_project_path() reads PROJECTS_DIR from project_files.
     monkeypatch.setattr(project_files, 'PROJECTS_DIR', projects)
-    monkeypatch.setattr(kiro_integration.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda s: None)
+    # Fake dev servers listen nowhere: do not wait for the first one.
+    monkeypatch.setattr(kiro_integration, 'FIRST_PREVIEW_WAIT_S', 0.0)
     monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/test/npm')
     import settings_service
     monkeypatch.setattr(settings_service, 'APP_SETTINGS_FILE', tmp_path / 'settings.json')
@@ -113,8 +115,10 @@ def test_completed_build_keeps_resources(build_env, monkeypatch, close_at_comple
     def finished_kiro(*args, **kwargs):
         yield 'Finished writing the app.'
 
-    def restart(project, *args):
+    def restart(project, *args, on_spawn=None, **_checks):
         project['dev_process'] = replacement_dev
+        if on_spawn is not None:
+            on_spawn(replacement_dev)
         yield 'data: {"status": "restarting"}\n\n'
 
     monkeypatch.setattr(kiro_integration, 'run_kiro_stream', finished_kiro)
@@ -212,15 +216,23 @@ def test_cancellation_closes_active_kiro_before_deleting_project(build_env, monk
     assert killed == [fake_dev]
 
 
-def test_cancellation_during_restart_cleans_up_replacement_dev_server(build_env, monkeypatch):
+def test_cancellation_during_restart_stops_both_servers_but_keeps_the_saved_build(build_env, monkeypatch):
+    """The restart runs after v0 is cut: a cancel there stops the original
+    and the replacement dev server, but the saved source, v0 and catalog
+    record stay, as a built project whose preview can be retried."""
+    import project_catalog
+    import snapshot_service
+
     projects, killed, fake_dev = build_env
     replacement_dev = FakeProc()
 
     def finished_kiro(*args, **kwargs):
         yield 'Finished writing the app.'
 
-    def restart(project, *args):
+    def restart(project, *args, on_spawn=None, **_checks):
         project['dev_process'] = replacement_dev
+        if on_spawn is not None:
+            on_spawn(replacement_dev)
         yield 'data: {"status": "restarting"}\n\n'
 
     monkeypatch.setattr(kiro_integration, 'run_kiro_stream', finished_kiro)
@@ -234,9 +246,13 @@ def test_cancellation_during_restart_cleans_up_replacement_dev_server(build_env,
         pytest.fail('Dev server did not restart')
     gen.close()
 
-    assert state.get_project('my-app') is None
-    assert not (projects / 'my-app').exists()
     assert killed == [replacement_dev, fake_dev]
+    entry = state.get_project('my-app')
+    assert entry is not None and entry['status'] == 'built'
+    assert entry['port'] is None and entry['dev_process'] is None
+    assert (projects / 'my-app' / 'src' / 'App.tsx').is_file()
+    assert [v['version'] for v in snapshot_service._iter_versions(projects / 'my-app')] == [0]
+    assert project_catalog.instance_id('my-app') is not None
 
 
 def test_cancel_does_not_remove_replacement_state_or_kill_its_process(build_env):

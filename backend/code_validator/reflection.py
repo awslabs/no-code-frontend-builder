@@ -3,7 +3,7 @@
 
 """Reflection loop: runs the diagnostic checks, dedupes issues, and drives fix passes.
 
-Holds run_code_validation (the six-check orchestrator), the issue
+Holds run_code_validation (the five-check orchestrator), the issue
 de-duplication and fix-prompt helpers, and run_reflection_loop, which
 yields structured SSE events into the build/chat streams.
 """
@@ -11,7 +11,7 @@ yields structured SSE events into the build/chat streams.
 import logging
 import time as _time
 from datetime import datetime, UTC
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from sse import sse_event
 from code_validator.models import (
     CheckResult,
@@ -25,7 +25,7 @@ import dataclasses
 from pathlib import Path
 
 from validation import validate_unlinked_project_path
-from code_validator.tsc import get_diagnostics_batch, run_tsc_check
+from code_validator.tsc import run_tsc_check
 from code_validator.imports import check_import_export_consistency
 from code_validator.routes import validate_route_definitions
 from code_validator.mock_data import validate_mock_data_shapes
@@ -229,12 +229,28 @@ def contained_modified_files(paths: list[str], project_path: str) -> list[str]:
     return kept
 
 
+def _crashed_check(check: str, t0: float) -> CheckResult:
+    """The record for a check that raised: failed, and reached no result."""
+    return CheckResult(
+        check=check, passed=False, issue_count=0,
+        duration_ms=(_time.monotonic() - t0) * 1000,
+        not_checked=f'the {check} check stopped with an internal error',
+    )
+
+
 def run_code_validation(params: CriticParams) -> CriticVerdict:
-    """Run the full 6-check diagnostic suite and return a structured verdict.
+    """Run the full 5-check diagnostic suite and return a structured verdict.
 
     This function is read-only — it never creates, modifies, or deletes files.
     Each check is wrapped in try/except so one failure doesn't block others.
-    Always returns exactly 6 CheckResult entries.
+    Always returns exactly 5 CheckResult entries.
+
+    The status is ``'fail'`` when any error was found, else ``'incomplete'``
+    when a check reached no result (no compiler, a crash), else ``'pass'``.
+
+    There is no per-file ``tsc`` check: it ran ``npx tsc <files>`` outside
+    the project, where npx downloads an unrelated package, and a file list
+    makes tsc ignore the project's configuration anyway.
     """
     params = dataclasses.replace(
         params, modified_files=contained_modified_files(params.modified_files, params.project_path))
@@ -246,11 +262,20 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
     try:
         tsc_result = run_tsc_check(params.project_path, params.build_scope)
         tsc_errors = tsc_result.get('errors', [])
+        tsc_passed = tsc_result.get('success', False)
+        tsc_not_checked = None
+        if not tsc_passed and not tsc_errors:
+            # Not checked (no compiler, or it could not run), or failed without
+            # naming a source error: not a pass, but nothing for a fix pass to
+            # act on, so no issue is recorded and the verdict is incomplete.
+            tsc_not_checked = tsc_result.get('reason') or 'the TypeScript check reached no result'
+            logger.warning("tsc not checked: %s", tsc_not_checked)
         checks_run.append(CheckResult(
             check='tsc',
-            passed=tsc_result.get('success', False),
+            passed=tsc_passed,
             issue_count=len(tsc_errors),
             duration_ms=(_time.monotonic() - t0) * 1000,
+            not_checked=tsc_not_checked,
         ))
         for e in tsc_errors:
             issues.append(CriticIssue(
@@ -263,34 +288,9 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
             ))
     except Exception:
         logger.exception("tsc check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='tsc', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
+        checks_run.append(_crashed_check('tsc', t0))
 
-    # CHECK 2: getDiagnostics on Modified Files (batched)
-    t0 = _time.monotonic()
-    try:
-        batch_size = 10
-        diag_issues: list[CriticIssue] = []
-        for i in range(0, len(params.modified_files), batch_size):
-            batch = params.modified_files[i:i + batch_size]
-            diag_issues.extend(get_diagnostics_batch(batch))
-        checks_run.append(CheckResult(
-            check='diagnostics',
-            passed=len(diag_issues) == 0,
-            issue_count=len(diag_issues),
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
-        issues.extend(diag_issues)
-    except Exception:
-        logger.exception("diagnostics check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='diagnostics', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
-
-    # CHECK 3: Import/Export Consistency
+    # CHECK 2: Import/Export Consistency
     t0 = _time.monotonic()
     try:
         ie_issues = check_import_export_consistency(
@@ -305,12 +305,9 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
         issues.extend(ie_issues)
     except Exception:
         logger.exception("import/export check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='import-export', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
+        checks_run.append(_crashed_check('import-export', t0))
 
-    # CHECK 4: Route Definition Validation
+    # CHECK 3: Route Definition Validation
     t0 = _time.monotonic()
     try:
         route_files = [
@@ -330,12 +327,9 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
         issues.extend(route_issues)
     except Exception:
         logger.exception("route validation check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='routes', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
+        checks_run.append(_crashed_check('routes', t0))
 
-    # CHECK 5: Mock Data Shape Validation
+    # CHECK 4: Mock Data Shape Validation
     t0 = _time.monotonic()
     try:
         mock_files = [
@@ -355,12 +349,9 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
         issues.extend(mock_issues)
     except Exception:
         logger.exception("mock data shape check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='mock-data', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
+        checks_run.append(_crashed_check('mock-data', t0))
 
-    # CHECK 6: Stub/Empty Handler Detection
+    # CHECK 5: Stub/Empty Handler Detection
     t0 = _time.monotonic()
     try:
         tsx_files = [
@@ -380,14 +371,16 @@ def run_code_validation(params: CriticParams) -> CriticVerdict:
         issues.extend(stub_issues)
     except Exception:
         logger.exception("stub handler check failed unexpectedly")
-        checks_run.append(CheckResult(
-            check='stub-handlers', passed=False, issue_count=0,
-            duration_ms=(_time.monotonic() - t0) * 1000,
-        ))
+        checks_run.append(_crashed_check('stub-handlers', t0))
 
-    # Deduplicate (tsc and getDiagnostics may report the same error)
+    # Deduplicate (checks may report the same error)
     deduped = deduplicate_issues(issues)
-    status = 'fail' if any(i.severity == 'error' for i in deduped) else 'pass'
+    if any(i.severity == 'error' for i in deduped):
+        status = 'fail'
+    elif any(c.not_checked for c in checks_run):
+        status = 'incomplete'
+    else:
+        status = 'pass'
 
     return CriticVerdict(
         status=status,
@@ -413,6 +406,7 @@ def run_reflection_loop(
     model: str = '',
     settings: dict | None = None,
     resume_id: str | None = None,
+    owns_project: Callable[[], bool] | None = None,
 ) -> Generator[str, None, None]:
     """Yield SSE-formatted strings for the generate → validate → fix loop.
 
@@ -422,11 +416,20 @@ def run_reflection_loop(
     passes continue it so Kiro knows what it just wrote. Without one, each
     pass runs in a conversation of its own.
 
+    ``owns_project`` (a first build passes one) is asked before every
+    validation and every fix pass. Validation runs the project's own
+    compiler and a fix pass runs Kiro in the folder, so once it returns
+    False (the folder was removed or replaced) the loop stops without either,
+    and the caller's own ownership check reports why.
+
     Integrates into the existing build_project_stream / chat_with_project
     generator pattern. Each yield is ``f"data: {json.dumps(event)}\\n\\n"``.
 
     The loop runs at most *max_iterations* fix passes.  It exits early when:
     - The validator returns "pass"
+    - The validator returns "incomplete": no error to fix, but a check (such
+      as a missing project compiler) reached no result. No fix pass runs and
+      the event says "Validation incomplete", never "Validation passed".
     - A fix attempt introduces more issues than the previous iteration
     - An unhandled exception occurs (graceful degradation)
 
@@ -458,6 +461,9 @@ def run_reflection_loop(
                     verdict_to_dict(previous_verdict) if previous_verdict else None
                 ),
             )
+            if owns_project is not None and not owns_project():
+                logger.warning("The project changed during reflection; stopping before validation")
+                return
             verdict = run_code_validation(params)
 
             # STEP 2: Pass → done
@@ -465,6 +471,18 @@ def run_reflection_loop(
                 yield sse_event({
                     "status": "reflecting",
                     "message": "Validation passed",
+                    "iteration": iteration,
+                })
+                return
+
+            # STEP 2b: Incomplete → done, with no fix pass: nothing was found
+            # to repair, but validation did not finish either.
+            if verdict.status == "incomplete":
+                reasons = [c.not_checked for c in verdict.checks_run if c.not_checked]
+                yield sse_event({
+                    "status": "reflecting",
+                    "message": "Validation incomplete: " + (
+                        "; ".join(reasons) or "a check reached no result"),
                     "iteration": iteration,
                 })
                 return
@@ -506,6 +524,9 @@ def run_reflection_loop(
                 return
 
             # STEP 5: Build fix prompt, invoke LLM in the project's conversation
+            if owns_project is not None and not owns_project():
+                logger.warning("The project changed during reflection; stopping before a fix pass")
+                return
             yield sse_event({
                 "status": "reflecting",
                 "message": (

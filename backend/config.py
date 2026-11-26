@@ -122,6 +122,17 @@ API_ALLOWED_ORIGINS = (
     'http://localhost:5173',
     'http://127.0.0.1:5173',
 )
+# The loopback port the backend listens on (desktop/backend-process.js uses
+# the same value).
+API_PORT = 5050
+# Without a token (the source-development opt-in above) nothing else proves a
+# request came from the developer's own Vite renderer, so that mode accepts
+# only these Host values, which defeats DNS rebinding, and only these Origins
+# when an Origin is sent, which keeps out file:// and other opaque-origin
+# pages as well as ordinary websites. The packaged, token-protected app is
+# unaffected.
+API_DEV_ALLOWED_HOSTS = (f'127.0.0.1:{API_PORT}', f'localhost:{API_PORT}')
+API_DEV_ALLOWED_ORIGINS = ('http://localhost:5173', 'http://127.0.0.1:5173')
 
 if not API_TOKEN:
     if API_ALLOW_UNAUTHENTICATED:

@@ -79,6 +79,10 @@ jobs:
         run: npm run test:typecheck
       - name: Unit and browser tests
         run: npm test
+      - name: Test the generated-project source tag transform
+        run: |
+          npm ci --ignore-scripts --prefix ../template/frontend-template
+          node --test tests/previewSourceTags.test.mjs
       - name: Production build
         run: npm run build
       - name: Audit runtime dependencies

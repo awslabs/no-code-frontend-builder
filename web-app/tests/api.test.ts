@@ -71,11 +71,21 @@ test('throwing endpoints: a 2xx unwraps the payload and sends JSON with the righ
   const settings = { version: 1, model: 'x' }
   stubFetch(json({ settings }))
   const saved = await api.settings.saveProject(BASE, 'proj', { model: 'x' })
-  assert.deepEqual(saved, settings)
+  assert.deepEqual(saved, { settings, directory_token: null })
   assert.equal(calls[0].url, `${BASE}/projects/proj/settings`)
   assert.equal(calls[0].init?.method, 'PUT')
   assert.deepEqual(calls[0].init?.headers, { 'Content-Type': 'application/json' })
   assert.equal(calls[0].init?.body, JSON.stringify({ model: 'x' }))
+})
+
+test('project settings come with the directory token of the folder they were read from', async () => {
+  const settings = { version: 1, model: 'x' }
+  stubFetch(json({ settings, directory_token: 'token-a' }))
+  assert.deepEqual(await api.settings.getProject(BASE, 'proj'), { settings, directory_token: 'token-a' })
+  stubFetch(json({ settings, directory_token: 'token-a' }))
+  const saved = await api.settings.saveProject(BASE, 'proj', { tool_trust: 'all_tools', directory_token: 'token-a' })
+  assert.deepEqual(saved, { settings, directory_token: 'token-a' })
+  assert.equal(calls.at(-1)?.init?.body, JSON.stringify({ tool_trust: 'all_tools', directory_token: 'token-a' }))
 })
 
 test('starters keep their own status-based message and do not read a failed body', async () => {

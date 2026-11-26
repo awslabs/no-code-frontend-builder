@@ -29,7 +29,8 @@
 
 import type { Version } from '../types/api.ts'
 import type {
-  DesignSystem, DesignSystemInput, DesignSystemOptions, KiroAgent, Settings, SettingsOptions,
+  DesignSystem, DesignSystemInput, DesignSystemOptions, KiroAgent, ProjectSettings, ProjectSettingsPatch,
+  Settings, SettingsOptions,
 } from './settings.ts'
 import type { Starter, StarterSummary } from './starters.ts'
 
@@ -277,6 +278,13 @@ export type SaveExportResponse = ErrorBody & { filename: string; path: string; b
 // Endpoints, grouped by resource
 // ---------------------------------------------------------------------------
 
+type ProjectSettingsBody = { settings: Settings; directory_token?: unknown }
+
+const projectSettingsBody = (body: ProjectSettingsBody): ProjectSettings => ({
+  settings: body.settings,
+  directory_token: typeof body.directory_token === 'string' && body.directory_token ? body.directory_token : null,
+})
+
 export const api = {
   projects: {
     list: (apiUrl: string) =>
@@ -451,10 +459,10 @@ export const api = {
       requestOrThrow<{ settings: Settings; options: SettingsOptions }>(apiUrl, '/settings'),
     saveApp: async (apiUrl: string, patch: Partial<Settings>): Promise<Settings> =>
       (await requestOrThrow<{ settings: Settings }>(apiUrl, '/settings', jsonInit('PUT', patch))).settings,
-    getProject: async (apiUrl: string, projectId: string): Promise<Settings> =>
-      (await requestOrThrow<{ settings: Settings }>(apiUrl, `/projects/${projectId}/settings`)).settings,
-    saveProject: async (apiUrl: string, projectId: string, patch: Partial<Settings>): Promise<Settings> =>
-      (await requestOrThrow<{ settings: Settings }>(apiUrl, `/projects/${projectId}/settings`, jsonInit('PUT', patch))).settings,
+    getProject: async (apiUrl: string, projectId: string): Promise<ProjectSettings> =>
+      projectSettingsBody(await requestOrThrow<ProjectSettingsBody>(apiUrl, `/projects/${projectId}/settings`)),
+    saveProject: async (apiUrl: string, projectId: string, patch: ProjectSettingsPatch): Promise<ProjectSettings> =>
+      projectSettingsBody(await requestOrThrow<ProjectSettingsBody>(apiUrl, `/projects/${projectId}/settings`, jsonInit('PUT', patch))),
   },
 
   designSystems: {

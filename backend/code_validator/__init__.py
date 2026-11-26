@@ -3,13 +3,13 @@
 
 """Code Validator: read-only diagnostic suite for the code generation pipeline.
 
-Runs a 6-check diagnostic suite on modified files and returns a structured
+Runs a 5-check diagnostic suite on modified files and returns a structured
 CriticVerdict. Never creates, modifies, or deletes files on disk.
 
 The package is organised by check, mirroring its test files:
 
 - ``models``        shared dataclasses and ModifiedFileTracker
-- ``tsc``           TypeScript compile and per-file diagnostics
+- ``tsc``           TypeScript compile with the project's installed compiler
 - ``imports``       import/export consistency and module resolution helpers
 - ``routes``        React Router route definitions
 - ``mock_data``     mock object shapes versus declared types

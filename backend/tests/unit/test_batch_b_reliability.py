@@ -65,7 +65,7 @@ class TestRunKiroStreamLifecycle:
         monkeypatch.setattr(kiro_cli, 'IS_WINDOWS', True)
         monkeypatch.setattr(kiro_cli, 'USE_WSL', True)
         monkeypatch.setattr(kiro_cli, '_kiro_default_agent_name', lambda: '')
-        monkeypatch.setattr(kiro_cli, 'ensure_project_agent', lambda *a, **kw: None)
+        monkeypatch.setattr(kiro_cli, 'ensure_project_agent', lambda *a, **kw: 'ncfb-test')
         monkeypatch.setattr(kiro_cli, 'build_kiro_command', lambda *a, **kw: (['wsl.exe'], False))
         monkeypatch.setattr(kiro_cli.subprocess, 'Popen', lambda *a, **kw: proc)
         monkeypatch.setattr(process_manager, 'kill_process_tree', stop_tree)
@@ -80,7 +80,7 @@ class TestRunKiroStreamLifecycle:
     def test_exit_info_reports_nonzero_code(self, monkeypatch, tmp_path):
         monkeypatch.setattr(kiro_cli, 'build_kiro_command',
                             lambda args, cwd=None: ([sys.executable, '-c', 'print("hi"); raise SystemExit(3)'], None))
-        monkeypatch.setattr(kiro_cli, 'ensure_project_agent', lambda *a, **k: None, raising=False)
+        monkeypatch.setattr(kiro_cli, 'ensure_project_agent', lambda *a, **k: 'ncfb-test')
         info: dict = {}
         lines = list(run_kiro_stream('prompt', str(tmp_path), exit_info=info))
         assert 'hi' in lines

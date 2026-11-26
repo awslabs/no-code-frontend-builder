@@ -27,13 +27,27 @@ def test_concurrent_starts_spawn_once(tmp_path, monkeypatch):
 
     spawns = []
 
+    class LiveChild:
+        pid = 4242
+
+        def poll(self):
+            return None
+
     def fake_start(project_id, project_path, project, app_state):
         spawns.append(project_id)
         time.sleep(0.2)  # widen the race window
+        # A port is reused only while the project's own child is alive.
         project['port'] = port
+        project['dev_process'] = LiveChild()
         return {'port': port, 'url': f'http://localhost:{port}', 'type': 'frontend'}
 
     monkeypatch.setattr(process_manager, 'start_frontend_project', fake_start)
+    # LiveChild listens nowhere: the test's listener stands in for its own,
+    # and pid 4242 is never signalled.
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port: 'child')
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    # Liveness is read without reaping (waitid); LiveChild is running there too.
+    monkeypatch.setattr(process_manager, '_peek_exit', lambda pid: False)
 
     state = AppState()
     results = []

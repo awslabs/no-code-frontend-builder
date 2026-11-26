@@ -16,9 +16,9 @@ import os
 import socket
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
+import local_server
 from config import logger
 from errors import Conflict, InternalError, InvalidRequest, NotFound
 from platform_utils import IS_WINDOWS, find_npm_executable
@@ -38,10 +38,20 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
-def _port_open(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.3)
-        return s.connect_ex((PREVIEW_HOST, port)) == 0
+def _serves(process, port: int) -> bool:
+    """True when ``process``'s own process group serves ``port`` at PREVIEW_HOST.
+
+    The URL names that one address, so it is the one that must answer and
+    be the group's: an answer on ::1 does not reach it, and an IPv6 listener
+    (exact or wildcard) does not prove it. A port that accepts is not
+    enough either: another program may answer there while the recorded
+    server is alive and does not serve (it lost the port, or never bound
+    it). Same rule as the project preview (``process_manager._listener_owner``).
+    """
+    # Deferred on purpose: process_manager -> version_preview_service cycle,
+    # and tests monkeypatch process_manager._listener_owner.
+    from process_manager import _listener_owner
+    return _listener_owner(process, port, (PREVIEW_HOST,)) in ('child', 'unchecked')
 
 
 def link_node_modules(snapshot_project: Path, live_project: Path) -> bool:
@@ -111,14 +121,26 @@ def unlink_ignore_boundary(snapshot_project: Path) -> None:
 
 
 def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, int]:
-    """Start Vite on a free loopback port and wait until it answers.
+    """Start Vite on a free loopback port and wait until it serves it itself.
 
-    The host is pinned to 127.0.0.1: Vite's default hostname may bind IPv6
-    only on Node 17+, which the IPv4 readiness probe below would never see.
+    The host is pinned to 127.0.0.1, the address the preview URL names.
+    The port is checked again just before the spawn, and the server counts
+    as ready only once a listener in its own process group serves the port
+    at that address (``process_manager._wait_for_preview``): another program
+    that binds the port after the pick, while Vite is still starting, is
+    never advertised, and neither is a server that answers only on ::1.
     stderr goes to a temp file so a failure can be reported without blocking
-    on a pipe.
+    on a pipe. Every failure is a RuntimeError, and the server is stopped.
     """
+    # Deferred on purpose: process_manager imports this module at call time
+    # (cycle), and tests monkeypatch process_manager.kill_process_tree and
+    # the readiness helpers.
+    from process_manager import _port_taken, _wait_for_preview, kill_process_tree
+
     port = _find_free_port()
+    taken = _port_taken(port)
+    if taken is not None:
+        raise RuntimeError(f'The preview server did not start. {taken.message} {taken.hint}')
     with tempfile.TemporaryFile(mode='w+b') as log:
         process = subprocess.Popen(
             [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', PREVIEW_HOST],
@@ -128,25 +150,19 @@ def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, in
             stderr=log,
             **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {'start_new_session': True}),  # type: ignore[attr-defined]  # Windows-only attr
         )
+        local_server.report_group_started(process)
         try:
-            deadline = time.monotonic() + READY_TIMEOUT_S
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    break
-                if _port_open(port):
-                    return process, port
-                time.sleep(0.25)
+            failure = _wait_for_preview(process, port, READY_TIMEOUT_S, hosts=(PREVIEW_HOST,))
+            if failure is None:
+                return process, port
             err = ''
             try:
                 log.seek(0)
                 err = log.read(2000).decode('utf-8', 'replace')
             except (OSError, ValueError) as exc:  # ValueError: log already closed
                 logger.debug('_launch: ignoring %s', exc, exc_info=True)
-            raise RuntimeError(f'The preview server did not start. {err.strip()[:300]}'.strip())
+            raise RuntimeError(f'The preview server did not start. {failure.message} {err.strip()[:300]}'.strip())
         except BaseException:
-            # Deferred on purpose: process_manager imports this module at call
-            # time (cycle), and tests monkeypatch process_manager.kill_process_tree.
-            from process_manager import kill_process_tree
             kill_process_tree(process)
             raise
 
@@ -220,7 +236,11 @@ def _start_version_preview_locked(project_id, timestamp, app_state):
 
     current = project.get(PREVIEW_KEY)
     if current:
-        if current['timestamp'] == timestamp and current['process'].poll() is None and _port_open(current['port']):
+        # Reuse only while the recorded server is alive and still the one
+        # serving its port at the URL's address; otherwise stop it and
+        # launch afresh.
+        if (current['timestamp'] == timestamp and current['process'].poll() is None
+                and _serves(current['process'], current['port'])):
             return {'port': current['port'], 'url': f"http://{PREVIEW_HOST}:{current['port']}",
                     'version': current['version'], 'timestamp': timestamp}
         _stop_version_preview_locked(project_id, app_state)

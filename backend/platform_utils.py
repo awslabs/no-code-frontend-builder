@@ -43,53 +43,97 @@ def wsl_to_windows_path(wsl_path: str) -> str:
     return wsl_path
 
 
-# Fix PATH for GUI apps (Electron) that don't inherit shell PATH
-def setup_path():
-    """Add common tool locations to PATH for GUI app environments"""
-    # The Electron app sets PATH with bundled node, so we just need to ensure
-    # kiro-cli locations are included
+# Folders kiro-cli is commonly installed in, besides the user's own PATH. The
+# public installer writes to ~/.local/bin, which a fresh Mac does not have
+# until the install runs, often after the app has already started.
+_USER_KIRO_DIRS = ('.local/bin', '.kiro/bin')
+_SYSTEM_KIRO_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
+
+
+def _extra_tool_dirs() -> list[str]:
+    """The kiro-cli install folders, with ``~`` resolved now (POSIX only)."""
+    if IS_WINDOWS:
+        # kiro-cli lives inside WSL there; these are not Windows locations,
+        # and '/usr/local/bin' would name a folder on the current drive.
+        return []
     home = os.path.expanduser('~')
-    extra_paths = [
-        f'{home}/.local/bin',
-        f'{home}/.kiro/bin',
-        '/opt/homebrew/bin',
-        '/usr/local/bin',
-    ]
+    return [os.path.join(home, d) for d in _USER_KIRO_DIRS] + list(_SYSTEM_KIRO_DIRS)
 
-    current_path = os.environ.get('PATH', '')
-    for p in extra_paths:
-        if os.path.exists(p) and p not in current_path:
-            current_path = f'{p}:{current_path}'
 
-    os.environ['PATH'] = current_path
+def _path_key(entry: str) -> str:
+    return os.path.normcase(os.path.normpath(entry))
+
+
+def setup_path():
+    """Add the kiro-cli install folders to PATH for GUI app environments.
+
+    The Electron app starts the backend with its bundled Node.js first on
+    PATH, so npm, npx, node and the node that npm's ``#!/usr/bin/env node``
+    shebang finds are the bundled ones. The extra folders are therefore
+    appended after everything already on PATH, never prepended: a host Node
+    in ~/.local/bin or /opt/homebrew/bin must not replace the bundled one.
+    Entries are compared whole and normalized, so ``/usr/local/bin`` is still
+    added when only ``/usr/local/bin2`` is present. A folder is added even if
+    it does not exist yet; ``get_kiro_bin`` looks for kiro-cli again at each
+    use, so an install made after the app started is still found.
+    """
+    entries = [e for e in os.environ.get('PATH', '').split(os.pathsep) if e]
+    present = {_path_key(e) for e in entries}
+    for extra in _extra_tool_dirs():
+        if _path_key(extra) not in present:
+            entries.append(extra)
+            present.add(_path_key(extra))
+
+    os.environ['PATH'] = os.pathsep.join(entries)
     logger.info(f"Platform: {sys.platform}, USE_WSL: {USE_WSL}")
     logger.info(f"PATH configured: {os.environ['PATH'][:400]}...")
 
 
+def _executable(candidate: str) -> str | None:
+    """``candidate`` (a path or a command name) as an executable file, or None."""
+    return shutil.which(candidate)
+
+
 def get_kiro_bin() -> str:
-    """Resolve the kiro-cli executable.
+    """Resolve the kiro-cli executable at the point of use.
 
     Resolution order:
-      1. NO_CODE_FRONTEND_BUILDER_KIRO_BIN env var (set by the Electron app,
-         which resolves it
-         once via `which kiro-cli`). On Windows this is the WSL-side path.
-      2. shutil.which('kiro-cli') as a fallback when launched outside Electron.
-      3. The bare 'kiro-cli' token, relying on PATH (last-resort).
+      1. NO_CODE_FRONTEND_BUILDER_KIRO_BIN, set by the Electron app from its
+         lookup at launch (empty when it found none). On Windows this is the
+         WSL-side path and is used as given. Elsewhere it is used only while
+         it still names an executable file.
+      2. shutil.which('kiro-cli') with the current PATH.
+      3. The known install locations (~/.local/bin, ~/.kiro/bin,
+         /opt/homebrew/bin, /usr/local/bin), checked again on every call, so
+         a kiro-cli installed after the app started is found without a
+         relaunch.
+      4. The bare 'kiro-cli' token, relying on PATH (last resort). On Windows
+         the WSL login shell resolves it from the user's own PATH.
 
     The result is meant to be substituted for the 'kiro-cli' token in commands.
     """
     override = os.environ.get('NO_CODE_FRONTEND_BUILDER_KIRO_BIN')
-    if override:
+    if override and USE_WSL:
         logger.info(f"[KIRO] Using NO_CODE_FRONTEND_BUILDER_KIRO_BIN: {override}")
         return override
 
     # On Windows the binary lives inside WSL, so a host-side which() won't find
     # it. Just fall back to the bare token and let the WSL login shell resolve it.
     if not USE_WSL:
-        resolved = shutil.which('kiro-cli')
+        if override:
+            if _executable(override):
+                logger.info(f"[KIRO] Using NO_CODE_FRONTEND_BUILDER_KIRO_BIN: {override}")
+                return override
+            logger.warning(f"[KIRO] NO_CODE_FRONTEND_BUILDER_KIRO_BIN is not executable: {override}")
+        resolved = _executable('kiro-cli')
         if resolved:
             logger.info(f"[KIRO] Resolved via which: {resolved}")
             return resolved
+        for folder in _extra_tool_dirs():
+            candidate = _executable(os.path.join(folder, 'kiro-cli'))
+            if candidate:
+                logger.info(f"[KIRO] Found in a known install location: {candidate}")
+                return candidate
 
     logger.info("[KIRO] Falling back to bare 'kiro-cli' (relying on PATH)")
     return 'kiro-cli'

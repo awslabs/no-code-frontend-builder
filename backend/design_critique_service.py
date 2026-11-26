@@ -18,6 +18,7 @@ from config import logger
 from sse import sse_event
 from kiro_output import is_kiro_noise, prepare_kiro_project
 from project_files import app_state_dir, ensure_app_state_dir, resolve_project_path
+from safe_write import write_text_atomic
 from validation import validate_unlinked_project_path
 
 
@@ -83,14 +84,14 @@ def _saved_path(project_path: Path) -> Path:
 def _save(project_path: Path, findings: list[dict], created_at: str) -> None:
     path = _saved_path(project_path)
     # ncfb/ is app state inside the project; never write through a link.
-    if path.is_symlink() or not validate_unlinked_project_path(path, project_path):
+    if not validate_unlinked_project_path(path, project_path):
         logger.warning('[CRITIQUE] refusing to save through a linked path %s', path)
         return
     try:
         ensure_app_state_dir(project_path)
-        tmp = path.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps({'findings': findings, 'created_at': created_at}, indent=2) + '\n', encoding='utf-8')
-        tmp.replace(path)
+        # A fresh temporary file, not a predictable sibling that could be a link.
+        write_text_atomic(path, json.dumps({'findings': findings, 'created_at': created_at}, indent=2) + '\n',
+                          root=project_path)
     except OSError as exc:
         logger.warning('[CRITIQUE] could not save review: %s', exc)
 
@@ -104,7 +105,8 @@ def get_last_critique(project_id, app_state):
     project = app_state.get_project(project_id)
     project_path = resolve_project_path(project_id, project=project)
     path = _saved_path(project_path)
-    if not project_path.exists() or path.is_symlink() or not path.is_file():
+    if (not project_path.exists() or not validate_unlinked_project_path(path, project_path)
+            or not path.is_file()):
         return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))

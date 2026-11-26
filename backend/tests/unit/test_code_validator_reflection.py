@@ -5,7 +5,7 @@
 
 Covers the pure helpers (deduplicate_issues, build_fix_prompt, _build_summary),
 the shape of verdict_to_dict, the run_code_validation orchestrator with all
-six checks mocked, and run_reflection_loop with validation and the Kiro fix
+five checks mocked, and run_reflection_loop with validation and the Kiro fix
 pass mocked. Nothing here shells out or touches the filesystem.
 """
 
@@ -324,7 +324,8 @@ class TestVerdictToDict:
                 'category': 'typescript', 'message': 'boom', 'suggested_fix': 'do it',
             }],
             'summary': '0/1 checks passed. 1 error.',
-            'checks_run': [{'check': 'tsc', 'passed': False, 'issue_count': 1, 'duration_ms': 1.5}],
+            'checks_run': [{'check': 'tsc', 'passed': False, 'issue_count': 1, 'duration_ms': 1.5,
+                            'not_checked': None}],
             'timestamp': '2026-09-25T00:00:00+00:00',
             'iteration_number': 2,
         }
@@ -347,32 +348,30 @@ class TestVerdictToDict:
 # run_code_validation
 # ---------------------------------------------------------------------------
 
-CHECK_NAMES = ['tsc', 'diagnostics', 'import-export', 'routes', 'mock-data', 'stub-handlers']
+CHECK_NAMES = ['tsc', 'import-export', 'routes', 'mock-data', 'stub-handlers']
 
 
 @pytest.fixture
 def checks():
-    """Patch the six diagnostic checks at their import site in reflection.py.
+    """Patch the five diagnostic checks at their import site in reflection.py.
 
     Defaults make every check pass; individual tests override return_value or
     side_effect. Yields a dict keyed by the patched function name.
     """
     with (
         patch('code_validator.reflection.run_tsc_check') as tsc,
-        patch('code_validator.reflection.get_diagnostics_batch') as diag,
         patch('code_validator.reflection.check_import_export_consistency') as ie,
         patch('code_validator.reflection.validate_route_definitions') as routes,
         patch('code_validator.reflection.validate_mock_data_shapes') as mock_data,
         patch('code_validator.reflection.detect_stub_handlers') as stubs,
     ):
         tsc.return_value = {'success': True, 'errors': []}
-        diag.return_value = []
         ie.return_value = []
         routes.return_value = []
         mock_data.return_value = []
         stubs.return_value = []
         yield {
-            'tsc': tsc, 'diag': diag, 'ie': ie,
+            'tsc': tsc, 'ie': ie,
             'routes': routes, 'mock_data': mock_data, 'stubs': stubs,
         }
 
@@ -396,7 +395,7 @@ def _params(files=None, iteration=1, project_path='/proj', build_scope='ui-only'
 
 
 class TestRunCodeValidationAggregate:
-    def test_all_checks_pass_yields_pass_verdict_with_six_results(self, checks):
+    def test_all_checks_pass_yields_pass_verdict_with_five_results(self, checks):
         verdict = run_code_validation(_params(iteration=4))
 
         assert verdict.status == 'pass'
@@ -405,7 +404,7 @@ class TestRunCodeValidationAggregate:
         assert all(c.passed for c in verdict.checks_run)
         assert all(c.issue_count == 0 for c in verdict.checks_run)
         assert all(c.duration_ms >= 0 for c in verdict.checks_run)
-        assert verdict.summary == 'All 6 checks passed with no issues.'
+        assert verdict.summary == 'All 5 checks passed with no issues.'
         assert verdict.iteration_number == 4
         parsed = datetime.fromisoformat(verdict.timestamp)
         assert parsed.tzinfo is not None
@@ -428,7 +427,7 @@ class TestRunCodeValidationAggregate:
         tsc = verdict.checks_run[0]
         assert (tsc.check, tsc.passed, tsc.issue_count) == ('tsc', False, 2)
         assert all(c.passed for c in verdict.checks_run[1:])
-        assert verdict.summary == '5/6 checks passed. 2 errors.'
+        assert verdict.summary == '4/5 checks passed. 2 errors.'
 
     def test_warning_only_failure_keeps_status_pass(self, checks):
         # A stub handler is a warning, not an error: it is reported but must
@@ -441,9 +440,9 @@ class TestRunCodeValidationAggregate:
         assert verdict.status == 'pass'
         assert len(verdict.issues) == 1
         assert verdict.issues[0].severity == 'warning'
-        stub = verdict.checks_run[5]
+        stub = verdict.checks_run[4]
         assert (stub.check, stub.passed, stub.issue_count) == ('stub-handlers', False, 1)
-        assert verdict.summary == '5/6 checks passed. 1 warning.'
+        assert verdict.summary == '4/5 checks passed. 1 warning.'
 
     def test_single_non_tsc_error_fails_the_verdict(self, checks):
         checks['ie'].return_value = [
@@ -452,8 +451,8 @@ class TestRunCodeValidationAggregate:
         verdict = run_code_validation(_params())
 
         assert verdict.status == 'fail'
-        assert [c.passed for c in verdict.checks_run] == [True, True, False, True, True, True]
-        assert verdict.checks_run[2].issue_count == 1
+        assert [c.passed for c in verdict.checks_run] == [True, False, True, True, True]
+        assert verdict.checks_run[1].issue_count == 1
 
     def test_several_failing_checks_aggregate_and_dedupe(self, checks):
         same_msg = "TS2305: no export 'Foo'"
@@ -461,10 +460,10 @@ class TestRunCodeValidationAggregate:
             'success': False,
             'errors': [{'file': 'src/App.tsx', 'line': 5, 'message': same_msg}],
         }
-        # getDiagnostics reports the same error tsc did: must collapse to one,
-        # keeping the first-seen (typescript) category since both rank equal.
-        checks['diag'].return_value = [
-            CriticIssue('src/App.tsx', 5, 'error', 'diagnostic', same_msg),
+        # The import check reports the same error tsc did: must collapse to
+        # one, keeping the more specific (import-export) category.
+        checks['ie'].return_value = [
+            CriticIssue('src/App.tsx', 5, 'error', 'import-export', same_msg),
         ]
         checks['routes'].return_value = [
             CriticIssue('src/routes/index.ts', 3, 'error', 'route', 'duplicate path /home'),
@@ -476,46 +475,73 @@ class TestRunCodeValidationAggregate:
 
         assert verdict.status == 'fail'
         assert [(i.file, i.line, i.severity, i.category) for i in verdict.issues] == [
-            ('src/App.tsx', 5, 'error', 'typescript'),
+            ('src/App.tsx', 5, 'error', 'import-export'),
             ('src/routes/index.ts', 3, 'error', 'route'),
             ('src/mockData.ts', 12, 'warning', 'mock-data'),
         ]
-        # issue_count is per-check and pre-dedupe: both tsc and diagnostics report 1.
+        # issue_count is per-check and pre-dedupe: both tsc and import-export report 1.
         assert [(c.check, c.passed, c.issue_count) for c in verdict.checks_run] == [
-            ('tsc', False, 1), ('diagnostics', False, 1), ('import-export', True, 0),
+            ('tsc', False, 1), ('import-export', False, 1),
             ('routes', False, 1), ('mock-data', False, 1), ('stub-handlers', True, 0),
         ]
-        assert verdict.summary == '2/6 checks passed. 2 errors. 1 warning.'
+        assert verdict.summary == '1/5 checks passed. 2 errors. 1 warning.'
 
-    def test_tsc_failure_without_parsed_errors_still_records_failed_check(self, checks):
+    def test_tsc_failure_without_parsed_errors_is_incomplete(self, checks):
         # tsc exited non-zero but nothing matched the diagnostic regex.
         checks['tsc'].return_value = {'success': False, 'errors': []}
         verdict = run_code_validation(_params())
 
         assert verdict.checks_run[0].passed is False
         assert verdict.checks_run[0].issue_count == 0
-        # No error issue was produced, so the aggregate does not fail, but
-        # the summary must still reflect the failed check.
-        assert verdict.status == 'pass'
-        assert verdict.summary == '5/6 checks passed.'
+        # No error issue was produced, so the aggregate does not fail (there
+        # is nothing to repair), but the check reached no result: not a pass.
+        assert verdict.status == 'incomplete'
+        assert verdict.checks_run[0].not_checked == 'the TypeScript check reached no result'
+        assert verdict.summary == '4/5 checks passed.'
+
+    def test_tsc_not_checked_is_incomplete_with_no_issue(self, checks):
+        # No compiler installed: not a pass, and nothing for Kiro to "fix".
+        reason = "the project's TypeScript compiler was not found"
+        checks['tsc'].return_value = {'success': False, 'checked': False, 'errors': [],
+                                      'reason': reason}
+        verdict = run_code_validation(_params())
+
+        assert (verdict.checks_run[0].check, verdict.checks_run[0].passed) == ('tsc', False)
+        assert verdict.checks_run[0].not_checked == reason
+        assert all(c.not_checked is None for c in verdict.checks_run[1:])
+        assert verdict.status == 'incomplete'
+        assert verdict.issues == []
+        assert verdict.summary == '4/5 checks passed.'
+
+    def test_warnings_do_not_turn_an_unchecked_tsc_into_a_pass(self, checks):
+        checks['tsc'].return_value = {'success': False, 'checked': False, 'errors': [],
+                                      'reason': "the project's TypeScript compiler was not found"}
+        checks['stubs'].return_value = [
+            CriticIssue('src/App.tsx', 9, 'warning', 'stub-handler', 'empty onClick'),
+        ]
+        verdict = run_code_validation(_params())
+
+        assert verdict.status == 'incomplete'
+        assert [i.severity for i in verdict.issues] == ['warning']
+
+    def test_errors_elsewhere_still_fail_when_tsc_is_not_checked(self, checks):
+        # An unavailable compiler hides nothing else: a real error still
+        # needs repair, and only that error reaches the fix prompt.
+        checks['tsc'].return_value = {'success': False, 'checked': False, 'errors': [],
+                                      'reason': "the project's TypeScript compiler was not found"}
+        checks['ie'].return_value = [
+            CriticIssue('src/App.tsx', 1, 'error', 'import-export', "no export 'Foo'"),
+        ]
+        verdict = run_code_validation(_params())
+
+        assert verdict.status == 'fail'
+        assert [i.category for i in verdict.issues] == ['import-export']
 
 
 class TestRunCodeValidationDispatch:
     def test_tsc_receives_project_path_and_scope(self, checks):
         run_code_validation(_params(project_path='/p/x', build_scope='ui-only'))
         checks['tsc'].assert_called_once_with('/p/x', 'ui-only')
-
-    def test_diagnostics_are_batched_in_tens(self, checks):
-        files = [f'src/F{i}.tsx' for i in range(25)]
-        run_code_validation(_params(files=files))
-
-        batches = [call.args[0] for call in checks['diag'].call_args_list]
-        assert [len(b) for b in batches] == [10, 10, 5]
-        assert [f for b in batches for f in b] == files
-
-    def test_diagnostics_not_called_with_no_files(self, checks):
-        run_code_validation(_params(files=[]))
-        checks['diag'].assert_not_called()
 
     def test_import_export_gets_every_modified_file(self, checks):
         run_code_validation(_params(project_path='/p'))
@@ -545,12 +571,12 @@ class TestRunCodeValidationDispatch:
         checks['tsc'].assert_called_once()
         checks['ie'].assert_called_once()
         assert all(c.passed for c in verdict.checks_run)
-        assert len(verdict.checks_run) == 6
+        assert len(verdict.checks_run) == 5
 
 
 class TestRunCodeValidationCheckCrash:
     @pytest.mark.parametrize('crashing, index', [
-        ('tsc', 0), ('diag', 1), ('ie', 2), ('routes', 3), ('mock_data', 4), ('stubs', 5),
+        ('tsc', 0), ('ie', 1), ('routes', 2), ('mock_data', 3), ('stubs', 4),
     ])
     def test_crashing_check_is_recorded_failed_and_others_still_run(self, checks, crashing, index):
         checks[crashing].side_effect = RuntimeError('subprocess exploded')
@@ -560,11 +586,14 @@ class TestRunCodeValidationCheckCrash:
 
         verdict = run_code_validation(_params())
 
-        assert len(verdict.checks_run) == 6
+        assert len(verdict.checks_run) == 5
         crashed = verdict.checks_run[index]
         assert crashed.check == CHECK_NAMES[index]
         assert crashed.passed is False
         assert crashed.issue_count == 0
+        # A crash found no error to repair, but it is not a pass either.
+        assert crashed.not_checked == f'the {CHECK_NAMES[index]} check stopped with an internal error'
+        assert verdict.status == 'incomplete'
         # Every other check still executed.
         for name, mock in checks.items():
             if name != crashing:
@@ -587,7 +616,7 @@ class TestRunCodeValidationCheckCrash:
         verdict = run_code_validation(_params())
 
         assert verdict.checks_run[0].passed is False
-        assert verdict.summary == '5/6 checks passed.'
+        assert verdict.summary == '4/5 checks passed.'
 
 
 # ---------------------------------------------------------------------------
@@ -614,6 +643,20 @@ def _verdict(n_issues: int, iteration: int = 1) -> CriticVerdict:
         issues=issues,
         summary='s',
         checks_run=[],
+        timestamp='t',
+        iteration_number=iteration,
+    )
+
+
+def _incomplete_verdict(reason: str = "the project's TypeScript compiler was not found",
+                        iteration: int = 1) -> CriticVerdict:
+    """No error found, but the tsc check reached no result."""
+    return CriticVerdict(
+        status='incomplete',
+        issues=[],
+        summary='4/5 checks passed.',
+        checks_run=[CheckResult('tsc', False, 0, 1.0, not_checked=reason),
+                    CheckResult('import-export', True, 0, 1.0)],
         timestamp='t',
         iteration_number=iteration,
     )
@@ -691,6 +734,34 @@ class TestReflectionLoopEarlyExit:
         ]
         loop_env['kiro'].assert_not_called()
 
+    def test_incomplete_validation_ends_without_a_fix_pass(self, loop_env):
+        # A missing project compiler is neither a pass nor something to fix:
+        # the stream must not say "Validation passed" and no model runs.
+        loop_env['validate'].side_effect = [_incomplete_verdict()]
+
+        events = _events(_run())
+
+        assert events == [
+            {'status': 'reflecting', 'message': 'Validating generated code...'},
+            {'status': 'reflecting',
+             'message': "Validation incomplete: the project's TypeScript compiler was not found",
+             'iteration': 1},
+        ]
+        loop_env['kiro'].assert_not_called()
+        assert loop_env['validate'].call_count == 1
+
+    def test_every_unfinished_check_is_named(self, loop_env):
+        verdict = _incomplete_verdict()
+        verdict.checks_run.append(CheckResult(
+            'routes', False, 0, 1.0, not_checked='the routes check stopped with an internal error'))
+        loop_env['validate'].side_effect = [verdict]
+
+        events = _events(_run())
+
+        assert events[-1]['message'] == (
+            "Validation incomplete: the project's TypeScript compiler was not found; "
+            'the routes check stopped with an internal error')
+
     def test_first_validation_receives_initial_files_and_no_previous_verdict(self, loop_env):
         loop_env['validate'].side_effect = [_verdict(0)]
 
@@ -726,6 +797,22 @@ class TestReflectionLoopFixRound:
         ]
         assert loop_env['validate'].call_count == 2
         assert loop_env['kiro'].call_count == 1
+
+    def test_fix_then_incomplete_stops_without_another_fix(self, loop_env):
+        # The fix pass ran for a real error; once only the unavailable
+        # compiler is left, the loop stops and says validation is incomplete.
+        loop_env['validate'].side_effect = [_verdict(1), _incomplete_verdict(iteration=2)]
+        loop_env['kiro'].side_effect = [[]]
+
+        events = _events(_run())
+
+        assert loop_env['kiro'].call_count == 1
+        assert events[-1] == {
+            'status': 'reflecting',
+            'message': "Validation incomplete: the project's TypeScript compiler was not found",
+            'iteration': 2,
+        }
+        assert not any(e.get('message') == 'Validation passed' for e in events)
 
     def test_fix_pass_continues_the_projects_conversation(self, loop_env):
         # The fix pass continues the project's own conversation by id; a bare

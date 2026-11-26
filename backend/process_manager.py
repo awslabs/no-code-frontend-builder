@@ -3,6 +3,7 @@
 
 """Process lifecycle management: start/stop dev servers, kill process trees."""
 
+import errno
 import os
 import sys
 import signal
@@ -12,19 +13,354 @@ import shutil
 import subprocess
 import logging
 import json
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import local_server
 from config import PROJECTS_DIR, logger
 from errors import InternalError, NotFound
+from project_catalog import restore_run_config
 from platform_utils import find_npm_executable, IS_WINDOWS
 from sse import sse_event
 from validation import (
-    CONFIG_ALLOWED_LAUNCHERS, ProjectConfigError,
+    CONFIG_ALLOWED_LAUNCHERS, CONFIG_ALLOWED_OPTION_TOKENS, ProjectConfigError,
     validate_path_within_directory, validate_project_config,
+    validate_unlinked_project_path,
 )
 
 
-def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: str):
+# How long a launched dev server gets to accept connections before the
+# preview is reported unavailable. The restart path always waited this long.
+PREVIEW_READY_TIMEOUT_S = 30.0
+# Install deadlines (unchanged): opening a project allows 120 s; the build,
+# restart and configured-import installs allow 180 s.
+START_INSTALL_TIMEOUT_S = 120
+INSTALL_TIMEOUT_S = 180
+
+_NETWORK_HINT = 'Check your network connection and any npm proxy or registry settings, then retry the preview.'
+
+
+class PreviewStartError(InternalError):
+    """A dev server could not be started for a project.
+
+    ``kind`` is a stable code (``InstallFailed``, ``InstallTimeout``,
+    ``PortInUse``, ``PreviewLaunchFailed``, ``PreviewExited``,
+    ``PreviewNotReady``) and ``hint`` says what to try; both travel in the
+    JSON body next to ``error`` so the renderer can show them instead of an
+    HTML 500.
+    """
+
+    def __init__(self, kind: str, message: str, hint: str):
+        super().__init__(message)
+        self.kind = kind
+        self.hint = hint
+
+    def to_response(self) -> tuple[dict[str, str], int]:
+        return {'error': self.message, 'type': self.kind, 'hint': self.hint}, self.status
+
+
+def _launch_failure(exc: Exception) -> PreviewStartError:
+    """The typed error for a dev server that could not even be launched."""
+    detail = str(exc).strip().rstrip('.') or type(exc).__name__
+    return PreviewStartError('PreviewLaunchFailed', f'The preview server could not be started: {detail}.',
+                             'Retry the preview.')
+
+
+def _loopback_listener(port: int) -> bool:
+    """True when a loopback listener accepts a TCP connection on ``port``.
+
+    ``localhost`` tries both address families: a configured import's dev
+    server may bind ``::1`` only. A connection whose two ends are the same
+    address is TCP self-connect on an unbound ephemeral port, not a listener.
+    """
+    try:
+        with socket.create_connection(('localhost', port), timeout=0.5) as conn:
+            return conn.getsockname() != conn.getpeername()
+    except OSError:
+        return False
+
+
+def _port_accepts(port: int) -> bool:
+    """The launched dev server's port accepts connections (not yet proof that it is the server's)."""
+    return _loopback_listener(port)
+
+
+# lsof is part of the macOS base system; on Linux it is optional. Only these
+# fixed system paths are run, never a PATH lookup.
+_LSOF_PATHS = ('/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof')
+_LSOF_TIMEOUT_S = 3.0
+# The loopback addresses a ``localhost`` URL can reach (a browser may resolve
+# it to either), with the address family lsof reports for each.
+_LOCALHOST_ADDRESSES = ('127.0.0.1', '::1')
+_LOOPBACK_FAMILY = {'127.0.0.1': 'IPv4', '::1': 'IPv6'}
+# The unspecified address of each family as lsof may print it (``*`` for both).
+_UNSPECIFIED = {'IPv4': frozenset({'*', '0.0.0.0'}), 'IPv6': frozenset({'*', '::'})}
+
+
+def _lsof_executable() -> str | None:
+    if IS_WINDOWS:
+        return None
+    return next((path for path in _LSOF_PATHS if os.path.isfile(path) and os.access(path, os.X_OK)), None)
+
+
+def _loopback_answers(port: int, hosts: tuple[str, ...] = _LOCALHOST_ADDRESSES) -> set[str]:
+    """The loopback addresses in ``hosts`` at which something accepts a TCP connection on ``port``.
+
+    By default both families: a URL that says ``localhost`` may be resolved
+    to either. A connection to itself (an unbound ephemeral port) is not an
+    answer.
+    """
+    answers = set()
+    for host in hosts:
+        family = socket.AF_INET6 if _LOOPBACK_FAMILY[host] == 'IPv6' else socket.AF_INET
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as conn:
+                conn.settimeout(0.5)
+                conn.connect((host, port))
+                if conn.getsockname()[:2] != conn.getpeername()[:2]:
+                    answers.add(host)
+        except OSError:
+            continue
+    return answers
+
+
+def _address_family(address: str) -> str | None:
+    """The family a literal local address belongs to; None for lsof's ``*``, which names either."""
+    if address == '*':
+        return None
+    return 'IPv6' if ':' in address else 'IPv4'
+
+
+def _tcp_listeners(lsof: str, port: int, timeout: float) -> list[tuple[int, str | None, str]] | None:
+    """(process group, address family, local address) of every TCP listener
+    on ``port`` that lsof can see, or None when lsof could not run.
+
+    The family is lsof's file type (``IPv4`` or ``IPv6``): it is the only
+    thing that tells the two unspecified addresses apart, which lsof prints
+    alike as ``*``. Without it a literal address still gives its family, and
+    ``*`` gets None. Processes of other users are invisible to an
+    unprivileged lsof.
+    """
+    try:
+        result = subprocess.run(
+            [lsof, '-nP', '-w', '-a', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpgtn'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(f"[START] Could not list the listeners on port {port}: {exc}")
+        return None
+    if result.returncode not in (0, 1):  # 1: no listener matched
+        logger.warning(f"[START] lsof exited {result.returncode} listing the listeners on port {port}")
+        return None
+    listeners = []
+    group = -1
+    family = None
+    for line in result.stdout.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == 'p':
+            group = -1  # a process whose group lsof does not report is nobody's
+            family = None
+        elif tag == 'g':
+            group = int(value) if value.isdigit() else -1
+        elif tag == 'f':
+            family = None  # a new file; its type line follows
+        elif tag == 't':
+            family = value if value in ('IPv4', 'IPv6') else None
+        elif tag == 'n':
+            address = value.rsplit(':', 1)[0].strip('[]')
+            listeners.append((group, family or _address_family(address), address))
+    return listeners
+
+
+def _serves_address(family: str | None, local: str, address: str) -> bool:
+    """Whether a listener on ``local`` of ``family`` is the one that answers at loopback ``address``.
+
+    Only a listener of the address's own family counts, bound to that
+    address or to its family's unspecified address: an IPv4 wildcard proves
+    127.0.0.1 only, and an IPv6 wildcard ::1 only (lsof cannot tell whether
+    an IPv6 socket also accepts IPv4).
+    """
+    wanted = _LOOPBACK_FAMILY[address]
+    return family == wanted and (local == address or local in _UNSPECIFIED[wanted])
+
+
+def _listener_owner(process, port: int, hosts: tuple[str, ...] = _LOCALHOST_ADDRESSES) -> str:
+    """Who answers on ``port`` at ``hosts``: this launch, another program, or nobody yet.
+
+    ``hosts`` are the loopback addresses the URL to be advertised can reach:
+    both for one that says ``localhost`` (the default), or the one address a
+    URL names.
+
+    - ``'child'``: something answers at ``hosts``, every listener lsof sees
+      on the port is in ``process``'s group (dev servers are spawned as
+      group leaders, so the group id is the child's pid; npm's vite child is
+      in it), and each address in ``hosts`` that answers is served by one of
+      those listeners of its own family (``_serves_address``).
+    - ``'other'``: a process outside that group listens on the port.
+    - ``'none'``: nothing answers at ``hosts``, an answer there has no
+      listener lsof can see of its family (another user's), or lsof failed:
+      not ready, check again.
+    - ``'unchecked'``: no lsof (Windows, a Linux without it), so the answer
+      alone has to do. macOS always has lsof; without it, nothing is ready.
+    """
+    answers = _loopback_answers(port, hosts)
+    if not answers:
+        return 'none'
+    lsof = _lsof_executable()
+    if lsof is None:
+        return 'none' if sys.platform == 'darwin' else 'unchecked'
+    listeners = _tcp_listeners(lsof, port, _LSOF_TIMEOUT_S)
+    if listeners is None:
+        return 'none'
+    if any(group != process.pid for group, _family, _local in listeners):
+        return 'other'
+    if all(any(_serves_address(family, local, address) for _group, family, local in listeners)
+           for address in answers):
+        return 'child'
+    return 'none'
+
+
+def _port_in_use(port: int) -> PreviewStartError:
+    return PreviewStartError('PortInUse', f'Another program is already using port {port}.',
+                             'Retry the preview to start it on a free port.')
+
+
+def _port_taken(port: int) -> PreviewStartError | None:
+    """The error for a port that already has a listener before a launch.
+
+    Checked just before spawning: no child of this launch exists yet, so a
+    listener belongs to another program (or a server this app no longer
+    tracks). A listener that appears after this check is caught by
+    ``_wait_for_preview``, which accepts only this launch's own listener.
+    """
+    if not _loopback_listener(port):
+        return None
+    logger.warning(f"[START] Port {port} already has a listener; not launching the preview there")
+    return _port_in_use(port)
+
+
+def _run_install(argv: list[str], cwd: Path, log_tag: str, timeout: float) -> PreviewStartError | None:
+    """Run one dependency install. Returns None on success, else the failure.
+
+    Output is captured (the command exits, so the capture is bounded) and its
+    tail is logged; the last stderr line goes into the message.
+    """
+    tool = Path(argv[0]).stem or 'install'
+    label = f"{tool} {' '.join(argv[1:])}".strip()
+    logger.info(f"[{log_tag}] {label} starting in {cwd}")
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        logger.error(f"[{log_tag}] {label} timed out after {timeout}s in {cwd}")
+        return PreviewStartError('InstallTimeout',
+                                 f'{label} did not finish within {timeout:g} seconds.', _NETWORK_HINT)
+    except (OSError, subprocess.SubprocessError) as e:
+        logger.error(f"[{log_tag}] {label} error in {cwd}: {e}")
+        return PreviewStartError('InstallFailed', f'{label} could not run: {e}', _NETWORK_HINT)
+    if result.returncode != 0:
+        stderr = result.stderr or ''
+        logger.error(f"[{log_tag}] {label} failed (exit {result.returncode}) in {cwd}: "
+                     f"{stderr[-500:] if stderr else 'no stderr'}")
+        last = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), '')
+        detail = f': {last[:200]}' if last else ''
+        return PreviewStartError('InstallFailed',
+                                 f'{label} failed with exit code {result.returncode}{detail}', _NETWORK_HINT)
+    logger.info(f"[{log_tag}] {label} succeeded in {cwd}")
+    return None
+
+
+def _wait_for_preview(process, port: int, timeout: float,
+                      hosts: tuple[str, ...] = _LOCALHOST_ADDRESSES) -> PreviewStartError | None:
+    """Wait until this launch's child is alive AND serves ``port`` itself at ``hosts``.
+
+    Returns None when ready. ``hosts`` are the loopback addresses the URL
+    the caller advertises can reach (``localhost``: both, by default). A
+    port that accepts is not enough: another program can start listening
+    after the pre-spawn check, while the child is still starting (it then
+    exits on the taken port). The answer counts only when its listener is in
+    the child's process group and of the answering address's family
+    (``_listener_owner``); another program's listener is ``PortInUse`` at
+    once. Never reads the child's output, so a quiet or slow server cannot
+    hold the caller (and its project lock) past ``timeout`` plus one lsof
+    run (``_LSOF_TIMEOUT_S``).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        code = process.poll()
+        if code is not None:
+            if _port_accepts(port) and _listener_owner(process, port, hosts) == 'other':
+                return _port_in_use(port)  # it lost the port to another program
+            return PreviewStartError(
+                'PreviewExited', f'The preview server stopped (exit code {code}) before it was ready.',
+                "The project's dependencies may be missing or need a newer Node.js. Retry the preview.")
+        if _port_accepts(port):
+            owner = _listener_owner(process, port, hosts)
+            if owner == 'other':
+                logger.warning(f"[START] Another program answers on port {port}; not advertising it")
+                return _port_in_use(port)
+            if owner in ('child', 'unchecked'):
+                if process.poll() is None:
+                    return None
+                continue  # exited between the checks; report it above
+        if time.monotonic() >= deadline:
+            return PreviewStartError(
+                'PreviewNotReady', f'The preview server did not accept connections within {timeout:g} seconds.',
+                'Retry the preview.')
+        time.sleep(0.25)
+
+
+def _remove_vite_cache(project_path: Path, log_tag: str) -> None:
+    """Delete Vite's dependency cache, but only a plain directory inside the project.
+
+    ``node_modules`` (or ``.vite``) can be a link: an imported workspace, a
+    pnpm layout, or one planted by the agent. Following it would delete a
+    cache outside the project, so anything linked or resolving outside is
+    skipped. A stale cache only slows the next start; it never fails the edit.
+    """
+    vite_cache = project_path / 'node_modules' / '.vite'
+    try:
+        if not os.path.lexists(vite_cache):
+            return
+        if not validate_unlinked_project_path(vite_cache, project_path) or not vite_cache.is_dir():
+            logger.warning(f"[{log_tag}] Skipping Vite cache cleanup: {vite_cache} is linked or not inside the project")
+            return
+        shutil.rmtree(vite_cache, ignore_errors=True)
+    except OSError as exc:
+        logger.warning(f"[{log_tag}] Skipping Vite cache cleanup: {exc}")
+
+
+class _OwnershipLost(Exception):
+    """The caller's ownership check failed before a restart step."""
+
+
+def _require_owner(owns_project: Callable[[], bool] | None, log_tag: str, step: str) -> None:
+    """Raise _OwnershipLost unless the caller still owns the folder."""
+    if owns_project is None:
+        return
+    try:
+        owned = owns_project()
+    # Deliberately broad: a check that cannot run establishes nothing, so
+    # it counts as lost (fail closed) rather than as a preview failure.
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[{log_tag}] Ownership check failed: {exc}")
+        owned = False
+    if not owned:
+        logger.warning(f"[{log_tag}] The project folder is no longer the caller's; skipping {step} "
+                       "and the rest of the dev server restart")
+        raise _OwnershipLost(step)
+
+
+def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: str, *,
+                                    owns_project: Callable[[], bool] | None = None,
+                                    on_spawn: Callable[[Any], None] | None = None):
     """Restart a running dev server after project source changed.
 
     Generator yielding SSE lines. Kills the current dev process, clears Vite's
@@ -32,8 +368,24 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
     relaunches ``npm run dev``, and waits for the port. No-op if the project
     has no running dev server or port.
 
+    A failed install yields a ``warning`` and the launch is still tried. If
+    the new server is not up by the deadline, or any step after
+    ``restarting`` raises (the kill, the cache removal, the install, the
+    spawn or the readiness wait), the server this restart is responsible for
+    is stopped, the project's port is cleared, and ``preview_unavailable`` is
+    yielded: the source is saved but there is no preview until the start
+    endpoint is called again. Callers have already saved the change, so
+    nothing here may raise past them.
+
+    ``owns_project``, when given, is checked before each step that uses the
+    folder (the cache removal, the install and the spawn). Once it fails,
+    none of the remaining steps runs, the project's port is cleared, and the
+    restart ends without an event: the caller, whose check it is, must check
+    again and report it. ``on_spawn`` receives the new server as soon as it
+    exists, so the caller can later stop exactly what this restart started.
+
     Used after chat edits, initial builds, and rewinds so all three behave the
-    same way.
+    same way; only the build passes the two callbacks.
     """
     dev_process = project.get('dev_process')
     port = project.get('port')
@@ -42,65 +394,201 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
 
     yield sse_event({'status': 'restarting', 'message': 'Refreshing dev server...'})
 
-    npm_path = find_npm_executable()
-    if not npm_path:
-        yield sse_event({'status': 'warning', 'message': 'npm not found, skipping server restart'})
-        return
-
-    kill_process_tree(dev_process)
-    time.sleep(2)
-
-    vite_cache = project_path / 'node_modules' / '.vite'
-    if vite_cache.exists():
-        shutil.rmtree(vite_cache, ignore_errors=True)
-
-    install_cwd = str(project_path)
-    logger.info(f"[{log_tag}] npm install starting in {install_cwd}")
+    new_process = None
+    old_stopped = False
     try:
-        npm_result = subprocess.run(
-            [npm_path, 'install'],
-            cwd=install_cwd,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=180,
-        )
-        if npm_result.returncode == 0:
-            logger.info(f"[{log_tag}] npm install succeeded in {install_cwd}")
-        else:
-            stderr = npm_result.stderr[:500] if npm_result.stderr else 'no stderr'
-            logger.error(f"[{log_tag}] npm install failed (exit {npm_result.returncode}) in {install_cwd}: {stderr}")
-    except subprocess.TimeoutExpired:
-        logger.error(f"[{log_tag}] npm install timed out after 180s in {install_cwd}")
-    except (OSError, subprocess.SubprocessError) as e:
-        logger.error(f"[{log_tag}] npm install error in {install_cwd}: {e}")
+        npm_path = find_npm_executable()
+        if not npm_path:
+            yield sse_event({'status': 'warning', 'message': 'npm not found, skipping server restart'})
+            return
 
-    new_process = subprocess.Popen(
-        [npm_path, 'run', 'dev', '--', '--port', str(port), '--host', '127.0.0.1'],
-        cwd=str(project_path),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        # Own process group/session so kill_process_tree can reach the whole
-        # npm -> node -> vite tree (matches the initial-start spawns).
-        **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS  # type: ignore[attr-defined]  # Windows-only attr
-           else {'start_new_session': True}),
-    )
-    project['dev_process'] = new_process
+        kill_process_tree(dev_process)
+        old_stopped = True
+        time.sleep(2)
 
-    server_ready = False
-    for _ in range(60):
+        _require_owner(owns_project, log_tag, 'the Vite cache removal')
+        _remove_vite_cache(project_path, log_tag)
+
+        # An install failure is not final: the dependencies from the previous
+        # install may still serve. Say so, then let the launch below decide.
+        _require_owner(owns_project, log_tag, 'the install')
+        install_failure = _run_install([npm_path, 'install'], project_path, log_tag, INSTALL_TIMEOUT_S)
+        if install_failure:
+            yield sse_event({'status': 'warning',
+                             'message': f'{install_failure.message} Starting the preview with the dependencies already installed.'})
+
+        # The old server is gone, so a listener on its port now is someone
+        # else's; --strictPort makes Vite exit if one appears during startup.
+        failure = _port_taken(port)
+        if failure is None:
+            _require_owner(owns_project, log_tag, 'the dev server launch')
+            new_process = subprocess.Popen(
+                [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
+                cwd=str(project_path),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                # Own process group/session so kill_process_tree can reach the whole
+                # npm -> node -> vite tree (matches the initial-start spawns).
+                **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS  # type: ignore[attr-defined]  # Windows-only attr
+                   else {'start_new_session': True}),
+            )
+            if on_spawn is not None:
+                on_spawn(new_process)
+            local_server.report_group_started(new_process)
+            project['dev_process'] = new_process
+
+            failure = _wait_for_preview(new_process, port, PREVIEW_READY_TIMEOUT_S)
+    except _OwnershipLost:
+        # Nothing was started in the folder; the old server (the caller's
+        # own) is already stopped. No preview_unavailable: a retry would
+        # start one in a folder that is no longer the caller's.
+        project['dev_process'] = None
+        project['port'] = None
+        return
+    # Deliberately broad: the caller has already cut the version, so an
+    # unexpected error here is a preview failure, not a failed edit or build.
+    # GeneratorExit (client gone) is a BaseException and still propagates.
+    except Exception as exc:  # noqa: BLE001
+        failure = _launch_failure(exc)
+    if failure:
+        # The source is saved; only the preview is down. Drop the dead or
+        # silent server so Retry (the start endpoint) launches a fresh one
+        # instead of trusting this port. The old server is stopped again
+        # only if its own kill never completed.
+        logger.error(f"[{log_tag}] Dev server restart failed: {failure.message}")
+        leftover = new_process if new_process is not None else (None if old_stopped else dev_process)
+        if leftover is not None:
+            try:
+                kill_process_tree(leftover)
+            # Deliberately broad: reporting the unavailable preview matters
+            # more than a second failed kill.
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[{log_tag}] Could not stop the preview server: {exc}")
+        project['dev_process'] = None
+        project['port'] = None
+        yield sse_event({'status': 'preview_unavailable', 'message': f'{failure.message} {failure.hint}'})
+
+
+# macOS's siginfo_t is 104 bytes; this buffer is larger. Its fourth int is
+# si_pid, which waitid leaves 0 while the child is still running.
+_SIGINFO_INTS = 32
+_SI_PID_INDEX = 3
+_libc = None
+
+
+def _libc_waitid():
+    global _libc
+    if _libc is None:
+        import ctypes  # only where os.waitid is missing (CPython before 3.13 on macOS)
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.waitid.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+        libc.waitid.restype = ctypes.c_int
+        _libc = (ctypes, libc)
+    return _libc
+
+
+def _peek_exit(pid: int) -> bool | None:
+    """Whether child ``pid`` has exited, found out without reaping it.
+
+    True: it exited and is not reaped yet. As a zombie it keeps its PID,
+    and so its process group's ID, from passing to another process.
+    False: it is running. None: it is not an unreaped child of this
+    process (reaped already, or never ours), so its ID may be another
+    process's by now. POSIX only.
+    """
+    waitid = getattr(os, 'waitid', None)
+    if waitid is not None:
+        try:
+            return waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            return None
+    if sys.platform != 'darwin':
+        return None  # no way to look without reaping: prove nothing
+    ctypes, libc = _libc_waitid()
+    info = (ctypes.c_int * _SIGINFO_INTS)()
+    while libc.waitid(os.P_PID, pid, info, os.WEXITED | os.WNOHANG | os.WNOWAIT) != 0:
+        err = ctypes.get_errno()
+        if err == errno.ECHILD:
+            return None
+        if err != errno.EINTR:
+            raise OSError(err, os.strerror(err))
+    return info[_SI_PID_INDEX] != 0
+
+
+def _leader_state(proc) -> str:
+    """``'running'``, ``'exited'`` (not yet reaped) or ``'gone'``, without reaping.
+
+    ``'gone'``: Popen has reaped it (``returncode`` is set) or the kernel no
+    longer has it as this process's child; either way its ID, and its
+    group's, may belong to another process now. POSIX only.
+    """
+    if getattr(proc, 'returncode', None) is not None:
+        return 'gone'
+    exited = _peek_exit(proc.pid)
+    if exited is None:
+        return 'gone'
+    return 'exited' if exited else 'running'
+
+
+def _leader_running(proc) -> bool:
+    """True while ``proc`` runs. On POSIX this never reaps it, so a leader
+    that has exited can still have its group stopped (kill_process_tree)."""
+    if sys.platform == 'win32':
+        return proc.poll() is None  # the open process handle keeps its ID reserved
+    return _leader_state(proc) == 'running'
+
+
+# How long kill_process_tree waits for a wait() elsewhere to let go of the
+# leader before it leaves the group alone (nothing here waits unbounded).
+_REAP_LOCK_TIMEOUT_S = 5.0
+
+
+def _stop_group_while_reserved(proc) -> None:
+    """SIGTERM, then SIGKILL, the group ``proc`` leads, only while its ID is still its.
+
+    The group ID is the leader's PID, reserved for as long as the leader is
+    unreaped, even after it exits. Leader exit alone does not mean the group
+    is empty (npm can exit while its Vite child runs), so an exited leader's
+    group is still signalled, while that leader holds the ID. Popen's own
+    reaping lock is held throughout, so no poll() or wait() elsewhere reaps
+    it in between (they see "no result yet"). A leader already reaped is not
+    signalled at all: its ID may be another process's, and whatever it left
+    in its group can no longer be told apart from that process, so it is
+    reported as possibly left running instead.
+    """
+    lock = getattr(proc, '_waitpid_lock', None)
+    if lock is not None and not lock.acquire(timeout=_REAP_LOCK_TIMEOUT_S):
+        logger.warning('kill_process_tree: pid %s is being waited for elsewhere; its group is not signalled',
+                       proc.pid)
+        return
+    try:
+        state = _leader_state(proc)
+        if state == 'gone':
+            logger.warning('kill_process_tree: pid %s was reaped before its group could be stopped, so the group is '
+                           'not signalled (its ID may belong to another process); anything it left running in it '
+                           'may still be running', proc.pid)
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            # No group with this ID: the process was not started as a
+            # session leader. Signal it alone while it runs (unreaped, so
+            # its PID is still its own).
+            if state == 'running':
+                proc.terminate()
+                time.sleep(0.3)
+                proc.kill()
+            return
+        except PermissionError:
+            return  # macOS: only the exited, unreaped leader is left in the group
         time.sleep(0.5)
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(('localhost', port)) == 0:
-                    server_ready = True
-                    break
-        except OSError:
-            pass
-
-    if not server_ready:
-        yield sse_event({'status': 'warning', 'message': 'Dev server may still be starting...'})
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # the group exited after SIGTERM (macOS: all but the unreaped leader)
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def kill_process_tree(proc):
@@ -108,6 +596,8 @@ def kill_process_tree(proc):
 
     This is critical for npm/node processes which spawn child processes.
     Simply calling terminate() only kills the parent, leaving orphaned children.
+    On POSIX the group is signalled only while its leader is unreaped
+    (``_stop_group_while_reserved``); the leader is reaped afterwards.
     """
     if proc is None:
         return
@@ -127,42 +617,20 @@ def kill_process_tree(proc):
                 except OSError as exc:
                     logger.debug('kill_process_tree: ignoring %s', exc, exc_info=True)
         else:
-            # On Unix, kill the process group
-            # Processes started with start_new_session=True have their own process group
+            # Processes started with start_new_session=True lead their own
+            # process group, whose ID is their PID.
             try:
-                # First try SIGTERM for graceful shutdown
-                os.killpg(pid, signal.SIGTERM)
-                time.sleep(0.5)
-                # Then SIGKILL to ensure it's dead
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # group exited after SIGTERM
-            except ProcessLookupError:
-                # No process group with this id (e.g. the process was not
-                # started as a session leader). If the process itself is
-                # still alive, kill it directly instead of assuming death.
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        time.sleep(0.3)
-                        proc.kill()
-                    except OSError as exc:
-                        logger.debug('kill_process_tree: ignoring %s', exc, exc_info=True)
-            except OSError:
-                # Process group doesn't exist, try killing just the process
-                try:
-                    proc.terminate()
-                    time.sleep(0.3)
-                    proc.kill()
-                except OSError as exc:
-                    logger.debug('kill_process_tree: ignoring %s', exc, exc_info=True)
+                _stop_group_while_reserved(proc)
+            except OSError as exc:
+                logger.debug('kill_process_tree: ignoring %s', exc, exc_info=True)
 
         # Wait for process to fully terminate
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired as exc:
             logger.debug('kill_process_tree: ignoring %s', exc, exc_info=True)
+        # Reaped, so its ID may be reused: the desktop shell must drop it.
+        local_server.report_group_stopped(proc)
     # Last-resort guard, deliberately broad: this runs from finally/cleanup
     # paths (build cancel, stop, delete) where a raise would mask the original
     # failure and leave the caller's state half torn down.
@@ -294,6 +762,10 @@ def _start_project_dev_server_v2_locked(project_id, app_state):
     # settings_service.effective_project_settings.
     from settings_service import effective_project_settings
     effective_project_settings(project)
+    # An imported project's run config lives in the app's catalog; without
+    # it a reopened CRA/Next import would be started as a Vite project.
+    # start_with_config validates it again below.
+    restore_run_config(project)
     config = project.get('config', {})
 
     # App-owned preview plugins (inspector, a11y, errors, source tags) are
@@ -317,18 +789,25 @@ def _start_project_dev_server_v2_locked(project_id, app_state):
     except OSError as e:
         logger.warning(f"[VERSION] Baseline check failed for {project_id}: {e}")
 
-    # Check if already running
+    # Already running: reuse the port only while this project's own child is
+    # alive and still the one serving it. A listener on a port whose child
+    # has exited, or that is not in the child's group, belongs to someone
+    # else, so drop the stale entry and launch afresh. The check does not
+    # reap the child: an exited leader's group (npm's Vite child can outlive
+    # it) is stopped while that leader still holds the group's ID.
     if project.get('port'):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(('localhost', project['port'])) == 0:
-                    return {
-                        'port': project['port'],
-                        'url': f"http://localhost:{project['port']}",
-                        'type': config.get('type', 'frontend'),
-                    }
-        except OSError as exc:
-            logger.debug('start_project_dev_server_v2: ignoring %s', exc, exc_info=True)
+        proc = project.get('dev_process')
+        if (proc is not None and _leader_running(proc) and _port_accepts(project['port'])
+                and _listener_owner(proc, project['port']) in ('child', 'unchecked')):
+            return {
+                'port': project['port'],
+                'url': f"http://localhost:{project['port']}",
+                'type': config.get('type', 'frontend'),
+            }
+        if proc is not None:
+            kill_process_tree(proc)
+        project['dev_process'] = None
+        project['port'] = None
 
     # If we have a config from Kiro analysis, use it
     if config:
@@ -366,13 +845,51 @@ def _contained_cwd(project_path: Path, relative: str, field: str) -> Path:
     return cwd
 
 
+def _find_free_port() -> int:
+    """A port nothing is bound to right now (the OS picks it).
+
+    Another program can still take it before the dev server binds: each
+    launch checks it again just before spawning (``_port_taken``), Vite
+    launches pass ``--strictPort`` so Vite exits instead of moving to the
+    next port, and ``_wait_for_preview`` accepts only a listener in the
+    launched server's own process group.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('', 0))
+        return s.getsockname()[1]
+
+
+def _spawn_dev_server(argv: list[str], **kwargs):
+    """Popen a dev server; a launch that fails outright is a typed start error."""
+    try:
+        return subprocess.Popen(argv, **kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        logger.error(f"[START] Could not launch {Path(argv[0]).name}: {exc}")
+        raise _launch_failure(exc) from exc
+
+
+def _is_npm_script(cmd_parts: list[str]) -> bool:
+    """``npm start``, ``npm run <script>`` or ``npm run-script <script>``,
+    with any launcher options before the subcommand.
+
+    Every allowlisted launcher option is a Boolean flag, and npm reads a
+    ``true`` or ``false`` directly after one as the flag's value: the
+    subcommand of ``npm --legacy-peer-deps true run dev`` is ``run``.
+    """
+    if cmd_parts[0] != 'npm':
+        return False
+    previous = None
+    for token in cmd_parts[1:]:
+        if token.startswith('-') or (previous in CONFIG_ALLOWED_OPTION_TOKENS
+                                     and token in ('true', 'false')):
+            previous = token
+            continue
+        return token in ('start', 'run', 'run-script')
+    return False
+
+
 def start_with_config(project_id, project_path, config, project, app_state):
     """Start a project using Kiro-provided config"""
-    def find_free_port():
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(('', 0))
-            return s.getsockname()[1]
-
     # Re-validate at the sink. The config was validated when stored, but it
     # is also the only input to argv/cwd/env below, so a stale registry entry
     # written by an older build must not get a free pass.
@@ -386,7 +903,7 @@ def start_with_config(project_id, project_path, config, project, app_state):
         kill_process_tree(project['dev_process'])
         project['dev_process'] = None
 
-    port = find_free_port()
+    port = _find_free_port()
 
     # Install dependencies if needed
     for i, install in enumerate(config.get('install_commands', [])):
@@ -394,8 +911,10 @@ def start_with_config(project_id, project_path, config, project, app_state):
         node_modules = cwd / 'node_modules'
 
         if not node_modules.exists():
-            subprocess.run(_resolve_launcher(install['cmd'].split()),
-                           cwd=str(cwd), capture_output=True, timeout=180)
+            failure = _run_install(_resolve_launcher(install['cmd'].split()), cwd, 'START',
+                                   INSTALL_TIMEOUT_S)
+            if failure:
+                raise failure
 
     # Build the dev command with port
     dev_command = config.get('dev_command', 'npm run dev')
@@ -404,6 +923,7 @@ def start_with_config(project_id, project_path, config, project, app_state):
 
     cmd_parts = dev_command.split()
     env = os.environ.copy()
+    script_args: list[str] = []  # for the project's script (vite, next, ...)
 
     if port_arg:
         if port_arg.startswith('env:'):
@@ -415,19 +935,35 @@ def start_with_config(project_id, project_path, config, project, app_state):
         elif port_arg.startswith('cli:'):
             # Port via CLI argument
             arg = port_arg.split(':', 1)[1]
-            # For npm run scripts, need -- before args
-            if cmd_parts[0] == 'npm' and 'run' in cmd_parts:
-                cmd_parts.extend(['--', arg, str(port)])
-            else:
-                cmd_parts.extend([arg, str(port)])
+            script_args.extend([arg, str(port)])
 
             # Bind the preview to loopback; a bare --host would expose it on
-            # every interface.
+            # every interface. --strictPort: on a taken port Vite exits rather
+            # than moving to the next one while another program answers on
+            # the port this function advertises.
             if config.get('type') == 'vite':
-                cmd_parts.extend(['--host', '127.0.0.1'])
+                script_args.extend(['--strictPort', '--host', '127.0.0.1'])
+
+    if config.get('type') == 'nextjs':
+        # Without -H, next dev listens like Node's listen(port): one
+        # dual-stack socket on '::', on every interface. lsof shows it as an
+        # IPv6 wildcard, which proves ::1 only (_serves_address), so its
+        # 127.0.0.1 answer could never be shown to be the preview's.
+        script_args.extend(['-H', '127.0.0.1'])
+
+    if script_args:
+        # npm reads options such as -p and -H as its own (npm start -H
+        # prints npm's usage); only arguments after one '--' reach the
+        # script, and a second '--' would reach it as an argument.
+        if _is_npm_script(cmd_parts) and '--' not in cmd_parts:
+            cmd_parts.append('--')
+        cmd_parts.extend(script_args)
 
     # Start the process
-    process = subprocess.Popen(
+    taken = _port_taken(port)
+    if taken:
+        raise taken
+    process = _spawn_dev_server(
         _resolve_launcher(cmd_parts),
         cwd=str(dev_cwd),
         stdout=subprocess.DEVNULL,
@@ -435,16 +971,13 @@ def start_with_config(project_id, project_path, config, project, app_state):
         start_new_session=True,
         env=env
     )
+    local_server.report_group_started(process)
 
-    # Wait for server to be ready
-    for _ in range(20):
-        time.sleep(0.5)
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(('localhost', port)) == 0:
-                    break
-        except OSError as exc:
-            logger.debug('find_free_port: ignoring %s', exc, exc_info=True)
+    failure = _wait_for_preview(process, port, PREVIEW_READY_TIMEOUT_S)
+    if failure:
+        logger.error(f"[START] {project_id}: {failure.message}")
+        kill_process_tree(process)
+        raise failure
 
     project['port'] = port
     project['dev_process'] = process
@@ -458,11 +991,6 @@ def start_with_config(project_id, project_path, config, project, app_state):
 
 def start_frontend_project(project_id, project_path, project, app_state):
     """Start a standard frontend-only project"""
-    def find_free_port():
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(('', 0))
-            return s.getsockname()[1]
-
     # Clean up any existing process before starting new one
     if project.get('dev_process'):
         kill_process_tree(project['dev_process'])
@@ -476,38 +1004,32 @@ def start_frontend_project(project_id, project_path, project, app_state):
         raise InternalError('npm not found')
 
     if not node_modules.exists() or not vite_bin.exists():
-        subprocess.run([npm_path, 'install'], cwd=str(project_path), capture_output=True, timeout=120)
+        failure = _run_install([npm_path, 'install'], project_path, 'START', START_INSTALL_TIMEOUT_S)
+        if failure:
+            raise failure
 
-    port = find_free_port()
+    port = _find_free_port()
 
-    process = subprocess.Popen(
-        [npm_path, 'run', 'dev', '--', '--port', str(port), '--host', '127.0.0.1'],
+    taken = _port_taken(port)
+    if taken:
+        raise taken
+    # Output is discarded, as for every other dev-server spawn: a pipe that
+    # nobody drains would block on read (holding the project lock) or, once
+    # full, stall the server itself.
+    process = _spawn_dev_server(
+        [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
         cwd=str(project_path),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         start_new_session=True
     )
+    local_server.report_group_started(process)
 
-    for _ in range(20):
-        time.sleep(0.5)
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(('localhost', port)) == 0:
-                    break
-        except OSError as exc:
-            logger.debug('find_free_port: ignoring %s', exc, exc_info=True)
-
-    # Log any stderr output if the server didn't start
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(('localhost', port)) != 0:
-                stderr_output = process.stderr.read(4096).decode('utf-8', errors='replace') if process.stderr else ''
-                stdout_output = process.stdout.read(4096).decode('utf-8', errors='replace') if process.stdout else ''
-                logger.error(f"[DEV-SERVER] Failed to start on port {port}. stderr: {stderr_output}")
-                logger.error(f"[DEV-SERVER] stdout: {stdout_output}")
-                logger.error(f"[DEV-SERVER] Process poll: {process.poll()}")
-    except (OSError, ValueError) as exc:
-        logger.debug('find_free_port: ignoring %s', exc, exc_info=True)
+    failure = _wait_for_preview(process, port, PREVIEW_READY_TIMEOUT_S)
+    if failure:
+        logger.error(f"[DEV-SERVER] {project_id}: {failure.message}")
+        kill_process_tree(process)
+        raise failure
 
     project['port'] = port
     project['dev_process'] = process

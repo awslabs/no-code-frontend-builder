@@ -5,13 +5,14 @@ import { useState, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { IMPORT_HINT } from '@/lib/importHint'
+import { BUILDING_ACTION_HINT, isProjectBuilding, selectableProjectIds, selectionIncludesBuilding } from '@/lib/projectActions'
 import {
   Search, FolderOpen, Trash2, ArrowLeft, Upload, Clock,
   LayoutGrid, List, Loader2, SortAsc, SortDesc,
   CheckSquare, Square, X, PenLine, Copy
 } from 'lucide-react'
 
-type Project = { id: string; name: string; port?: number; mtime?: number }
+type Project = { id: string; name: string; port?: number; mtime?: number; status?: string }
 type SortMode = 'recent' | 'name-asc' | 'name-desc'
 type ViewMode = 'grid' | 'list'
 
@@ -166,6 +167,8 @@ export function ProjectsDashboard({
   const [searchQuery, setSearchQuery] = useState('')
   const [sortMode, setSortMode] = useState<SortMode>('recent')
   const [viewMode, setViewMode] = useState<ViewMode>('grid')
+  const selectionBuilding = selectionIncludesBuilding(projectsList, selectedProjects)
+  const allSelected = selectedProjects.size >= selectableProjectIds(projectsList).length
 
   const filteredProjects = useMemo(() => {
     let list = [...projectsList]
@@ -296,16 +299,17 @@ export function ProjectsDashboard({
             <div className="flex items-center gap-3 px-4 py-2.5 bg-violet-600/10 border border-violet-500/20 rounded-xl">
               <span className="text-[13px] text-violet-300">{selectedProjects.size} selected</span>
               <button
-                onClick={selectedProjects.size === projectsList.length ? deselectAllProjects : selectAllProjects}
+                onClick={allSelected ? deselectAllProjects : selectAllProjects}
                 className="text-[12px] text-fg-50 hover:text-fg-80 transition-colors"
               >
-                {selectedProjects.size === projectsList.length ? 'Deselect all' : 'Select all'}
+                {allSelected ? 'Deselect all' : 'Select all'}
               </button>
               <div className="flex-1" />
               <button
                 onClick={deleteSelectedProjects}
-                disabled={deletingProjects.size > 0}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/20 border border-red-500/30 text-red-400 hover:bg-red-500/30 text-[12px] font-medium transition-all"
+                disabled={deletingProjects.size > 0 || selectionBuilding}
+                title={selectionBuilding ? `A selected project is still building. ${BUILDING_ACTION_HINT}.` : undefined}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/20 border border-red-500/30 text-red-400 hover:bg-red-500/30 text-[12px] font-medium transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {deletingProjects.size > 0 ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                 Delete ({selectedProjects.size})
@@ -352,6 +356,7 @@ function ProjectCard({
   deletingProjects: Set<string>; selectMode: boolean; selected: boolean; toggleSelection: (id: string, e: React.MouseEvent) => void
 }) {
   const isDeleting = deletingProjects.has(project.id)
+  const building = isProjectBuilding(project)
   const colors = getColors(project.name)
 
   return (
@@ -396,7 +401,9 @@ function ProjectCard({
         {selectMode && (
           <button
             onClick={e => { e.stopPropagation(); toggleSelection(project.id, e) }}
-            className="absolute top-3 left-3 p-1 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 hover:border-violet-500/50 transition-all"
+            disabled={building}
+            title={building ? BUILDING_ACTION_HINT : undefined}
+            className="absolute top-3 left-3 p-1 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 hover:border-violet-500/50 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {selected ? <CheckSquare className="w-4 h-4 text-violet-400" /> : <Square className="w-4 h-4 text-fg-40" />}
           </button>
@@ -407,22 +414,25 @@ function ProjectCard({
           <div className="absolute top-3 right-3 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-all">
             <button
               onClick={e => { e.stopPropagation(); renameProject(project.id, e) }}
-              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-violet-400 hover:border-violet-500/30 hover:bg-violet-500/20 transition-all"
-              title="Rename project"
+              disabled={building}
+              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-violet-400 hover:border-violet-500/30 hover:bg-violet-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              title={building ? `Rename project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Rename project'}
             >
               <PenLine className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={e => { e.stopPropagation(); duplicateProject(project.id, e) }}
-              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-violet-400 hover:border-violet-500/30 hover:bg-violet-500/20 transition-all"
-              title="Duplicate project"
+              disabled={building}
+              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-violet-400 hover:border-violet-500/30 hover:bg-violet-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              title={building ? `Duplicate project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Duplicate project'}
             >
               <Copy className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={e => { e.stopPropagation(); deleteProject(project.id, e) }}
-              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-red-400 hover:border-red-500/30 hover:bg-red-500/20 transition-all"
-              title="Delete project"
+              disabled={building}
+              className="p-1.5 rounded-lg bg-surface-3 backdrop-blur-sm border border-line-2 text-fg-40 hover:text-red-400 hover:border-red-500/30 hover:bg-red-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              title={building ? `Delete project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Delete project'}
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -447,6 +457,7 @@ function ProjectRow({
   deletingProjects: Set<string>; selectMode: boolean; selected: boolean; toggleSelection: (id: string, e: React.MouseEvent) => void
 }) {
   const isDeleting = deletingProjects.has(project.id)
+  const building = isProjectBuilding(project)
 
   return (
     <motion.div
@@ -462,7 +473,12 @@ function ProjectRow({
       onClick={() => { if (!selectMode) openProject(project.id) }}
     >
       {selectMode && (
-        <button onClick={e => { e.stopPropagation(); toggleSelection(project.id, e) }} className="flex-shrink-0">
+        <button
+          onClick={e => { e.stopPropagation(); toggleSelection(project.id, e) }}
+          disabled={building}
+          title={building ? BUILDING_ACTION_HINT : undefined}
+          className="flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+        >
           {selected ? <CheckSquare className="w-4 h-4 text-violet-400" /> : <Square className="w-4 h-4 text-fg-30" />}
         </button>
       )}
@@ -481,22 +497,25 @@ function ProjectRow({
         <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-all">
           <button
             onClick={e => { e.stopPropagation(); renameProject(project.id, e) }}
-            className="p-1.5 rounded-lg text-fg-30 hover:text-violet-400 hover:bg-violet-500/20 transition-all"
-            title="Rename project"
+            disabled={building}
+            className="p-1.5 rounded-lg text-fg-30 hover:text-violet-400 hover:bg-violet-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            title={building ? `Rename project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Rename project'}
           >
             <PenLine className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={e => { e.stopPropagation(); duplicateProject(project.id, e) }}
-            className="p-1.5 rounded-lg text-fg-30 hover:text-violet-400 hover:bg-violet-500/20 transition-all"
-            title="Duplicate project"
+            disabled={building}
+            className="p-1.5 rounded-lg text-fg-30 hover:text-violet-400 hover:bg-violet-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            title={building ? `Duplicate project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Duplicate project'}
           >
             <Copy className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={e => { e.stopPropagation(); deleteProject(project.id, e) }}
-            className="p-1.5 rounded-lg text-fg-30 hover:text-red-400 hover:bg-red-500/20 transition-all"
-            title="Delete project"
+            disabled={building}
+            className="p-1.5 rounded-lg text-fg-30 hover:text-red-400 hover:bg-red-500/20 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            title={building ? `Delete project: ${BUILDING_ACTION_HINT.toLowerCase()}` : 'Delete project'}
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>

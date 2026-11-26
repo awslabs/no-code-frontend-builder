@@ -8,49 +8,88 @@ const http = require('http');
 const path = require('path');
 const { getNodePath, getPythonPath } = require('./runtime-paths');
 const { createLogger } = require('./logger');
-const { powershellEncodedCommandArgs } = require('./security-utils');
-
-// Stops project dev servers (node.exe whose command line contains
-// $env:NCFB_PROJECTS_DIR). Windows paths are case-insensitive, hence
-// OrdinalIgnoreCase rather than -like.
-const KILL_DEV_SERVERS_PS = [
-  '$dir = $env:NCFB_PROJECTS_DIR',
-  'if ($dir) {',
-  "  Get-CimInstance Win32_Process -Filter \"Name = 'node.exe'\" |",
-  '    Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |',
-  '    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
-  '}',
-].join('\n');
+const { shouldAttachBackendAuth } = require('./security-utils');
 
 /**
- * Flask backend lifecycle: orphan cleanup, spawn, health probe, shutdown, and
- * project dev-server cleanup. Extracted from main.js so the logic is testable
- * without Electron or real child processes; every external effect (process
- * spawning, signalling, external commands, HTTP probing, timers, the error
- * dialog) is injected with production-preserving defaults, following the
- * runtime-paths.js / security-utils.js / capture.js precedent.
+ * Flask backend lifecycle: spawn, readiness, shutdown, and project dev-server
+ * cleanup. Extracted from main.js so the logic is testable without Electron or
+ * real child processes; every external effect (process spawning, signalling,
+ * external commands, HTTP requests, timers, the error dialog) is injected with
+ * production-preserving defaults, following the runtime-paths.js /
+ * security-utils.js / capture.js precedent.
+ *
+ * Ownership: this launch talks to and signals only the backend it spawned,
+ * and the dev servers that backend reported starting. The backend prints a
+ * per-launch readiness line on its stdout once its own socket is listening
+ * (backend/local_server.py), and only that line marks it ready; nothing is
+ * sent to the port before then, or after the child exits, so the API token
+ * never reaches another program that happens to listen there. If the port is
+ * taken the backend exits with BACKEND_PORT_IN_USE_EXIT_CODE and startup
+ * reports it. Nothing kills whatever else listens on the port, at launch or
+ * at quit, and no process is chosen by its name or command line.
+ *
+ * Project dev servers run in their own process groups, so stopping the
+ * backend's group does not reach them. The backend reports each group it
+ * starts and stops on the same stdout channel, prefixed with the readiness
+ * line, and reports a group stopped as soon as it reaps the group's leader.
+ * Which groups to stop is decided once, after the backend has exited and its
+ * stdout has been read to the end ('close'), so the decision depends only on
+ * the reports themselves, not on how the pipe chunked them or on when 'exit'
+ * arrived. At quit the backend is therefore stopped first. If the output
+ * does not end in time, the wait ends there, but that deadline proves
+ * nothing about the reports still unread: on POSIX a group is signalled only
+ * while its leader is still the very process the backend reported (the same
+ * PID with the same start time, which the backend read from /bin/ps when it
+ * started that leader and put in its report), at the deadline and after
+ * 'close' alike, so a leader that was reaped, or whose ID now belongs to
+ * another process, is never signalled, however late its report is read; nor
+ * is a group reported without a start time. On Windows the
+ * backend's forced tree kill also ends every tree it reported (each one was
+ * started by the backend), so nothing is force-killed by a recorded ID after
+ * that kill succeeds: those IDs are released with the backend.
  *
  * External commands run through execFileSync with argument arrays, never an
  * interpolated shell string (AGENTS.md: "Avoid interpolated shell commands.
- * Prefer argument arrays, execFile."). Where the code already knows a PID it
- * signals the process directly instead of matching command lines.
+ * Prefer argument arrays, execFile.").
  */
 
 const FLASK_PORT = 5050;
 const FLASK_API_TOKEN_HEADER = 'X-No-Code-Frontend-Builder-Token';
+// Must match backend/local_server.py (READY_LINE_ENV, PORT_IN_USE_EXIT_CODE,
+// GROUP_STARTED, GROUP_STOPPED).
+const BACKEND_READY_LINE_ENV = 'NO_CODE_FRONTEND_BUILDER_READY_LINE';
+const BACKEND_PORT_IN_USE_EXIT_CODE = 98;
+const BACKEND_GROUP_STARTED = 'group-started';
+const BACKEND_GROUP_STOPPED = 'group-stopped';
+// A started report ends with the leader's start time, when the backend could read it.
+const GROUP_REPORT = new RegExp(`^(${BACKEND_GROUP_STARTED}|${BACKEND_GROUP_STOPPED}) ([1-9][0-9]{0,9})(?: (.+))?$`);
+// The backend gets this long to exit after SIGTERM before SIGKILL.
+const BACKEND_KILL_GRACE_MS = 500;
+// Its stdout normally ends together with it. If something else still holds
+// the pipe, the wait for its last reports ends after this long, and only
+// groups whose leaders are provably still running are stopped.
+const BACKEND_OUTPUT_END_MS = 2000;
+// Longest partial stdout line kept while waiting for its newline. The lines
+// this module reads are short; a longer one is ordinary log output.
+const MAX_PENDING_LINE = 4096;
 
-// Escape ERE metacharacters so a projects directory containing characters
-// like "(" or "[" matches literally in pkill -f patterns. Escaping only the
-// metacharacters keeps the pattern byte-identical for ordinary paths.
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-// Synchronous JS delay replacing the old `execSync('sleep 0.5')`: the orphan
-// cleanup runs synchronously during startup/shutdown, so the grace period
-// between SIGTERM and SIGKILL must block without spawning a shell.
-function sleepSyncDefault(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// The start time /bin/ps reports for process `pid`, or null when there is no
+// such process or ps cannot tell (POSIX). A PID passes to another process
+// only after its holder is gone, so the same PID with the same start time
+// (second resolution) is the same process. The backend reads it the same way
+// (backend/local_server.py) for the reports it compares against.
+function defaultProcessStartTime(pid) {
+  try {
+    const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+    return started || null;
+  } catch {
+    return null;
+  }
 }
 
 // Under Electron this shows the real error dialog exactly as main.js did.
@@ -71,6 +110,7 @@ function defaultShowErrorBox(title, content) {
  * @param {number} [options.port] Flask port (fixed 5050 in production)
  * @param {string} [options.token] per-launch API token attached to backend requests
  * @param {string} [options.tokenHeader] header name carrying the token
+ * @param {string} [options.readyLine] per-launch line the backend prints when it listens
  * @param {() => string} options.backendDir directory containing app.py
  * @param {() => string} options.baseDir NO_CODE_FRONTEND_BUILDER_BASE_DIR value
  * @param {() => string} options.projectsDir projects directory
@@ -80,12 +120,10 @@ function defaultShowErrorBox(title, content) {
  * @param {Function} [options.spawnProcess] child_process.spawn
  * @param {Function} [options.execFile] child_process.execFileSync
  * @param {(pid: number, signal: string) => void} [options.killPid] process.kill
- * @param {(ms: number) => void} [options.sleepSync] synchronous delay
- * @param {Function} [options.httpGet] http.get
+ * @param {(pid: number) => (string|null)} [options.processStartTime] start time of a process, or null (POSIX)
  * @param {Function} [options.httpRequest] http.request
  * @param {Function} [options.setTimeoutFn] setTimeout
  * @param {Function} [options.clearTimeoutFn] clearTimeout
- * @param {() => number} [options.now] Date.now
  * @param {(p: string) => boolean} [options.exists] fs.existsSync
  * @param {object} [options.baseEnv] process.env
  * @param {() => string} [options.pythonPath] bundled Python resolver
@@ -99,6 +137,7 @@ function createBackendProcess(options = {}) {
     port = FLASK_PORT,
     token = crypto.randomBytes(32).toString('base64url'),
     tokenHeader = FLASK_API_TOKEN_HEADER,
+    readyLine = `NCFB_BACKEND_READY ${crypto.randomBytes(16).toString('hex')}`,
     backendDir,
     baseDir,
     projectsDir,
@@ -107,12 +146,10 @@ function createBackendProcess(options = {}) {
     spawnProcess = spawn,
     execFile = execFileSync,
     killPid = (pid, signal) => process.kill(pid, signal),
-    sleepSync = sleepSyncDefault,
-    httpGet = http.get,
+    processStartTime = defaultProcessStartTime,
     httpRequest = http.request,
     setTimeoutFn = setTimeout,
     clearTimeoutFn = clearTimeout,
-    now = Date.now,
     exists = fs.existsSync,
     baseEnv = process.env,
     pythonPath = () => getPythonPath(),
@@ -123,68 +160,202 @@ function createBackendProcess(options = {}) {
 
   const isWindows = platform === 'win32';
 
+  // The child this launch spawned. Kept after it exits or is stopped, so
+  // shutdown and the SIGKILL escalation always act on that same child.
   let flaskProcess = null;
   let isQuitting = false;  // Track intentional shutdown to suppress false "crash" errors
   let shutdownPromise = null;
+  let stopping = null;  // killFlaskProcess() result once the child was signalled
 
-  // Kill any orphaned processes on the Flask port
-  function killOrphanedProcesses() {
-    logger.debug(`Checking for orphaned processes on port ${port}...`);
+  // What this launch knows about the backend it spawned. Only a child that
+  // printed this launch's readiness line, and has not exited or been told to
+  // stop, is contacted; after that, whatever listens on the port belongs to
+  // someone else.
+  let backendReady = false;
+  let backendExited = false;
+  let backendExit = null;  // { code } or { error } once the child is gone
+  let resolveExited = () => {};
+  let exited = Promise.resolve();
+  let flaskOutput = '';
+  let readyWaiters = [];
 
-    try {
-      if (isWindows) {
-        // Windows: use netstat to find PID, then taskkill. The old
-        // `netstat -ano | findstr :<port>` shell pipeline is replaced by
-        // running netstat directly and filtering the same substring in JS.
-        try {
-          const result = execFile('netstat', ['-ano'], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
-          const pids = listeningPidsOnPort(result, port);
+  // Process groups (POSIX) or process trees (Windows) that the backend
+  // reported starting for project dev servers and has not reported stopping,
+  // each with the start time the backend reported for its leader (POSIX;
+  // null when it reported none, and always on Windows). They are stopped once
+  // (`groupsSettled`), when the backend's output has ended or stopped being
+  // waited for; a report read after that is ignored.
+  const ownedGroups = new Map();
+  let groupsSettled = false;
+  let outputSettled = false;  // the backend's output ended, or stopped being waited for
+  let resolveOutputSettled = () => {};
+  let outputSettledPromise = Promise.resolve();
+  let outputTimer = null;
+  let treeKilled = false;  // Windows: this launch's tree kill of the backend succeeded
+  let pendingCrash = null;  // { code } of a crash, reported once its output has been read
 
-          for (const pid of pids) {
-            logger.info(`Killing orphaned process PID ${pid} on port ${port}`);
-            try {
-              execFile('taskkill', ['/F', '/PID', pid], { stdio: 'ignore' });
-            } catch (e) {
-              // Process may have already exited
-            }
-          }
-        } catch (e) {
-          // No process found on port - this is fine
-        }
-      } else {
-        // macOS/Linux: use lsof to find processes, then signal them directly
-        // (the PIDs are known, so no `kill` subprocess is needed).
-        try {
-          // Electron is a client of this port during shutdown, not the server.
-          const result = execFile('lsof', ['-nP', '-t', '-a', `-iTCP:${port}`, '-sTCP:LISTEN'], {
-            encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-          });
-          const pids = result.trim().split('\n').filter(p => /^\d+$/.test(p) && Number(p) > 1 && Number(p) !== process.pid);
+  function settleWaiters(error) {
+    const waiters = readyWaiters;
+    readyWaiters = [];
+    for (const settle of waiters) settle(error);
+  }
 
-          for (const pid of pids) {
-            logger.info(`Killing orphaned process PID ${pid} on port ${port}`);
-            try {
-              // Try SIGTERM first, then SIGKILL
-              killPid(Number(pid), 'SIGTERM');
-              // Give it a moment to die gracefully
-              sleepSync(500);
-              // Force kill if still running
-              try {
-                killPid(Number(pid), 'SIGKILL');
-              } catch (e) {
-                // Already dead - good
-              }
-            } catch (e) {
-              // Process may have already exited
-            }
-          }
-        } catch (e) {
-          // No process found on port - this is fine
-        }
+  function markExited(exit) {
+    if (backendExited) return;
+    backendExited = true;
+    backendExit = exit;
+    resolveExited();
+    if (!backendReady) settleWaiters(startupError());
+  }
+
+  // True only while this launch's own backend is listening: it announced
+  // itself, has not exited, and has not been told to stop.
+  function isServing() {
+    return backendReady && !backendExited && stopping === null;
+  }
+
+  // A line from the child's stdout. Before readiness only the readiness line
+  // counts; after it, only dev-server group reports carrying that same line
+  // as a prefix. Only the child writes to this pipe, and it does not pass the
+  // line on to its own children.
+  function handleStdoutLine(line) {
+    if (!backendReady) {
+      if (line === readyLine) {
+        backendReady = true;
+        settleWaiters(null);
       }
-    } catch (err) {
-      logger.warn('Error checking for orphaned processes:', err.message);
+      return;
     }
+    if (!line.startsWith(`${readyLine} `)) return;
+    const report = GROUP_REPORT.exec(line.slice(readyLine.length + 1));
+    if (!report) return;
+    if (groupsSettled) {
+      logger.debug(`Ignoring a dev-server group report read after cleanup: ${report[1]} ${report[2]}`);
+      return;
+    }
+    const pid = Number(report[2]);
+    // Never init, this process, or the backend's own group (stopped
+    // separately), and nothing outside the platform's PID range.
+    if (pid <= 1 || pid > 0x7fffffff || pid === flaskProcess?.pid || pid === process.pid) return;
+    if (report[1] === BACKEND_GROUP_STOPPED) {
+      ownedGroups.delete(pid);
+      return;
+    }
+    // The backend read the leader's start time when it started it, before
+    // anything could reap it. Nothing is read here: by the time this line is
+    // read, the PID may already belong to another process.
+    ownedGroups.set(pid, isWindows ? null : (report[3] ?? null));
+  }
+
+  // POSIX: whether `pid` is still the leader the backend reported, the same
+  // process it started. Once that leader has exited and been reaped (by the
+  // backend, or by the system after the backend exited), its ID, and so its
+  // group ID, may belong to another process.
+  function stillReportedLeader(pid, started) {
+    return started !== null && processStartTime(pid) === started;
+  }
+
+  // Stop the dev-server groups the backend reported and has not reported
+  // stopping. Each is signalled once, SIGKILL to the whole group on POSIX (as
+  // the earlier command-line sweep sent) and a forced tree kill on Windows.
+  // Runs only from settleOutput(): until the backend's output has been read,
+  // a group it has already reaped may still be listed here. `complete` says
+  // whether it has been read to the end; when it has not (the deadline), a
+  // stop report may still be unread, so on POSIX only a leader proven to be
+  // the one reported is signalled (as after 'close'), and on Windows, with
+  // no such proof, no recorded tree is force-killed.
+  function stopOwnedGroups(complete) {
+    groupsSettled = true;
+    if (ownedGroups.size === 0) return;
+    const groups = [...ownedGroups];
+    ownedGroups.clear();
+    if (treeKilled) {
+      // Each was started by the backend, so its tree ended with the
+      // backend's; its ID may already belong to another process.
+      logger.debug(`${groups.length} project dev-server tree(s) ended with the backend's process tree`);
+      return;
+    }
+    if (isWindows && !complete) {
+      logger.warn(`Not force-killing ${groups.length} project dev-server tree(s): the backend's output did not end, ` +
+        'so a report that one has stopped may be unread');
+      return;
+    }
+    logger.debug(`Stopping ${groups.length} project dev-server group(s) started by this backend`);
+    for (const [pid, started] of groups) {
+      if (!isWindows && !stillReportedLeader(pid, started)) {
+        logger.warn(started === null
+          ? `Not signalling dev-server group ${pid}: the backend reported no start time for its leader, so ` +
+            'its ID cannot be shown to be that leader\'s; anything in that group may still be running'
+          : `Not signalling dev-server group ${pid}: its leader has exited, or its ID now belongs to ` +
+            'another process; anything it left running in that group may still be running');
+        continue;
+      }
+      try {
+        if (isWindows) {
+          execFile('taskkill', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', timeout: 10000, windowsHide: true });
+        } else {
+          killPid(-pid, 'SIGKILL');
+        }
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  // The backend's output has ended ('close', `complete`), so every report it
+  // wrote has been read: stop the groups still open, then report a crash.
+  // Also runs, not `complete`, when the output does not end in time after
+  // the exit (BACKEND_OUTPUT_END_MS).
+  function settleOutput(complete) {
+    if (outputSettled) return;
+    outputSettled = true;
+    if (outputTimer !== null) {
+      clearTimeoutFn(outputTimer);
+      outputTimer = null;
+    }
+    stopOwnedGroups(complete);
+    resolveOutputSettled();
+    if (pendingCrash) {
+      const { code } = pendingCrash;
+      pendingCrash = null;
+      showErrorBox('Backend Crashed', `Flask exited with code ${code}\n\nOutput:\n${flaskOutput.slice(-2000)}`);
+    }
+  }
+
+  // Bound the wait for the output to end, from now.
+  function limitOutputWait() {
+    if (outputSettled || outputTimer !== null) return;
+    outputTimer = setTimeoutFn(() => {
+      outputTimer = null;
+      if (outputSettled) return;
+      logger.warn('Backend output did not end after it exited; stopping the dev servers still provably running');
+      settleOutput(false);
+    }, BACKEND_OUTPUT_END_MS);
+    outputTimer?.unref?.();
+  }
+
+  function startupError() {
+    if (backendExit?.error) {
+      return new Error(`Failed to start backend:\n\n${backendExit.error.message}\n\nPython path: ${pythonPath()}`);
+    }
+    if (backendExit && backendExit.code === BACKEND_PORT_IN_USE_EXIT_CODE) {
+      const error = new Error(
+        `Port ${port} is already in use by another program, so No-Code Frontend Builder ` +
+        `cannot start its local service.\n\n` +
+        `Quit the program that is using port ${port}, or restart your computer, ` +
+        `then open No-Code Frontend Builder again.`);
+      error.title = `Port ${port} Is in Use`;
+      return error;
+    }
+    if (backendExit && backendReady) {
+      return new Error(`The backend stopped (code ${backendExit.code}).`);
+    }
+    if (backendExit) {
+      return new Error(
+        `The backend exited before it was ready (code ${backendExit.code}).\n\n` +
+        `Output:\n${flaskOutput.slice(-2000)}`);
+    }
+    return new Error('The backend was not started.');
   }
 
   // Start Flask backend
@@ -224,6 +395,8 @@ function createBackendProcess(options = {}) {
       NO_CODE_FRONTEND_BUILDER_USE_WSL: isWindows ? '1' : '0',
       NO_CODE_FRONTEND_BUILDER_KIRO_BIN: kiroBin,
       NO_CODE_FRONTEND_BUILDER_API_TOKEN: token,
+      // Printed by the backend on stdout once it is listening; see waitForFlask.
+      [BACKEND_READY_LINE_ENV]: readyLine,
       // The running app version, surfaced in each project's build metadata.
       // Sourced from main.js (app.getVersion()); empty under plain-Node tests,
       // where the backend falls back to desktop/package.json or its constant.
@@ -248,6 +421,8 @@ function createBackendProcess(options = {}) {
     logger.info('Projects:', env.NO_CODE_FRONTEND_BUILDER_PROJECTS_DIR);
     logger.info('Node bin:', nodeBinPath);
 
+    exited = new Promise((resolve) => { resolveExited = resolve; });
+    outputSettledPromise = new Promise((resolve) => { resolveOutputSettled = resolve; });
     flaskProcess = spawnProcess(python, ['app.py'], {
       cwd: backendPath,
       env: env,
@@ -255,12 +430,16 @@ function createBackendProcess(options = {}) {
       detached: !isWindows  // Create process group on Unix for clean shutdown
     });
 
-    let flaskOutput = '';
+    let stdoutLine = '';
 
     flaskProcess.stdout.on('data', (data) => {
       const msg = data.toString();
       flaskOutput += msg;
       logger.info(`Flask stdout: ${msg}`);
+      const lines = (stdoutLine + msg).split(/\r?\n/);
+      stdoutLine = lines.pop();
+      if (stdoutLine.length > MAX_PENDING_LINE) stdoutLine = '';
+      for (const line of lines) handleStdoutLine(line.trim());
     });
 
     flaskProcess.stderr.on('data', (data) => {
@@ -274,169 +453,134 @@ function createBackendProcess(options = {}) {
 
     flaskProcess.on('error', (err) => {
       logger.error('Failed to start Flask:', err);
-      showErrorBox('Backend Error', `Failed to start backend:\n\n${err.message}\n\nPython path: ${python}`);
+      // A pending waitForFlask reports the failure as the startup error.
+      const reported = readyWaiters.length > 0;
+      markExited({ error: err });
+      if (!reported) {
+        showErrorBox('Backend Error', `Failed to start backend:\n\n${err.message}\n\nPython path: ${python}`);
+      }
     });
 
     flaskProcess.on('exit', (code) => {
       const crashed = code !== 0 && code !== null && !isQuitting;
       (crashed ? logger.error : logger.info)(`Flask exited with code ${code}`);
-      if (crashed) {
-        showErrorBox('Backend Crashed', `Flask exited with code ${code}\n\nOutput:\n${flaskOutput.slice(-2000)}`);
-      }
+      const reported = !backendReady && readyWaiters.length > 0;
+      markExited({ code });
+      // Its dev servers outlive it in their own groups; nothing else would
+      // stop them. Its last reports may still be in the pipe, so they are
+      // stopped on 'close', and the crash is reported after that.
+      if (crashed && !reported) pendingCrash = { code };
+      limitOutputWait();
+    });
+
+    // Emitted after 'exit' (or a spawn 'error'), once the child's stdout and
+    // stderr have ended.
+    flaskProcess.on('close', (code) => {
+      markExited({ code });
+      settleOutput(true);
     });
 
     return flaskOutput;
   }
 
-  // Wait for Flask to be ready
+  // Wait until the spawned backend prints this launch's readiness line. No
+  // request is made to the port: until that line arrives, nothing shows that
+  // the listener there is this launch's backend rather than another program.
   function waitForFlask(timeout = 30000) {
     return new Promise((resolve, reject) => {
-      const startTime = now();
-      let lastError = '';
-
-      const check = () => {
-        if (now() - startTime > timeout) {
-          const python = pythonPath();
-          const pythonExists = exists(python);
-
-          reject(new Error(
-            `Flask failed to start within ${timeout/1000} seconds.\n\n` +
-            `Diagnostics:\n` +
-            `• Python path: ${python}\n` +
-            `• Python exists: ${pythonExists}\n` +
-            `• Last error: ${lastError || 'None'}\n\n` +
-            `Common causes:\n` +
-            `• Port ${port} already in use\n` +
-            `• Python binary incompatible with this Mac\n\n` +
-            `Check Console.app for detailed logs.`
-          ));
-          return;
-        }
-
-        const request = httpGet({
-          hostname: '127.0.0.1',
-          port: port,
-          path: '/api/health',
-          headers: { [tokenHeader]: token },
-        }, (res) => {
-          if (res.statusCode === 200) {
-            resolve();
-          } else {
-            lastError = `HTTP ${res.statusCode}`;
-            setTimeoutFn(check, 200);
-          }
-        });
-        request.on('error', (err) => {
-          lastError = err.message;
-          setTimeoutFn(check, 200);
-        });
+      if (!flaskProcess || backendExited) {
+        reject(startupError());
+        return;
+      }
+      if (backendReady) {
+        resolve();
+        return;
+      }
+      let timer = null;
+      const settle = (error) => {
+        if (timer !== null) clearTimeoutFn(timer);
+        readyWaiters = readyWaiters.filter((waiter) => waiter !== settle);
+        if (error) reject(error);
+        else resolve();
       };
-      check();
+      readyWaiters.push(settle);
+      timer = setTimeoutFn(() => {
+        const python = pythonPath();
+        settle(new Error(
+          `Flask failed to start within ${timeout/1000} seconds.\n\n` +
+          `Diagnostics:\n` +
+          `• Python path: ${python}\n` +
+          `• Python exists: ${exists(python)}\n` +
+          `• Last output: ${flaskOutput.trim().split('\n').pop() || 'None'}\n\n` +
+          `Common causes:\n` +
+          `• Python binary incompatible with this Mac\n\n` +
+          `Check Console.app for detailed logs.`
+        ));
+      }, timeout);
     });
   }
 
-  // Kill all Vite/Node dev servers spawned for projects. Their PIDs are not
-  // tracked here (the Flask backend spawns them), so command-line matching
-  // remains — but through argument arrays, never an interpolated shell string.
-  function killAllProjectDevServers() {
-    const dir = projectsDir();
-
-    logger.debug('Killing all project dev servers...');
-
+  // Send `signal` to the backend's process group, or to the child itself if
+  // the group is gone.
+  function signalBackend(child, signal) {
     try {
-      if (isWindows) {
-        // Windows: stop node.exe processes whose command line contains the
-        // projects directory. Through PowerShell CIM, not wmic: wmic is no
-        // longer installed on Windows 11 24H2 / Server 2025, where it failed
-        // silently. The directory is passed in the environment rather than
-        // the script, so a quote or $ in the path cannot alter the command.
-        try {
-          execFile('powershell.exe', powershellEncodedCommandArgs(KILL_DEV_SERVERS_PS), {
-            stdio: 'ignore',
-            timeout: 15000,
-            windowsHide: true,
-            env: { ...baseEnv, NCFB_PROJECTS_DIR: dir },
-          });
-        } catch (e) {
-          // PowerShell unavailable or timed out; the backend's taskkill /T
-          // already took down the dev servers it started.
-        }
-      } else {
-        // macOS/Linux: use pkill to kill node processes running vite from the
-        // projects directory. pkill -f matches an ERE, so the directory must
-        // be escaped or a path containing "(" silently never matches.
-        const escapedDir = escapeRegExp(dir);
-        try {
-          // Kill any node process whose command line contains our projects directory and vite
-          execFile('pkill', ['-9', '-f', `node.*${escapedDir}.*vite`], { stdio: 'ignore' });
-        } catch (e) {
-          // pkill returns non-zero if no processes matched, which is fine
-        }
-
-        // Also kill any npm processes from our projects directory
-        try {
-          execFile('pkill', ['-9', '-f', `npm.*${escapedDir}`], { stdio: 'ignore' });
-        } catch (e) {
-          // May fail if no matching processes
-        }
+      killPid(-child.pid, signal);
+    } catch {
+      try {
+        child.kill(signal);
+      } catch {
+        // Already dead
       }
-
-      logger.debug('Project dev servers cleanup complete');
-    } catch (err) {
-      logger.warn('Error killing project dev servers:', err.message);
     }
   }
 
-  // Robust Flask process cleanup
+  // Stop the backend this launch spawned (its process group on POSIX, its
+  // process tree on Windows). A child that already exited is not signalled:
+  // its PID, and on POSIX its group ID, may belong to another process by now.
+  // On POSIX the same child gets SIGKILL if it is still running after the
+  // grace period. Resolves once the child has exited, or after that SIGKILL.
   function killFlaskProcess() {
     isQuitting = true;  // Mark intentional shutdown to suppress false "crash" errors
 
-    if (flaskProcess) {
-      logger.info('Killing Flask process...');
-      try {
-        if (isWindows) {
-          // Windows: use taskkill to force kill the process tree
-          execFile('taskkill', ['/F', '/T', '/PID', String(flaskProcess.pid)], { stdio: 'ignore' });
-        } else {
-          // macOS/Linux: kill the process group to get Flask + any children
-          try {
-            killPid(-flaskProcess.pid, 'SIGTERM');
-          } catch (e) {
-            // Process group kill failed, try direct kill
-            flaskProcess.kill('SIGTERM');
-          }
+    const child = flaskProcess;
+    if (stopping) return stopping;
+    if (!child || backendExited) return Promise.resolve();
 
-          // Give it a moment, then force kill. NOTE: flaskProcess is nulled
-          // synchronously below, before this timer fires, so in practice the
-          // callback throws on the null reference and both kills are
-          // swallowed by their catch blocks. Preserved exactly as main.js
-          // behaved (the process group already got SIGTERM above).
-          setTimeoutFn(() => {
-            try {
-              killPid(-flaskProcess.pid, 'SIGKILL');
-            } catch (e) {
-              try {
-                flaskProcess.kill('SIGKILL');
-              } catch (e2) {
-                // Already dead
-              }
-            }
-          }, 500);
-        }
+    logger.info('Killing Flask process...');
+    if (isWindows) {
+      try {
+        // Windows: use taskkill to force kill the process tree
+        execFile('taskkill', ['/F', '/T', '/PID', String(child.pid)], { stdio: 'ignore' });
+        treeKilled = true;
       } catch (err) {
         logger.warn('Error killing Flask process:', err.message);
         // Fallback to simple kill
         try {
-          flaskProcess.kill('SIGKILL');
+          child.kill('SIGKILL');
         } catch (e) {
           // Already dead
         }
       }
-      flaskProcess = null;
+      stopping = Promise.resolve();
+      return stopping;
     }
 
-    // Also clean up any orphans on the port as a safety net
-    killOrphanedProcesses();
+    // macOS/Linux: the process group holds Flask and its own children.
+    signalBackend(child, 'SIGTERM');
+    stopping = new Promise((resolve) => {
+      const timer = setTimeoutFn(() => {
+        if (!backendExited) {
+          logger.warn('Flask did not exit after SIGTERM; sending SIGKILL');
+          signalBackend(child, 'SIGKILL');
+        }
+        resolve();
+      }, BACKEND_KILL_GRACE_MS);
+      exited.then(() => {
+        clearTimeoutFn(timer);
+        resolve();
+      });
+    });
+    return stopping;
   }
 
   function requestProjectCleanup() {
@@ -478,25 +622,50 @@ function createBackendProcess(options = {}) {
     isQuitting = true;
     shutdownPromise = (async () => {
       if (!flaskProcess) return;
+      // Only a backend that announced itself, and is still running, is asked
+      // to clean up; the token is never sent to the port otherwise.
       try {
-        if (!await requestProjectCleanup()) {
-          logger.warn('Backend cleanup did not complete; using process cleanup fallback');
+        if (isServing() && !await requestProjectCleanup()) {
+          logger.warn('Backend cleanup did not complete; stopping the dev servers it reported');
         }
       } finally {
-        killAllProjectDevServers();
-        killFlaskProcess();
+        // Whatever the backend did not report stopping (a cleanup that failed,
+        // or a build still running) is stopped after the backend: the cleanup
+        // response can be read before the reports the backend wrote ahead of
+        // it, and only the end of its output shows that none is still unread.
+        await killFlaskProcess();
+        if (treeKilled) {
+          settleOutput(false);  // nothing is left to stop by a recorded ID (see stopOwnedGroups)
+        } else {
+          limitOutputWait();
+          await outputSettledPromise;
+        }
       }
     })();
     return shutdownPromise;
+  }
+
+  // The onBeforeSendHeaders response for a renderer request to the backend's
+  // address (main.js). Once this launch's backend has exited or been told to
+  // stop, the request is cancelled, so neither the token nor the request
+  // reaches a program that took the port since. While it serves, only the
+  // main frame's requests to exactly that address carry the token.
+  function authorizeRendererRequest(details, mainFrame) {
+    if (!isServing()) return { cancel: true };
+    const requestHeaders = { ...details.requestHeaders };
+    if (shouldAttachBackendAuth(details, mainFrame, port)) {
+      requestHeaders[tokenHeader] = token;
+    }
+    return { requestHeaders };
   }
 
   return {
     port,
     token,
     tokenHeader,
-    killAllProjectDevServers,
+    authorizeRendererRequest,
+    isServing,
     killFlaskProcess,
-    killOrphanedProcesses,
     startFlask,
     shutdown,
     waitForFlask,
@@ -518,35 +687,13 @@ function createQuitHandler(shutdown, quit) {
   };
 }
 
-/**
- * PIDs of TCP sockets LISTENING on exactly `port`, parsed from `netstat -ano`.
- *
- * The sweep force-kills these, so the match must be exact: the old
- * `line.includes(':5050')` also matched ports 50500-50509 (inside Windows'
- * dynamic range), and any row whose *foreign* address used such a port, and
- * killed whichever unrelated process owned it.
- * Row shape: `  TCP    127.0.0.1:5050    0.0.0.0:0    LISTENING    1234`
- * (IPv6 local addresses look like `[::1]:5050`).
- */
-function listeningPidsOnPort(netstatOutput, port) {
-  const pids = new Set();
-  const wanted = String(port);
-  for (const line of String(netstatOutput).split(/\r?\n/)) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 5 || parts[0].toUpperCase() !== 'TCP') continue;
-    if (parts[3].toUpperCase() !== 'LISTENING') continue;
-    const local = parts[1];
-    const localPort = local.slice(local.lastIndexOf(':') + 1);
-    const pid = parts[4];
-    if (localPort === wanted && /^[1-9][0-9]*$/.test(pid)) pids.add(pid);
-  }
-  return pids;
-}
-
 module.exports = {
+  BACKEND_GROUP_STARTED,
+  BACKEND_GROUP_STOPPED,
+  BACKEND_PORT_IN_USE_EXIT_CODE,
+  BACKEND_READY_LINE_ENV,
   FLASK_API_TOKEN_HEADER,
   FLASK_PORT,
   createBackendProcess,
   createQuitHandler,
-  listeningPidsOnPort,
 };

@@ -29,19 +29,27 @@ class CriticIssue:
 
 @dataclass
 class CheckResult:
-    """Result record for one of the 6 diagnostic checks."""
+    """Result record for one of the 5 diagnostic checks."""
 
-    check: str                    # 'tsc' | 'diagnostics' | 'import-export' | 'routes' | 'mock-data' | 'stub-handlers'
+    check: str                    # 'tsc' | 'import-export' | 'routes' | 'mock-data' | 'stub-handlers'
     passed: bool
     issue_count: int
     duration_ms: float            # milliseconds
+    # Why the check reached no result (it could not run, crashed, or failed
+    # without naming anything to fix); None when it did. Completes the
+    # sentence "Validation incomplete: ...".
+    not_checked: str | None = None
 
 
 @dataclass
 class CriticVerdict:
     """Structured validation result returned by run_code_validation."""
 
-    status: str                   # 'pass' | 'fail'
+    # 'pass': every check reached a result and no error was found.
+    # 'fail': an error was found, which a fix pass can act on.
+    # 'incomplete': no error, but a check reached no result (see
+    # CheckResult.not_checked). Neither a pass nor something to repair.
+    status: str
     issues: list[CriticIssue]
     summary: str
     checks_run: list[CheckResult]

@@ -22,9 +22,12 @@ import { CommandPalette } from '@/components/CommandPalette'
 import { AppHeader } from '@/components/AppHeader'
 import { SettingsPanel } from '@/components/SettingsPanel'
 import { StarterGallery } from '@/components/StarterGallery'
+import { PreviewUnavailable } from '@/components/PreviewUnavailable'
 import { fetchStarter, type StarterSummary } from '@/lib/starters'
 import { createInlineEditSession } from '@/lib/previewMessages'
 import { buildFailurePresentation } from '@/lib/buildFailure'
+import { kiroAuthPrompt } from '@/lib/kiroAuth'
+import { selectableProjectIds } from '@/lib/projectActions'
 import { previewFrames, type DeviceFrame } from '@/lib/previewFrames'
 import { DesignSystemsDialog } from '@/components/DesignSystemsDialog'
 import { InspectorOverlay } from '@/components/InspectorOverlay'
@@ -35,7 +38,7 @@ import { captureTargets, remapCaptureResults, skippedRoutes } from '@/lib/deck'
 import appIcon from '@/assets/icon.png'
 import { readCritiqueStream, parseSavedCritique, reviewedAgo, formatElapsed, type CritiqueFinding } from '@/lib/designCritique'
 import { readSseStream } from '@/lib/sse'
-import { API_URL, api, errorMessage, readJsonOrEmpty, type ErrorBody, type ProjectSummary, downloadFromApi, saveBlobAsFile } from '@/lib/api'
+import { API_URL, ApiError, api, errorMessage, readJsonOrEmpty, type ErrorBody, type ProjectSummary, downloadFromApi, saveBlobAsFile } from '@/lib/api'
 const CodeViewPanel = lazy(() => import('@/components/CodeViewPanel').then(m => ({ default: m.CodeViewPanel })))
 const FlowMapPanel = lazy(() => import('@/components/FlowMapPanel').then(m => ({ default: m.FlowMapPanel })))
 const Markdown = lazy(() => import('@/components/Markdown').then(m => ({ default: m.Markdown })))
@@ -43,7 +46,7 @@ const ArchitectureMarkdown = lazy(() => import('@/components/Markdown').then(m =
 import { renderFlowMapPng, type NavigationMap } from '@/lib/flowLayout'
 import { ScreenshotAnnotator } from '@/components/ScreenshotAnnotator'
 import {
-  DEFAULT_SETTINGS, DEFAULT_SETTINGS_OPTIONS, EFFORT_LABELS, pickBuildSettings,
+  DEFAULT_SETTINGS, DEFAULT_SETTINGS_OPTIONS, EFFORT_LABELS, pickBuildSettings, projectSettingsPatch,
   fetchAppSettings, saveAppSettings, fetchProjectSettings, saveProjectSettings, fetchAgents,
   type Settings, type SettingsOptions, type KiroAgent, type BuildSettings,
   type DesignSystem, fetchDesignSystems, saveProjectAsDesignSystem, createDesignSystem,
@@ -55,6 +58,7 @@ import type {
 import { useBuildSession, type BuildSession } from '@/hooks/useBuildSession'
 import { useChatStream } from '@/hooks/useChatStream'
 import { useVersions } from '@/hooks/useVersions'
+import { usePreviewRecovery } from '@/hooks/usePreviewRecovery'
 import { usePreviewBridge, type RuntimeError } from '@/hooks/usePreviewBridge'
 import { useInspector } from '@/hooks/useInspector'
 import { useImportWizard } from '@/hooks/useImportWizard'
@@ -167,6 +171,9 @@ function App() {
   const [buildSettings, setBuildSettings] = useState<BuildSettings>(pickBuildSettings(DEFAULT_SETTINGS))
   // Settings of the currently open project (every chat/spec/review call uses them)
   const [projectSettings, setProjectSettings] = useState<Settings | null>(null)
+  // The directory token of the read projectSettings came from; a tool trust
+  // or agent choice sends it back (see projectSettingsPatch).
+  const [projectDirectoryToken, setProjectDirectoryToken] = useState<string | null>(null)
   const [showProjectSettings, setShowProjectSettings] = useState(false)
   // Design systems (reusable design direction). selectedDesignSystemId feeds the build payload.
   const [designSystems, setDesignSystems] = useState<DesignSystem[]>([])
@@ -227,6 +234,7 @@ function App() {
     onBuildComplete: (projectId) => { void generateArchitecture({ background: true, projectId }) },
     setCurrentProjectId,
     setPreviewUrl,
+    setPreviewUnavailable,
     setHasConversation,
     setProjectsList,
     setProjectName,
@@ -628,7 +636,8 @@ function App() {
   }
 
   const selectAllProjects = () => {
-    setSelectedProjects(new Set(projectsList.map(p => p.id)))
+    // A project that is still building cannot be deleted; leave it out.
+    setSelectedProjects(new Set(selectableProjectIds(projectsList)))
   }
 
   const deselectAllProjects = () => {
@@ -687,10 +696,19 @@ function App() {
   const currentProjectIdRef = useRef<string | null>(null)
   const setCurrentProjectId = (id: string | null) => {
     abortProjectStreams()
+    setPreviewUnavailable(null)
     currentProjectIdRef.current = id
     setCurrentProjectIdState(id)
   }
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  // "Source saved, preview unavailable" and its Retry preview (the start endpoint).
+  const { previewUnavailable, setPreviewUnavailable, retryingPreview, retryPreview } = usePreviewRecovery(() => ({
+    apiUrl: API_URL,
+    currentProjectId,
+    setPreviewUrl,
+    projectStreamSignal,
+    projectStreamsRef,
+  }))
 
   // Aborting SSE is not an acknowledgement that the backend has removed the
   // directory. Before preview_ready we can watch a building row by name, but
@@ -812,20 +830,49 @@ function App() {
 
   const handleSaveProjectSettings = async (next: Settings) => {
     if (!currentProjectId) return
-    const saved = await saveProjectSettings(API_URL, currentProjectId, next)
-    setProjectSettings(saved)
+    // Only what the user changed in the dialog. The rest comes from the
+    // backend's current values, so a wider tool trust or agent shown from an
+    // earlier read is not granted again to a folder replaced since. A tool
+    // trust or agent choice carries the directory token of the read shown,
+    // so the backend grants it only to that folder.
+    const patch = projectSettings ? projectSettingsPatch(projectSettings, next, projectDirectoryToken) : next
+    try {
+      const saved = await saveProjectSettings(API_URL, currentProjectId, patch)
+      setProjectSettings(saved.settings)
+      setProjectDirectoryToken(saved.directory_token)
+    } catch (e) {
+      // 409: another folder is at the project's path now. Show its settings,
+      // so the dialog's error is followed by a choice made for that folder.
+      if (e instanceof ApiError && e.status === 409) {
+        const fresh = await fetchProjectSettings(API_URL, currentProjectId).catch(() => null)
+        if (fresh) {
+          setProjectSettings(fresh.settings)
+          setProjectDirectoryToken(fresh.directory_token)
+        }
+      }
+      throw e
+    }
   }
 
   // Keep projectSettings in sync with whichever project is open (opened, just built, or closed)
   useEffect(() => {
     if (!currentProjectId) {
       setProjectSettings(null)
+      setProjectDirectoryToken(null)
       return
     }
     let cancelled = false
     fetchProjectSettings(API_URL, currentProjectId)
-      .then(s => { if (!cancelled) setProjectSettings(s) })
-      .catch(() => { if (!cancelled) setProjectSettings(null) })
+      .then(read => {
+        if (cancelled) return
+        setProjectSettings(read.settings)
+        setProjectDirectoryToken(read.directory_token)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setProjectSettings(null)
+        setProjectDirectoryToken(null)
+      })
     return () => { cancelled = true }
   }, [currentProjectId])
 
@@ -834,7 +881,8 @@ function App() {
     if (!currentProjectId) return
     try {
       const saved = await saveProjectSettings(API_URL, currentProjectId, patch)
-      setProjectSettings(saved)
+      setProjectSettings(saved.settings)
+      setProjectDirectoryToken(saved.directory_token)
     } catch (e) {
       console.error('Failed to update project settings:', e)
       setEditLogs(prev => [...prev, { type: 'error', content: 'Could not save the setting change — it was not applied' }])
@@ -886,6 +934,8 @@ function App() {
     historyOpen,
     fetchHistory,
     refreshPreview,
+    previewUnavailable,
+    setPreviewUnavailable,
     projectStreamSignal,
     isAbort,
   }))
@@ -926,6 +976,8 @@ function App() {
     setInlineEditing,
     editLoading,
     refreshPreview,
+    previewUnavailable,
+    setPreviewUnavailable,
     isAbort,
     showChat: () => { setSidebarTab('chat'); setChatCollapsed(false) },
   }))
@@ -1617,18 +1669,11 @@ function App() {
     if (signal?.aborted) return false
     if (status.logged_in) return true
 
-    const isWin = window.noCodeFrontendBuilder?.isWindows || navigator.platform?.startsWith('Win')
-    const loginHint = isWin
-      ? 'Open a WSL terminal and run:  kiro-cli login'
-      : 'Open a terminal and run:  kiro-cli login'
-    const description = status.installed
-      ? `No-Code Frontend Builder uses Kiro CLI to build projects, but it isn't signed in. ${loginHint} — then try again.`
-      : `Kiro CLI was not found${isWin ? ' inside WSL' : ''}. Install it${isWin ? ' in WSL' : ''}, run "kiro-cli login", then try again.`
+    const isWin = Boolean(window.noCodeFrontendBuilder?.isWindows || navigator.platform?.startsWith('Win'))
 
     setConfirmDialog({
       open: true,
-      title: 'Kiro CLI Sign-in Required',
-      description,
+      ...kiroAuthPrompt(status, isWin),
       variant: 'warning',
       confirmText: 'Check Again',
       onConfirm: async () => {
@@ -1636,10 +1681,7 @@ function App() {
         if (retry.logged_in) {
           setConfirmDialog(prev => ({ ...prev, open: false }))
         } else {
-          setConfirmDialog(prev => ({
-            ...prev,
-            description: `Still not signed in. ${loginHint} — then click "Check Again".`,
-          }))
+          setConfirmDialog(prev => ({ ...prev, ...kiroAuthPrompt(retry, isWin, true) }))
         }
       },
     })
@@ -1689,7 +1731,7 @@ function App() {
       setConfirmDialog({
         open: true,
         title: 'Build in Progress',
-        description: `"${session?.name || projectName || 'Your project'}" is still building. Keep it building in the background and come back to it, or cancel the build and discard it.`,
+        description: `"${session?.name || projectName || 'Your project'}" is still building. Keep it building in the background and come back to it, or cancel the build. Cancelling discards the project unless its first version is already saved.`,
         confirmText: 'Run in background',
         variant: 'warning',
         secondaryText: 'Cancel build',
@@ -1701,8 +1743,10 @@ function App() {
             setProjectsList(prev => prev.filter(p => p.id !== cancelled.projectId || p.status !== 'building'))
           }
           if (session) {
-            // Aborting the stream makes the backend kill Kiro, stop the dev
-            // server, and remove the partial project.
+            // Aborting the stream makes the backend kill Kiro and stop the dev
+            // server. It removes the partial project only if v0 was not yet
+            // saved. Once it is saved (during the final preview restart),
+            // the project is kept and its preview starts when it is opened.
             session.controller.abort()
             buildSessionRef.current = null
           }
@@ -3642,6 +3686,8 @@ function App() {
                         <iframe ref={iframeRef}
                               onLoad={onPreviewLoad} src={versionPreview?.url ?? previewUrl} className="w-full h-full bg-elevated rounded-xl shadow-2xl" title="Preview" />
                       )
+                    ) : previewUnavailable ? (
+                      <PreviewUnavailable message={previewUnavailable} retrying={retryingPreview} onRetry={retryPreview} />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-fg-40">
                         <Loader2 className="w-6 h-6 animate-spin" />
@@ -4046,7 +4092,11 @@ a { color: #6d28d9; }
                       <div className="w-12 h-12 rounded-xl bg-violet-500/20 flex items-center justify-center mx-auto mb-3">
                         <MessageSquare className="w-6 h-6 text-violet-400" />
                       </div>
-                      <p className="text-sm text-fg-70">Your app is ready!<br/>Ask Kiro to make changes.</p>
+                      {previewUnavailable ? (
+                        <p className="text-sm text-fg-70">Your source is saved.<br/>Ask Kiro to make changes, or use Retry preview.</p>
+                      ) : (
+                        <p className="text-sm text-fg-70">Your app is ready!<br/>Ask Kiro to make changes.</p>
+                      )}
                     </div>
                   )}
                   {(() => {
@@ -5100,6 +5150,7 @@ a { color: #6d28d9; }
             <div className="p-3 bg-surface-1 border border-line-2 rounded-lg text-xs text-fg-60 space-y-1.5" data-testid="import-prereqs">
               <p className="text-fg-70 font-medium">Before you import</p>
               <ul className="list-disc pl-4 space-y-1">
+                <li>Import only projects you trust. Analysis sends project content to Kiro, and installs, previews and Kiro&apos;s commands run with your user account&apos;s access.</li>
                 <li>Choose a frontend app folder with a <code>package.json</code> (Vite, Next.js, Create React App, Remix or Astro), or a static site with an <code>index.html</code>.</li>
                 <li>Its dev server must start from an npm, pnpm, yarn or bun script.</li>
                 <li>The element inspector, inline text editing, the accessibility score and runtime error capture work only in projects created here.</li>

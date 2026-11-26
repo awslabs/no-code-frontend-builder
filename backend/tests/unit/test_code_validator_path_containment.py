@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from code_validator import reflection
 from code_validator.models import CriticParams
-from code_validator.tsc import get_diagnostics_batch
 
 
 def test_only_contained_relative_paths_survive(tmp_path):
@@ -38,17 +37,24 @@ def test_run_code_validation_hands_only_filtered_paths_to_every_check(tmp_path):
     params = CriticParams(modified_files=['src/routes.tsx', '--declaration', '/etc/passwd'],
                           project_path=str(tmp_path), build_scope='ui', iteration=1)
     with patch.object(reflection, 'run_tsc_check', return_value={'success': True, 'errors': []}), \
-         patch.object(reflection, 'get_diagnostics_batch', side_effect=spy('diag')), \
          patch.object(reflection, 'check_import_export_consistency', side_effect=spy('imports')), \
          patch.object(reflection, 'validate_route_definitions', side_effect=spy('routes')):
         reflection.run_code_validation(params)
-    assert seen['diag'] == ['src/routes.tsx']
     assert seen['imports'] == ['src/routes.tsx']
     assert seen['routes'] == ['src/routes.tsx']
 
 
-def test_diagnostics_batch_never_builds_an_option_argument():
+def test_scraped_paths_never_reach_the_tsc_argv(tmp_path):
+    """The only compiler call is ``<project>/node_modules/.bin/tsc --noEmit``:
+    no scraped token can become a tsc option or input file."""
+    bin_dir = tmp_path / 'node_modules' / '.bin'
+    bin_dir.mkdir(parents=True)
+    (bin_dir / 'tsc').write_text('#!/bin/sh\n')
+    params = CriticParams(modified_files=['src/App.tsx', '--outFile=/tmp/pwn', '-p'],
+                          project_path=str(tmp_path), build_scope='ui', iteration=1)
     with patch('code_validator.tsc.subprocess.run') as run, \
-         patch('platform_utils.find_npm_executable', return_value='/usr/bin/npm'):
-        assert get_diagnostics_batch(['--outFile=/tmp/pwn', '-p']) == []
-    run.assert_not_called()
+         patch('platform_utils.IS_WINDOWS', False):
+        run.return_value.returncode = 0
+        reflection.run_code_validation(params)
+    (argv,), _kw = run.call_args
+    assert argv == [str(bin_dir / 'tsc'), '--noEmit']

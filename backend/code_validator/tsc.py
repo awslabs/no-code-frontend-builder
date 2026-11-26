@@ -1,13 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""TypeScript compile checks: tsc output parsing, whole-project tsc, and per-file diagnostics."""
+"""TypeScript compile check: tsc output parsing and the whole-project tsc run."""
 
 import logging
 import re
 import subprocess
 from pathlib import Path
-from code_validator.models import CriticIssue
+
+from validation import validate_path_within_directory
 
 logger = logging.getLogger(__name__)
 
@@ -49,39 +50,50 @@ def _parse_tsc_output(output: str) -> list[dict]:
 # run_tsc_check
 # ---------------------------------------------------------------------------
 
-def run_tsc_check(project_path: str, build_scope: str) -> dict:
-    """Run ``tsc --noEmit`` via subprocess and return parsed results.
+def _project_tsc(project_path: str) -> Path | None:
+    """The project's own installed compiler, or None.
 
-    Uses ``find_npm_executable()`` from ``platform_utils`` to locate npm,
-    then derives the sibling ``npx`` executable path.
+    Only ``<project>/node_modules/.bin/tsc`` (``tsc.cmd`` on Windows) is
+    used, and only when it resolves inside the project. There is no npx or
+    registry fallback: ``npx tsc`` without a local TypeScript downloads and
+    runs an unrelated package.
+    """
+    # Deferred on purpose: tests monkeypatch platform_utils.IS_WINDOWS on its
+    # home module.
+    from platform_utils import IS_WINDOWS
+
+    if not project_path:
+        return None
+    root = Path(project_path)
+    tsc = root / 'node_modules' / '.bin' / ('tsc.cmd' if IS_WINDOWS else 'tsc')
+    if not tsc.is_file() or not validate_path_within_directory(tsc, root):
+        return None
+    return tsc
+
+
+def run_tsc_check(project_path: str, build_scope: str) -> dict:
+    """Run the project's ``tsc --noEmit`` in the project root and return parsed results.
 
     Returns::
 
         {'success': bool, 'errors': [{'file': str, 'line': int|None, 'message': str}, ...]}
+
+    plus ``'checked': False`` and a ``'reason'`` when the compiler is not
+    installed or could not run. That is "not checked", never a pass:
+    ``success`` is False and no issue is invented for Kiro to fix. A
+    compiler that fails without naming a source location also carries a
+    ``'reason'`` and no errors. Each reason completes the sentence
+    "Validation incomplete: ...".
     """
-    # Deferred on purpose: tests monkeypatch platform_utils.find_npm_executable
-    # and platform_utils.IS_WINDOWS on their home module.
-    from platform_utils import find_npm_executable, IS_WINDOWS
-
-    npm_path = find_npm_executable()
-    if not npm_path:
-        return {
-            'success': False,
-            'errors': [{'file': '', 'line': None, 'message': 'tsc not available: npm not found'}],
-        }
-
-    # Resolve working directory based on build scope
-    cwd = project_path
-
-    # Derive npx path from npm path (sibling executable)
-    npm_parent = Path(npm_path).parent
-    npx_name = 'npx.cmd' if IS_WINDOWS else 'npx'
-    npx_path = str(npm_parent / npx_name)
+    tsc = _project_tsc(project_path)
+    if tsc is None:
+        return {'success': False, 'checked': False, 'errors': [],
+                'reason': "the project's TypeScript compiler was not found"}
 
     try:
         result = subprocess.run(
-            [npx_path, 'tsc', '--noEmit'],
-            cwd=cwd,
+            [str(tsc), '--noEmit'],
+            cwd=project_path,
             capture_output=True,
             text=True,
             encoding='utf-8',
@@ -93,105 +105,20 @@ def run_tsc_check(project_path: str, build_scope: str) -> dict:
             'success': False,
             'errors': [{'file': '', 'line': None, 'message': 'tsc timed out after 60s'}],
         }
-    except FileNotFoundError:
-        return {
-            'success': False,
-            'errors': [{'file': '', 'line': None, 'message': 'tsc not available'}],
-        }
+    except OSError as exc:
+        logger.warning("tsc could not run: %s", exc)
+        return {'success': False, 'checked': False, 'errors': [],
+                'reason': "the project's TypeScript compiler could not run"}
 
     if result.returncode == 0:
         return {'success': True, 'errors': []}
 
     errors = _parse_tsc_output(result.stdout + result.stderr)
+    if not errors:
+        # A configuration or environment error (TS5xxx, a missing type
+        # library) has no file(line,col) location: nothing for Kiro to fix.
+        logger.warning("tsc exited %s without a source error", result.returncode)
+        return {'success': False, 'errors': [],
+                'reason': ("the project's TypeScript compiler failed without "
+                           "reporting an error in a source file")}
     return {'success': False, 'errors': errors}
-
-
-# ---------------------------------------------------------------------------
-# get_diagnostics_batch
-# ---------------------------------------------------------------------------
-
-_DIAG_BATCH_TIMEOUT = 10  # seconds
-
-
-def get_diagnostics_batch(
-    file_paths: list[str],
-    project_path: str = '',
-) -> list[CriticIssue]:
-    """Run per-file diagnostics on a batch of files (up to 10).
-
-    Uses ``tsc --noEmit`` targeted at specific files to catch per-file
-    type and structural issues. The entire batch is run as a single
-    subprocess with a timeout of 10 seconds.
-
-    If the batch times out, a warning is logged and partial results
-    (an empty list) are returned so that other batches can still
-    contribute their findings.
-
-    Returns a list of :class:`CriticIssue` objects with category
-    ``"diagnostic"``.
-    """
-    if not file_paths:
-        return []
-
-    # Deferred on purpose: tests monkeypatch platform_utils.find_npm_executable
-    # and platform_utils.IS_WINDOWS on their home module.
-    from platform_utils import find_npm_executable, IS_WINDOWS
-
-    npm_path = find_npm_executable()
-    if not npm_path:
-        logger.warning("getDiagnostics: npm not found, skipping batch")
-        return []
-
-    npm_parent = Path(npm_path).parent
-    npx_name = 'npx.cmd' if IS_WINDOWS else 'npx'
-    npx_path = str(npm_parent / npx_name)
-
-    cwd = project_path or None
-
-    # Build command: tsc --noEmit on the specific files in this batch
-    # Never let a path become an option (callers already filter; belt and braces).
-    files = [f for f in file_paths if isinstance(f, str) and f and not f.startswith('-')]
-    if not files:
-        return []
-    cmd = [npx_path, 'tsc', '--noEmit', '--pretty', 'false'] + files
-
-    try:
-        result = subprocess.run(
-            cmd,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=_DIAG_BATCH_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            "getDiagnostics batch timed out after %ds for %d file(s), skipping",
-            _DIAG_BATCH_TIMEOUT,
-            len(file_paths),
-        )
-        return []
-    except FileNotFoundError:
-        logger.warning("getDiagnostics: npx/tsc not found, skipping batch")
-        return []
-    except OSError as exc:
-        logger.warning("getDiagnostics: OS error running tsc: %s", exc)
-        return []
-
-    if result.returncode == 0:
-        return []
-
-    # Parse tsc output into CriticIssue objects
-    raw_errors = _parse_tsc_output(result.stdout + result.stderr)
-    issues: list[CriticIssue] = []
-    for err in raw_errors:
-        issues.append(CriticIssue(
-            file=err['file'],
-            line=err.get('line'),
-            severity='error',
-            category='diagnostic',
-            message=err['message'],
-            suggested_fix=None,
-        ))
-    return issues

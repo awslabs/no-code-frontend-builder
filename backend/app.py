@@ -17,6 +17,9 @@ from validation import validate_project_id
 from errors import ApiError
 from config import (
     API_ALLOWED_ORIGINS,
+    API_DEV_ALLOWED_HOSTS,
+    API_DEV_ALLOWED_ORIGINS,
+    API_PORT,
     API_TOKEN,
     API_AUTH_HEADER_NAME,
     API_ALLOW_UNAUTHENTICATED,
@@ -72,11 +75,13 @@ def require_local_api_token():
     behaviour (allow everything when the token env var was unset) meant that
     any packaging or launch regression that failed to inject the token
     silently exposed project import/start, bulk-delete and the agent SSE
-    routes to any local process or opaque-origin page.
+    routes to any local process or opaque-origin page. Even with the opt-in,
+    only the local development renderer is admitted (see
+    ``_reject_foreign_dev_request``).
     """
     if not API_TOKEN:
         if API_ALLOW_UNAUTHENTICATED:
-            return None
+            return _reject_foreign_dev_request()
         return jsonify({
             'error': 'Local API token is not configured and unauthenticated '
                      'access has not been enabled',
@@ -91,6 +96,26 @@ def require_local_api_token():
         return None
 
     return jsonify({'error': 'Unauthorized local API request'}), 401
+
+
+def _reject_foreign_dev_request():
+    """Admit only the local Vite renderer in credential-free development.
+
+    Runs before every route, CORS preflights included: the Host must be the
+    backend's own loopback address and port (so a rebinding DNS name cannot
+    reach it) and an Origin, when sent, must be one of the two :5173 dev
+    origins (so neither a website nor an opaque ``Origin: null`` page can).
+    A request without an Origin, such as an image the renderer loads, passes.
+    """
+    host = request.headers.get('Host', '').lower()
+    if host not in API_DEV_ALLOWED_HOSTS:
+        logger.warning('Rejected a development API request for an unexpected Host')
+        return jsonify({'error': 'Unexpected Host for the local development API'}), 403
+    origin = request.headers.get('Origin')
+    if origin is not None and origin not in API_DEV_ALLOWED_ORIGINS:
+        logger.warning('Rejected a development API request from a disallowed Origin')
+        return jsonify({'error': 'Origin not allowed for the local development API'}), 403
+    return None
 
 
 @app.before_request
@@ -744,4 +769,7 @@ def edit_source_text(project_id):
 # =============================================================================
 
 if __name__ == '__main__':
-    app.run(host='127.0.0.1', debug=False, port=5050)  # Avoid macOS AirPlay on 5000
+    import local_server
+    # Debug mode stays off: no reloader, no interactive debugger. Port 5050
+    # avoids macOS AirPlay on 5000.
+    local_server.serve(app, host='127.0.0.1', port=API_PORT)

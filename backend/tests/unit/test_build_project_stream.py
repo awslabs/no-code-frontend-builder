@@ -31,6 +31,9 @@ import settings_service
 from sse import sse_event
 from state import AppState
 
+# The real restart, captured before build_env replaces it with a fake.
+REAL_RESTART = process_manager.restart_dev_server_after_change
+
 
 class FakeProc:
     def __init__(self):
@@ -60,7 +63,7 @@ def build_env(tmp_path, monkeypatch):
     # home); patching only the consumer modules would let unregistered-id
     # lookups fall back to the real projects directory.
     monkeypatch.setattr(project_files, 'PROJECTS_DIR', projects)
-    monkeypatch.setattr(kiro_integration.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda s: None)
     monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/test/npm')
     monkeypatch.setattr(settings_service, 'APP_SETTINGS_FILE', tmp_path / 'settings.json')
 
@@ -68,6 +71,10 @@ def build_env(tmp_path, monkeypatch):
                         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout='', stderr=''))
     fake_dev = FakeProc()
     monkeypatch.setattr(kiro_integration.subprocess, 'Popen', lambda *a, **k: fake_dev)
+    # Fake dev servers listen nowhere: a port that answers (_port_accepts)
+    # counts as theirs, and the first server is not waited for.
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: 'child')
+    monkeypatch.setattr(kiro_integration, 'FIRST_PREVIEW_WAIT_S', 0.0)
 
     killed: list = []
 
@@ -97,10 +104,13 @@ def build_env(tmp_path, monkeypatch):
 
     replacement_dev = FakeProc()
 
-    def fake_restart(project, project_path, log_tag):
-        # The real restart swaps in a fresh dev process; mirror that so the
-        # ownership test can pin which process the finished entry carries.
+    def fake_restart(project, project_path, log_tag, on_spawn=None, **_checks):
+        # The real restart swaps in a fresh dev process (and reports it to
+        # the build); mirror that so the ownership test can pin which
+        # process the finished entry carries.
         project['dev_process'] = replacement_dev
+        if on_spawn is not None:
+            on_spawn(replacement_dev)
         yield sse_event({'status': 'restarting', 'message': 'Refreshing dev server...'})
 
     monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', fake_restart)
@@ -480,6 +490,76 @@ def test_failed_npm_install_does_not_abort_the_build(build_env, monkeypatch):
     assert entry is not None and entry['status'] == 'built'
 
 
+class ExitedProc(FakeProc):
+    def poll(self):
+        return 1
+
+
+def _npm_installs(monkeypatch, codes: list[int]) -> list[list]:
+    """Answer each ``npm install`` with the next exit code (the last repeats)."""
+    seen: list[list] = []
+
+    def run(argv, *a, **k):
+        if list(argv[1:]) == ['install']:
+            seen.append(list(argv))
+            code = codes.pop(0) if len(codes) > 1 else codes[0]
+            return subprocess.CompletedProcess(argv, code, stdout='',
+                                               stderr='npm ERR! code ENOTFOUND\n' if code else '')
+        return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    return seen
+
+
+def test_initial_install_failure_warns_and_the_final_restart_recovers(build_env, monkeypatch):
+    """The first-build install failure is shown as a warning, and the
+    recovery attempt (the restart's install) is kept: it succeeds, so the
+    build ends ready with no preview_unavailable."""
+    installs = _npm_installs(monkeypatch, [1, 0])
+    monkeypatch.setattr(kiro_integration.subprocess, 'Popen', lambda *a, **k: FakeProc())
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    assert [_kind(e) for e in events] == [
+        'setup', 'setup', 'warning', 'starting', 'preview_ready', 'building',
+        'file_write', 'output', 'reflection', 'version', 'restarting', 'complete',
+    ], events
+    assert 'npm install failed with exit code 1: npm ERR! code ENOTFOUND' in events[2]['message']
+    assert len(installs) == 2
+    entry = state.get_project('my-app')
+    assert entry is not None
+    assert entry['status'] == 'built' and entry['port'] is not None
+    assert events[-1] == {'status': 'complete', 'project_id': 'my-app'}
+
+
+def test_final_preview_failure_keeps_source_and_v0_but_is_not_ready(build_env, monkeypatch):
+    """Both installs fail and the restarted server exits: the build still
+    completes with its source and v0, but the stream says the preview is
+    unavailable instead of implying a ready app."""
+    _npm_installs(monkeypatch, [1])
+    procs = iter([FakeProc(), ExitedProc()])  # the initial dev server, then the restart's
+    monkeypatch.setattr(kiro_integration.subprocess, 'Popen', lambda *a, **k: next(procs))
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    assert [_kind(e) for e in events] == [
+        'setup', 'setup', 'warning', 'starting', 'preview_ready', 'building',
+        'file_write', 'output', 'reflection', 'version', 'restarting',
+        'warning', 'preview_unavailable', 'complete',
+    ], events
+    assert not any('error' in e for e in events)
+    assert 'stopped (exit code 1)' in events[-2]['message']
+    assert events[9]['version']['version'] == 0
+    entry = state.get_project('my-app')
+    assert entry is not None
+    assert entry['status'] == 'built'
+    assert entry['port'] is None and entry['dev_process'] is None
+    assert (build_env.projects / 'my-app' / 'src' / 'App.tsx').exists()
+
+
 def test_dev_server_start_failure_errors_and_cleans_up(build_env, monkeypatch):
     def fail_popen(*a, **k):
         raise OSError('vite spawn failed')
@@ -494,6 +574,159 @@ def test_dev_server_start_failure_errors_and_cleans_up(build_env, monkeypatch):
     assert state.get_project('my-app') is None
     assert not (build_env.projects / 'my-app').exists()
     assert build_env.killed == []
+
+
+def _fail_final_preview(monkeypatch, build_env, where: str) -> None:
+    """Make one step of the final preview restart raise.
+
+    Everything up to and including v0 works; only the restart after it
+    fails, at ``where``: the second spawn (the first is the build's own dev
+    server), the kill of that first server, the Vite cache removal, the
+    restart's install, or the readiness wait.
+    """
+    spawns: list = []
+
+    def popen(*a, **k):
+        spawns.append(a)
+        if len(spawns) == 1:
+            return build_env.fake_dev
+        if where == 'spawn':
+            raise OSError('final preview spawn failed')
+        return FakeProc()
+
+    def broken(*a, **k):
+        raise RuntimeError(f'{where} failed')
+
+    monkeypatch.setattr(kiro_integration.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager, 'restart_dev_server_after_change', REAL_RESTART)
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    if where == 'kill':
+        monkeypatch.setattr(process_manager, 'kill_process_tree', broken)
+    elif where == 'cache':
+        monkeypatch.setattr(process_manager, '_remove_vite_cache', broken)
+    elif where == 'wait':
+        # The build's first server waits through the same helper; only the
+        # final restart's wait (the second) fails.
+        real_wait = process_manager._wait_for_preview
+        waits: list = []
+
+        def second_wait_raises(*a, **k):
+            waits.append(a)
+            if len(waits) > 1:
+                broken()
+            return real_wait(*a, **k)
+
+        monkeypatch.setattr(process_manager, '_wait_for_preview', second_wait_raises)
+    elif where == 'install':
+        real_install = process_manager._run_install
+        installs: list = []
+
+        def second_install_raises(*a, **k):
+            installs.append(a)
+            if len(installs) > 1:
+                raise RuntimeError('install failed')
+            return real_install(*a, **k)
+
+        monkeypatch.setattr(process_manager, '_run_install', second_install_raises)
+
+
+@pytest.mark.parametrize('where', ['spawn', 'kill', 'cache', 'install', 'wait'])
+def test_final_preview_error_after_v0_keeps_the_saved_build(build_env, monkeypatch, where):
+    """M3: once v0 and the build metadata are written, an exception from the
+    final preview restart (the second spawn, the kill, the cache removal, the
+    install or the readiness wait) must not delete the project or announce
+    a ready preview. It ends 'source saved, preview unavailable', then
+    complete, and the project stays retriable."""
+    import project_catalog
+    import snapshot_service
+
+    _fail_final_preview(monkeypatch, build_env, where)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    kinds = [_kind(e) for e in events]
+    assert kinds[-4:] == ['version', 'restarting', 'preview_unavailable', 'complete'], events
+    assert not any('error' in e for e in events), events
+    assert kinds.count('preview_ready') == 1 and kinds.index('preview_ready') < kinds.index('version')
+    assert 'Retry the preview' in events[-2]['message']
+    assert events[-1] == {'status': 'complete', 'project_id': 'my-app'}
+
+    folder = build_env.projects / 'my-app'
+    assert (folder / 'src' / 'App.tsx').is_file()
+    assert [v['version'] for v in snapshot_service._iter_versions(folder)] == [0]
+    assert project_catalog.instance_id('my-app') is not None
+    entry = state.get_project('my-app')
+    assert entry is not None and entry['status'] == 'built'
+    assert entry['port'] is None and entry['dev_process'] is None
+
+
+def test_retry_after_a_failed_final_preview_spawn_starts_the_preview(build_env, monkeypatch, flask_app):
+    """The 'preview unavailable' state left by a failed final spawn is
+    retriable: the existing start endpoint launches a fresh preview."""
+    import app as app_module
+
+    _fail_final_preview(monkeypatch, build_env, 'spawn')
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+    assert [_kind(e) for e in events][-2:] == ['preview_unavailable', 'complete'], events
+
+    retried = FakeProc()
+    monkeypatch.setattr(kiro_integration.subprocess, 'Popen', lambda *a, **k: retried)
+    monkeypatch.setattr(process_manager, 'PROJECTS_DIR', build_env.projects)
+    monkeypatch.setattr('preview_plugins.sync_preview_plugins', lambda p: None)
+    monkeypatch.setattr(app_module, 'app_state', state)
+    with flask_app.test_client() as client:
+        response = client.post('/api/projects/my-app/start')
+
+    assert response.status_code == 200, response.get_data(as_text=True)
+    body = response.get_json()
+    entry = state.get_project('my-app')
+    assert entry is not None
+    assert entry['dev_process'] is retried and entry['port'] == body['port']
+    assert body['url'] == f"http://localhost:{body['port']}"
+
+
+def test_failure_cutting_v0_still_removes_the_partial_build(build_env, monkeypatch):
+    """A real pre-save failure (v0 could not be written) still cleans up."""
+    import project_catalog
+    import snapshot_service
+
+    def no_v0(*a, **k):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(snapshot_service, 'create_version', no_v0)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    assert _kind(events[-1]) == 'error' and 'disk full' in events[-1]['error']
+    assert not any(e.get('status') in ('version', 'complete') for e in events)
+    assert state.get_project('my-app') is None
+    assert not (build_env.projects / 'my-app').exists()
+    assert project_catalog.instance_id('my-app') is None
+
+
+def test_cancel_after_v0_keeps_the_saved_build_and_stops_its_preview(build_env):
+    """Closing the stream once v0 is saved stops the build's dev server but
+    keeps the source, v0 and the catalog record, as a built project whose
+    preview is retried from the start endpoint."""
+    import project_catalog
+    import snapshot_service
+
+    state = AppState()
+    gen = kiro_integration.build_project_stream({'name': 'My App', 'requirements': 'an app'}, state)()
+    consumed = list(_until(gen, '"status": "version"'))
+    assert any('"status": "version"' in c for c in consumed)
+
+    gen.close()
+
+    folder = build_env.projects / 'my-app'
+    assert (folder / 'src' / 'App.tsx').is_file()
+    assert [v['version'] for v in snapshot_service._iter_versions(folder)] == [0]
+    assert project_catalog.instance_id('my-app') is not None
+    entry = state.get_project('my-app')
+    assert entry is not None and entry['status'] == 'built'
+    assert entry['port'] is None and entry['dev_process'] is None
+    assert build_env.fake_dev in build_env.killed
 
 
 def test_kiro_exception_errors_and_cleans_up(build_env, monkeypatch):

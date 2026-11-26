@@ -138,7 +138,11 @@ changes, run `npm audit` in `web-app/`, `desktop/`, and
 `pip-audit --disable-pip -r backend/requirements.txt -r backend/requirements-dev.txt`
 (pip-audit comes from the development lock).
 If you add or update a dependency, say so in the pull request: maintainers
-regenerate `THIRD_PARTY_LICENSES.md` before each release.
+regenerate `THIRD_PARTY_LICENSES.md` before each release. The same applies to
+third-party source copied into the tree, such as the shadcn/ui components in
+`web-app/src/components/ui/`: keep the upstream copyright and license in the
+copied file's header, mark your changes as modifications (see the existing
+components), and name the source in the pull request.
 
 Every dependency must come from a public registry, so that anyone can build
 this project reproducibly from the committed lockfiles. The three JavaScript

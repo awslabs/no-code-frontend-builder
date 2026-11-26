@@ -7,6 +7,11 @@ const os = require('os');
 const path = require('path');
 const { createLogger } = require('./logger');
 
+// The folder picker's note before an import. Picking a folder starts Kiro's
+// analysis right away, so this is the first place to say what import means.
+const IMPORT_TRUST_MESSAGE = "Import only projects you trust. Analysis sends project content to "
+  + "Kiro, and installs, previews and Kiro's commands run with your Mac account's access.";
+
 /**
  * Renderer-facing IPC surface, extracted verbatim from main.js. Channel names
  * are load-bearing: preload.js invokes them by string, so a drifted name
@@ -88,7 +93,10 @@ function registerIpcHandlers(deps) {
     const result = await dialog.showOpenDialog(getMainWindow(), {
       properties: ['openDirectory'],
       title: 'Select Project Folder',
-      buttonLabel: 'Import Project'
+      buttonLabel: 'Import Project',
+      // Shown above the folder list on macOS, where import is available.
+      // Analysis starts as soon as a folder is picked.
+      message: IMPORT_TRUST_MESSAGE,
     });
 
     if (result.canceled || result.filePaths.length === 0) {
@@ -336,4 +344,4 @@ function registerIpcHandlers(deps) {
   });
 }
 
-module.exports = { registerIpcHandlers };
+module.exports = { registerIpcHandlers, IMPORT_TRUST_MESSAGE };

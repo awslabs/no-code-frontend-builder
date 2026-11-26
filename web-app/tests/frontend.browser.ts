@@ -516,6 +516,11 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     listBackground = true
     await page.getByTitle('Back to Home').click()
     await page.getByText('Build in Progress', { exact: true }).waitFor()
+    // Cancel keeps a project whose first version is saved (the backend's
+    // final preview restart), so the dialog must not promise a discard.
+    const inProgress = await page.getByRole('dialog', { name: 'Build in Progress' }).innerText()
+    assert.match(inProgress, /Cancelling discards the project unless its first version is already saved\./)
+    assert.doesNotMatch(inProgress, /cancel the build and discard it/)
     await page.getByRole('button', { name: 'Run in background' }).click()
     await page.getByText('Building in the background…', { exact: true }).waitFor()
     const sidebar = page.locator('[data-tour="projects"]')
@@ -1310,7 +1315,8 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     // The dialog lists them in full before anything is analyzed.
     const prereqs = page.getByTestId('import-prereqs')
     await prereqs.getByText('Before you import').waitFor()
-    for (const text of [/Vite, Next\.js, Create React App, Remix or Astro/, /npm, pnpm, yarn or bun script/,
+    for (const text of [/^Import only projects you trust\. Analysis sends project content to Kiro, and installs, previews and Kiro's commands run with your user account's access\.$/,
+      /Vite, Next\.js, Create React App, Remix or Astro/, /npm, pnpm, yarn or bun script/,
       /work only in projects created here/, /Copy leaves the original untouched/]) {
       assert.equal(await prereqs.getByText(text).count(), 1, String(text))
     }
@@ -1545,6 +1551,198 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     // A narrow window: the long name truncates rather than adding a scrollbar.
     await page.setViewportSize({ width: 700, height: 800 })
     assert.ok(await dialog.evaluate((el: HTMLElement) => el.scrollWidth <= el.clientWidth), 'dialog scrolls horizontally at 700px')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
+  await t.test('preview unavailable: install warning, no ready notice, and Retry preview after a build and an edit', async subtest => {
+    // The first-build install failure used to be dropped (the hook read only
+    // data.type), and a preview that never came back still produced "Your
+    // app is ready". The source and v0 are kept either way; without a
+    // preview the project shows Retry preview, which calls /start.
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    page.setDefaultTimeout(10_000)
+    subtest.after(async () => {
+      if (!page.isClosed()) {
+        console.log('Preview-unavailable fixture errors:', errors, (await page.locator('body').innerText()).slice(0, 4000))
+        await page.screenshot({ path: '/tmp/frontend-review-preview-unavailable-failure.png' })
+        await page.close()
+      }
+    })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    type Ev = Record<string, unknown>
+    const installWarning = 'npm install failed with exit code 1: npm ERR! code ENOTFOUND The build will continue and install again when it finishes.'
+    const stopped = 'The preview server stopped (exit code 1) before it was ready. Retry the preview.'
+    const head = (id: string): Ev[] => [
+      { status: 'setup' },
+      { type: 'step', status: 'setup', message: 'Installing dependencies...' },
+      { status: 'warning', message: installWarning },
+      { status: 'preview_ready', url: `http://localhost:3300/${id}`, project_id: id },
+      { type: 'file_write', file: 'src/App.tsx' },
+    ]
+    const v0 = { status: 'version', version: { version: 0, kind: 'build' } }
+    const builds: Record<string, { head: Ev[]; tail: Ev[] }> = {
+      'Recover One': { head: head('recover-one'), tail: [v0, { status: 'restarting' }, { status: 'complete', project_id: 'recover-one' }] },
+      'Broken One': {
+        head: head('broken-one'),
+        tail: [v0, { status: 'restarting' },
+          { status: 'warning', message: 'npm install failed with exit code 1. Starting the preview with the dependencies already installed.' },
+          { status: 'preview_unavailable', message: stopped }, { status: 'complete', project_id: 'broken-one' }],
+      },
+    }
+    await page.addInitScript((scripts: Record<string, { head: Ev[]; tail: Ev[] }>) => {
+      localStorage.setItem('no-code-frontend-builder-tour-completed', 'true')
+      const w = window as unknown as { noCodeFrontendBuilder: unknown; __notes: string[][]; __release: (name: string) => void }
+      w.__notes = []
+      w.noCodeFrontendBuilder = { platform: 'darwin', showNotification: (title: string, body: string) => { w.__notes.push([title, body]) } }
+      const gates: Record<string, () => void> = {}
+      const opened: Record<string, Promise<void>> = {}
+      for (const name of Object.keys(scripts)) opened[name] = new Promise<void>(resolve => { gates[name] = resolve })
+      w.__release = (name: string) => gates[name]()
+      const encode = (events: Ev[]) => new TextEncoder().encode(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(''))
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        if (!String(input).endsWith('/api/build/stream')) return fetch(input, init)
+        const name = JSON.parse(String(init?.body)).name as string
+        // Send everything up to the restart, then hold until the test releases it.
+        return Promise.resolve(new Response(new ReadableStream({
+          async start(controller) {
+            controller.enqueue(encode(scripts[name].head))
+            await opened[name]
+            controller.enqueue(encode(scripts[name].tail))
+            controller.close()
+          },
+        }), { headers: { 'Content-Type': 'text/event-stream' } }))
+      }
+    }, builds)
+    const starts: string[] = []
+    let failNextStart = true
+    const chatSse = [
+      { type: 'file_write', file: 'src/App.tsx' },
+      { status: 'version', version: { version: 1, kind: 'edit' } },
+      { status: 'restarting' },
+      { status: 'warning', message: 'npm install failed with exit code 1. Starting the preview with the dependencies already installed.' },
+      { status: 'preview_unavailable', message: stopped },
+      { status: 'complete', changed: true },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('')
+    // The next edit while the preview is still down: with no dev server the
+    // backend restarts nothing, so the stream has no restart events at all.
+    const noServerChatSse = [
+      { type: 'file_write', file: 'src/Header.tsx' },
+      { status: 'version', version: { version: 2, kind: 'edit' } },
+      { status: 'complete', changed: true },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('')
+    let chatCalls = 0
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+      if (route.request().method() === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects/broken-one/start') {
+        starts.push(path)
+        if (failNextStart) {
+          failNextStart = false
+          await route.fulfill({ status: 500, headers: cors, json: {
+            error: 'npm install failed with exit code 1: npm ERR! code ENOTFOUND', type: 'InstallFailed',
+            hint: 'Check your network connection and any npm proxy or registry settings, then retry the preview.',
+          } })
+        } else await json({ url: 'http://localhost:3300/broken-one', port: 3300, type: 'vite' })
+      } else if (path === '/api/projects/broken-one/chat') {
+        await route.fulfill({ body: chatCalls++ === 0 ? chatSse : noServerChatSse, contentType: 'text/event-stream', headers: cors })
+      } else if (path.endsWith('/architecture/generate')) {
+        await route.fulfill({ body: `data: ${JSON.stringify({ content: '# Doc', done: true })}\n\n`, contentType: 'text/event-stream', headers: cors })
+      } else if (path === '/api/projects') await json([])
+      else if (path.endsWith('/stop')) await json({ status: 'stopped' })
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
+      else if (path.endsWith('/architecture')) await json({ content: null })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], models: [], manualCount: 0, components: [] })
+    })
+    await page.route('http://localhost:330*/**', (route: Route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><html><body><h1>Preview fixture</h1></body></html>',
+    }))
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    const startBuild = async (name: string) => {
+      await page.getByPlaceholder(/dashboard that visualizes/).fill('A tiny test app')
+      await page.getByRole('button', { name: /^Build/ }).click()
+      await page.getByText('Name your project', { exact: true }).waitFor()
+      await page.getByPlaceholder('My Awesome App').fill(name)
+      await page.getByPlaceholder('My Awesome App').press('Enter')
+    }
+    const hasText = (text: string) => page.waitForFunction((t: string) => document.body.textContent?.includes(t), text)
+    const notes = async (): Promise<string[][]> => page.evaluate(() => (window as unknown as { __notes: string[][] }).__notes)
+    const panel = page.getByText('Source saved, preview unavailable', { exact: true })
+    const preview = page.locator('iframe[title="Preview"]')
+    const retry = page.getByRole('button', { name: 'Retry preview' })
+
+    // Initial install failure, then the final restart recovers: the warning
+    // is shown while building and the build ends ready.
+    await startBuild('Recover One')
+    await hasText(`⚠️ ${installWarning}`)
+    await page.evaluate(() => (window as unknown as { __release: (n: string) => void }).__release('Recover One'))
+    await page.waitForFunction(() => document.querySelector<HTMLIFrameElement>('iframe[title="Preview"]')?.src.includes('/recover-one'))
+    assert.deepEqual(await notes(), [['✨ Your app is ready!', 'Recover One has been built. Come take a look!']])
+    assert.equal(await panel.count(), 0)
+    await page.getByTitle('Back to Home').click()
+    await page.getByPlaceholder(/dashboard that visualizes/).waitFor()
+
+    // Final failure: the build completes (source and v0 kept) but there is
+    // no ready notification and no dead iframe, only Retry preview.
+    await startBuild('Broken One')
+    await hasText(`⚠️ ${installWarning}`)
+    await page.evaluate(() => (window as unknown as { __release: (n: string) => void }).__release('Broken One'))
+    await panel.waitFor()
+    await page.getByText(stopped, { exact: true }).waitFor()
+    assert.equal(await preview.count(), 0)
+    const afterBuild = await notes()
+    assert.deepEqual(afterBuild.at(-1), ['Preview unavailable', 'Broken One was saved, but its preview could not start. Open it to retry the preview.'])
+    assert.equal(afterBuild.filter(([title]) => title === '✨ Your app is ready!').length, 1, 'only the recovered build was announced ready')
+    // The empty chat panel beside it makes no "ready" claim either.
+    await page.getByText('Ask Kiro to make changes, or use Retry preview.').waitFor()
+    assert.equal(await page.getByText('Your app is ready!').count(), 0)
+
+    // Retry goes through the existing start endpoint; a failed start shows its hint.
+    await retry.click()
+    await page.getByText(/Check your network connection and any npm proxy/).waitFor()
+    assert.equal(await preview.count(), 0)
+    await retry.click()
+    await page.waitForFunction(() => document.querySelector<HTMLIFrameElement>('iframe[title="Preview"]')?.src.includes('/broken-one'))
+    assert.equal(await panel.count(), 0)
+    assert.deepEqual(starts, ['/api/projects/broken-one/start', '/api/projects/broken-one/start'])
+    await page.getByText('Your app is ready!').waitFor()
+
+    // The edit/restart path: the change is saved (v1), the restart warning is
+    // shown, the preview is reported unavailable and can be retried.
+    const composer = page.getByPlaceholder('Make the header blue...')
+    await composer.fill('Make it blue')
+    await page.getByTitle('Build', { exact: true }).click()
+    await page.getByText(`⚠ Source saved, preview unavailable: ${stopped}`, { exact: true }).waitFor()
+    await page.getByText('⚠ npm install failed with exit code 1. Starting the preview with the dependencies already installed.', { exact: true }).waitFor()
+    await page.getByText('✓ Modified: App.tsx', { exact: true }).waitFor()
+    await panel.waitFor()
+    assert.equal(await preview.count(), 0)
+    const afterEdit = await notes()
+    assert.deepEqual(afterEdit.at(-1), ['Preview unavailable', 'Your changes were saved, but the preview could not restart.'])
+    assert.equal(afterEdit.filter(([title]) => title === '✨ Updates complete!').length, 0)
+
+    // Another edit without Retry: the stream carries no restart events, yet
+    // the preview is still down, so the panel stays and nothing says ready.
+    await composer.fill('Make it green')
+    await page.getByTitle('Build', { exact: true }).click()
+    await page.getByText('✓ Modified: Header.tsx', { exact: true }).waitFor()
+    await panel.waitFor()
+    assert.equal(await preview.count(), 0)
+    const afterSecondEdit = await notes()
+    assert.equal(afterSecondEdit.length, afterEdit.length + 1)
+    assert.deepEqual(afterSecondEdit.at(-1), ['Preview unavailable', 'Your changes were saved, but the preview could not restart.'])
+    assert.equal(afterSecondEdit.filter(([title]) => title === '✨ Updates complete!').length, 0)
+    assert.equal(chatCalls, 2)
+    await retry.click()
+    await page.waitForFunction(() => document.querySelector<HTMLIFrameElement>('iframe[title="Preview"]')?.src.includes('/broken-one'))
+    assert.equal(starts.length, 3)
     assert.deepEqual(errors, [])
     await page.close()
   })
@@ -2225,6 +2423,148 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await settings.getByRole('button', { name: /^Save/ }).click()
     await page.waitForFunction(() => true)
     assert.deepEqual(saves, ['all_tools'], 'only the confirmed choice is saved')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
+  await t.test('project settings: a save sends only the changed fields, never the trust read when the project opened', async subtest => {
+    // The project's settings were read when it opened. If its folder is
+    // replaced outside the app afterwards, the backend narrows the trust, so
+    // saving an unrelated field must not send the earlier All tools and agent
+    // back as a new grant.
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } })
+    subtest.after(async () => { if (!page.isClosed()) await page.close() })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    const opened = { ...DEFAULT_SETTINGS, tool_trust: 'all_tools' as const, agent: 'builder' }
+    const puts: Record<string, unknown>[] = []
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+      if (route.request().method() === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects/shop/settings' && route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        puts.push(body)
+        // The backend merges the patch over its current values: the defaults.
+        await json({ settings: { ...DEFAULT_SETTINGS, ...body } })
+      } else if (path === '/api/projects/shop/settings') await json({ settings: opened })
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path === '/api/projects') await json([{ id: 'shop', name: 'shop' }])
+      else if (path.endsWith('/start')) await json({ url: 'http://localhost:3300/shop' })
+      else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], models: [], manualCount: 0, components: [], screenshots: [] })
+    })
+    await page.route('http://localhost:330*/**', (route: Route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><html><body><h1>Preview fixture</h1></body></html>',
+    }))
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    await page.getByRole('button', { name: /^Projects/ }).click()
+    await page.getByRole('button', { name: 'shop', exact: true }).click()
+    await page.locator('iframe[title="Preview"]').waitFor()
+
+    await page.getByRole('button', { name: 'Project settings' }).click()
+    const settings = page.getByRole('dialog', { name: /^Project settings/ })
+    await settings.waitFor()
+    await settings.getByLabel('Enabled').uncheck()
+    const saved = page.waitForRequest((request: { method(): string; url(): string }) =>
+      request.method() === 'PUT' && request.url().endsWith('/api/projects/shop/settings'))
+    await settings.getByRole('button', { name: /^Save/ }).click()
+    await saved
+    await settings.waitFor({ state: 'detached' })
+
+    assert.deepEqual(puts, [{ reflection: { enabled: false, max_iterations: 3 } }],
+      'only the changed field is sent; the trust and agent read at open are not')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
+  await t.test('project settings: a trust choice carries the directory token it was made from; a refused one reloads the folder now at the path', async subtest => {
+    // The backend binds a tool trust or agent choice to the directory whose
+    // settings the dialog showed. Here the folder is replaced outside the app
+    // after the project opened: the first choice is refused (409), the dialog
+    // keeps the error and shows the current folder's settings, and only a
+    // choice made again, with the new token, is accepted.
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } })
+    subtest.after(async () => { if (!page.isClosed()) await page.close() })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    let token = 'token-a'
+    let stored = { ...DEFAULT_SETTINGS }
+    const puts: Record<string, unknown>[] = []
+    const refusal = 'Could not confirm that the project folder is still the one whose settings were loaded, so the tool trust and agent were not changed. Reopen the settings and choose them again.'
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const json = (body: unknown, status = 200) => route.fulfill({ json: body, status, headers: cors })
+      if (route.request().method() === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects/shop/settings' && route.request().method() === 'PUT') {
+        const body = route.request().postDataJSON() as Record<string, unknown>
+        puts.push(body)
+        if (puts.length === 1) {
+          token = 'token-b'  // the folder was replaced before this save
+          await json({ error: refusal }, 409)
+        } else if (body.directory_token !== token) await json({ error: refusal }, 409)
+        else {
+          const patch = { ...body }
+          delete patch.directory_token
+          stored = { ...stored, ...patch }
+          await json({ settings: stored, directory_token: token })
+        }
+      } else if (path === '/api/projects/shop/settings') await json({ settings: stored, directory_token: token })
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path === '/api/projects') await json([{ id: 'shop', name: 'shop' }])
+      else if (path.endsWith('/start')) await json({ url: 'http://localhost:3300/shop' })
+      else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], models: [], manualCount: 0, components: [], screenshots: [] })
+    })
+    await page.route('http://localhost:330*/**', (route: Route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><html><body><h1>Preview fixture</h1></body></html>',
+    }))
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    await page.getByRole('button', { name: /^Projects/ }).click()
+    await page.getByRole('button', { name: 'shop', exact: true }).click()
+    await page.locator('iframe[title="Preview"]').waitFor()
+
+    const chooseAllTools = async (dialog: ReturnType<typeof page.getByRole>) => {
+      await dialog.getByText('All tools (experimental)').click()
+      const confirm = page.getByRole('dialog', { name: 'Turn on All tools (experimental)?' })
+      await confirm.waitFor()
+      await confirm.getByRole('button', { name: 'Turn on' }).click()
+      await confirm.waitFor({ state: 'detached' })
+    }
+    const allTools = (dialog: ReturnType<typeof page.getByRole>) =>
+      dialog.getByRole('radio', { name: /All tools \(experimental\)/ })
+
+    await page.getByRole('button', { name: 'Project settings' }).click()
+    const settings = page.getByRole('dialog', { name: /^Project settings/ })
+    await settings.waitFor()
+    await chooseAllTools(settings)
+    await settings.getByRole('button', { name: /^Save/ }).click()
+    await settings.getByText(refusal).waitFor()
+    // Still open, the error kept, and the choice cleared: the dialog now
+    // shows the folder at the path, which has not been granted anything.
+    const filesAndShell = settings.getByRole('radio', { name: /Files and shell only/ })
+    for (let i = 0; i < 50 && !(await filesAndShell.isChecked()); i++) await page.waitForTimeout(20)
+    assert.equal(await filesAndShell.isChecked(), true)
+    assert.equal(await allTools(settings).isChecked(), false)
+    assert.ok(await settings.getByText(refusal).isVisible())
+
+    await chooseAllTools(settings)
+    await settings.getByRole('button', { name: /^Save/ }).click()
+    await settings.waitFor({ state: 'detached' })
+
+    assert.deepEqual(puts, [
+      { tool_trust: 'all_tools', directory_token: 'token-a' },
+      { tool_trust: 'all_tools', directory_token: 'token-b' },
+    ], 'each choice carries the token of the read the dialog showed')
+    assert.equal(stored.tool_trust, 'all_tools')
     assert.deepEqual(errors, [])
     await page.close()
   })

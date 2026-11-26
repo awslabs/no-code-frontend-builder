@@ -2,10 +2,26 @@
 
 ## Before You Start
 
-Install Kiro CLI and sign in:
+Install Kiro CLI:
 
 ```bash
 curl -fsSL https://cli.kiro.dev/install | bash
+```
+
+The Terminal window you ran the installer in may not find `kiro-cli` yet.
+Open a new Terminal window before you continue. To keep using the same window
+instead, update its `PATH` first:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+If a new Terminal window still cannot find `kiro-cli`, add that `export` line
+to your `~/.zshrc` and open another window.
+
+Then sign in:
+
+```bash
 kiro-cli login
 ```
 
@@ -45,7 +61,8 @@ Projects are stored in:
 While a build is running you can press Back and choose **Run in background**
 to keep it going while you browse or open another project — a pill on the
 Home screen tracks it and you can click it any time to jump back in — or
-choose **Cancel build** to stop and discard it.
+choose **Cancel build** to stop it. Cancelling discards the project unless
+its first version is already saved; a saved project stays on Home.
 
 Generated projects are frontend-only. They use mocked data and local browser
 storage unless you add your own integrations after export.
@@ -163,6 +180,13 @@ project settings in `<project>/ncfb/project.json`. Your own kiro-cli
 configuration is never modified; the app passes these choices as command-line
 options for each run.
 
+The tool permissions and the kiro-cli agent are the exception: the app keeps
+them in its own data folder, next to the app defaults, and ignores the copy in
+`project.json`, so a project folder cannot grant itself wider permissions. An
+imported or duplicated project, or one created before this release, uses
+**Files and shell only** and no custom agent until you choose otherwise in its
+settings.
+
 You can also create **design systems** from the build screen: reusable sets of
 brand colors, typography, shape, density, and style notes. Apply one to a build
 and its look carries through the initial generation and later chat edits, or
@@ -202,8 +226,11 @@ signed out, even when the same command works in your Terminal.
    `NO_CODE_FRONTEND_BUILDER_KIRO_BIN` with the LaunchAgent shown below.
 
 3. Quit the app fully with ⌘Q (closing the window is not enough) and launch
-   it again. The app locates `kiro-cli` once at startup, so the change only takes
-   effect after a relaunch.
+   it again. The app keeps the `kiro-cli` it found at startup, so a changed
+   `NO_CODE_FRONTEND_BUILDER_KIRO_BIN` or a different copy takes effect only
+   after a relaunch. (If the app started before Kiro CLI was installed, it
+   finds a new install in one of those folders the next time you click
+   **Check Again** or start a build.)
 
 4. If it still reports you as signed out, look at the end of the log file
    (see the Logs section below). Lines tagged `[KIRO]` show which
@@ -260,3 +287,17 @@ The application starts a local backend for the desktop interface and protects
 packaged API requests with a per-launch credential. Generated projects run in a
 local development preview and must be treated as untrusted code. See the
 Security section of the project README for the reporting process.
+
+Builds and previews are not sandboxed. With the default tool setting, Kiro
+runs shell commands without asking, with your user account's access, and those
+commands are not limited to the project folder. npm, the preview's
+development server and the project's own scripts also run with your account's
+access. The app gives Kiro a project agent whose settings keep Kiro's file
+tools inside the project folder, but on Kiro CLI 3.x that limit may not hold,
+because the default tool setting passes `--trust-tools` (see Kiro CLI
+Compatibility in the project's SECURITY.md). None of this is an
+operating-system sandbox.
+
+Import only projects you trust: import analysis sends project content to
+Kiro, and installs, previews and Kiro's commands then run with your Mac
+account's access.

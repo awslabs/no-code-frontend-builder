@@ -149,6 +149,28 @@ class TestValidation:
         assert 'system' in settings_service.settings_options()['builder_themes']
 
 
+def test_tool_trust_copy_does_not_promise_that_file_tools_stay_in_the_project():
+    presets = {p['id']: p for p in settings_service.settings_options()['tool_trust_presets']}
+    assert list(presets) == ['files_and_shell', 'all_tools']
+    for preset in presets.values():
+        assert 'stay inside this project' not in preset['description']
+        assert 'sandbox' not in preset['description'].lower()
+    assert presets['all_tools']['description'].endswith(
+        "Kiro's agent settings scope its file tools to this project, but on "
+        'Kiro CLI 3.x they may not stay inside it.')
+
+
+def test_the_web_app_fallback_copy_matches_the_backend():
+    """The renderer shows its own copy of the presets until the backend answers."""
+    import pathlib
+    fallback = pathlib.Path(__file__).resolve().parents[3] / 'web-app' / 'src' / 'lib' / 'settings.ts'
+    if not fallback.exists():
+        pytest.skip('web-app sources are not present')
+    text = fallback.read_text(encoding='utf-8')
+    for preset in settings_service.settings_options()['tool_trust_presets']:
+        assert preset['description'] in text, preset['id']
+
+
 # =============================================================================
 # kiro-cli argument construction
 # =============================================================================
