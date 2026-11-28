@@ -14,5 +14,5 @@
 # directories on shared Unix machines).
 pytest==9.0.3
 ruff==0.13.3
-mypy==1.18.2
+mypy==2.4.1
 pip-audit==2.10.1
