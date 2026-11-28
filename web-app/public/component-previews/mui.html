@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Material UI Components</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Roboto', -apple-system, BlinkMacSystemFont, sans-serif; background: #121212; color: #fff; padding: 24px; }
+    .header { margin-bottom: 24px; }
+    .header h1 { font-size: 24px; font-weight: 500; color: #fff; margin-bottom: 8px; }
+    .header p { color: rgba(255,255,255,0.7); font-size: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+    .card { background: #1e1e1e; border-radius: 12px; padding: 20px; }
+    .card-title { font-size: 14px; font-weight: 500; color: #fff; margin-bottom: 16px; letter-spacing: 0.5px; }
+    
+    /* MUI-style components */
+    .mui-button { background: #90caf9; color: rgba(0,0,0,0.87); border: none; padding: 8px 22px; border-radius: 4px; font-size: 14px; font-weight: 500; cursor: pointer; text-transform: uppercase; letter-spacing: 0.5px; box-shadow: 0 3px 5px rgba(0,0,0,0.2); }
+    .mui-button:hover { background: #64b5f6; }
+    .mui-button.secondary { background: #ce93d8; }
+    .mui-button.outlined { background: transparent; border: 1px solid #90caf9; color: #90caf9; box-shadow: none; }
+    .mui-button.text { background: transparent; color: #90caf9; box-shadow: none; }
+    .mui-button.error { background: #f44336; color: #fff; }
+    
+    .mui-fab { width: 56px; height: 56px; border-radius: 50%; background: #ce93d8; border: none; color: rgba(0,0,0,0.87); font-size: 24px; cursor: pointer; box-shadow: 0 3px 5px rgba(0,0,0,0.3); display: flex; align-items: center; justify-content: center; }
+    
+    .mui-input-wrapper { position: relative; }
+    .mui-input { background: transparent; border: none; border-bottom: 1px solid rgba(255,255,255,0.42); padding: 16px 0 8px; color: #fff; font-size: 16px; width: 100%; }
+    .mui-input:focus { outline: none; border-bottom: 2px solid #90caf9; }
+    .mui-input::placeholder { color: rgba(255,255,255,0.5); }
+    .mui-input-filled { background: rgba(255,255,255,0.09); border-radius: 4px 4px 0 0; padding: 20px 12px 8px; border-bottom: 1px solid rgba(255,255,255,0.42); }
+    .mui-input-outlined { background: transparent; border: 1px solid rgba(255,255,255,0.23); border-radius: 4px; padding: 16px 14px; }
+    .mui-input-outlined:focus { border: 2px solid #90caf9; padding: 15px 13px; }
+    
+    .mui-checkbox { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+    .mui-checkbox input { width: 18px; height: 18px; accent-color: #90caf9; }
+    
+    .mui-switch { width: 58px; height: 38px; position: relative; cursor: pointer; }
+    .mui-switch-track { position: absolute; width: 34px; height: 14px; background: rgba(255,255,255,0.3); border-radius: 7px; top: 12px; left: 12px; }
+    .mui-switch-thumb { position: absolute; width: 20px; height: 20px; background: #fafafa; border-radius: 50%; top: 9px; left: 9px; box-shadow: 0 2px 4px rgba(0,0,0,0.3); transition: 0.2s; }
+    .mui-switch.active .mui-switch-track { background: rgba(144, 202, 249, 0.5); }
+    .mui-switch.active .mui-switch-thumb { left: 29px; background: #90caf9; }
+    
+    .mui-chip { display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 16px; font-size: 13px; background: rgba(255,255,255,0.08); }
+    .mui-chip.filled { background: #90caf9; color: rgba(0,0,0,0.87); }
+    .mui-chip.outlined { background: transparent; border: 1px solid rgba(255,255,255,0.23); }
+    
+    .mui-alert { padding: 12px 16px; border-radius: 4px; font-size: 14px; display: flex; align-items: center; gap: 12px; }
+    .mui-alert.info { background: rgba(41, 182, 246, 0.12); color: #29b6f6; }
+    .mui-alert.success { background: rgba(102, 187, 106, 0.12); color: #66bb6a; }
+    .mui-alert.warning { background: rgba(255, 167, 38, 0.12); color: #ffa726; }
+    .mui-alert.error { background: rgba(244, 67, 54, 0.12); color: #f44336; }
+    
+    .mui-tabs { display: flex; border-bottom: 1px solid rgba(255,255,255,0.12); }
+    .mui-tab { padding: 12px 16px; color: rgba(255,255,255,0.7); cursor: pointer; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 500; position: relative; }
+    .mui-tab.active { color: #90caf9; }
+    .mui-tab.active::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; background: #90caf9; }
+    
+    .mui-avatar { width: 40px; height: 40px; border-radius: 50%; background: #90caf9; color: rgba(0,0,0,0.87); display: flex; align-items: center; justify-content: center; font-weight: 500; }
+    
+    .mui-progress { height: 4px; background: rgba(144, 202, 249, 0.3); border-radius: 2px; overflow: hidden; }
+    .mui-progress-bar { height: 100%; background: #90caf9; }
+    
+    .mui-circular { width: 40px; height: 40px; border: 4px solid rgba(144, 202, 249, 0.3); border-top-color: #90caf9; border-radius: 50%; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    
+    .mui-slider { width: 100%; height: 4px; background: rgba(144, 202, 249, 0.3); border-radius: 2px; position: relative; }
+    .mui-slider::after { content: ''; position: absolute; width: 20px; height: 20px; background: #90caf9; border-radius: 50%; top: -8px; left: 60%; box-shadow: 0 2px 4px rgba(0,0,0,0.3); }
+    
+    .demo-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    .demo-stack { display: flex; flex-direction: column; gap: 16px; }
+
+    /* Light mode — uses official MUI v6 palette tokens */
+    body.light { background: #ffffff; color: rgba(0,0,0,0.87); }
+    body.light .header h1 { color: rgba(0,0,0,0.87); }
+    body.light .header p { color: rgba(0,0,0,0.6); }
+    body.light .card { background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,0.08); }
+    body.light .card-title { color: rgba(0,0,0,0.87); }
+    body.light .mui-button { background: #1976d2; color: #fff; }
+    body.light .mui-button:hover { background: #1565c0; }
+    body.light .mui-button.secondary { background: #9c27b0; color: #fff; }
+    body.light .mui-button.outlined { background: transparent; border-color: #1976d2; color: #1976d2; }
+    body.light .mui-button.text { background: transparent; color: #1976d2; }
+    body.light .mui-fab { background: #9c27b0; color: #fff; }
+    body.light .mui-input { border-bottom-color: rgba(0,0,0,0.42); color: rgba(0,0,0,0.87); }
+    body.light .mui-input::placeholder { color: rgba(0,0,0,0.42); }
+    body.light .mui-input-filled { background: rgba(0,0,0,0.06); }
+    body.light .mui-input-outlined { border-color: rgba(0,0,0,0.23); }
+    body.light .mui-checkbox { color: rgba(0,0,0,0.87); }
+    body.light .mui-switch-track { background: rgba(0,0,0,0.26); }
+    body.light .mui-switch.active .mui-switch-track { background: rgba(25, 118, 210, 0.5); }
+    body.light .mui-switch.active .mui-switch-thumb { background: #1976d2; }
+    body.light .mui-chip { background: rgba(0,0,0,0.08); color: rgba(0,0,0,0.87); }
+    body.light .mui-chip.filled { background: #1976d2; color: #fff; }
+    body.light .mui-chip.outlined { border-color: rgba(0,0,0,0.23); color: rgba(0,0,0,0.87); }
+    body.light .mui-alert.info { background: #e3f2fd; color: #01579b; }
+    body.light .mui-alert.success { background: #e8f5e9; color: #1b5e20; }
+    body.light .mui-alert.warning { background: #fff3e0; color: #e65100; }
+    body.light .mui-alert.error { background: #fbe9e7; color: #b71c1c; }
+    body.light .mui-tabs { border-bottom-color: rgba(0,0,0,0.12); }
+    body.light .mui-tab { color: rgba(0,0,0,0.6); }
+    body.light .mui-tab.active { color: #1976d2; }
+    body.light .mui-tab.active::after { background: #1976d2; }
+    body.light .mui-progress { background: rgba(25, 118, 210, 0.2); }
+    body.light .mui-progress-bar { background: #1976d2; }
+    body.light .mui-circular { border-color: rgba(25, 118, 210, 0.2); border-top-color: #1976d2; }
+    body.light .mui-slider { background: rgba(25, 118, 210, 0.2); }
+    body.light .mui-slider::after { background: #1976d2; }
+    body.light .mui-avatar { background: #1976d2; color: #fff; }
+  </style>
+  <script>
+    const theme = new URLSearchParams(window.location.search).get('theme');
+    if (theme === 'light') document.addEventListener('DOMContentLoaded', () => document.body.classList.add('light'));
+  </script>
+</head>
+<body>
+  <div class="header">
+    <h1>🎯 Material UI</h1>
+    <p>Google's Material Design implemented in React components</p>
+  </div>
+  
+  <div class="grid">
+    <div class="card">
+      <div class="card-title">Buttons</div>
+      <div class="demo-stack">
+        <div class="demo-row">
+          <button class="mui-button">Contained</button>
+          <button class="mui-button secondary">Secondary</button>
+          <button class="mui-button error">Error</button>
+        </div>
+        <div class="demo-row">
+          <button class="mui-button outlined">Outlined</button>
+          <button class="mui-button text">Text</button>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">FAB</div>
+      <div class="demo-row">
+        <button class="mui-fab">+</button>
+        <button class="mui-fab" style="background: #f44336;">♥</button>
+        <button class="mui-fab" style="background: #4caf50;">✓</button>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Text Fields</div>
+      <div class="demo-stack">
+        <input class="mui-input" placeholder="Standard" />
+        <input class="mui-input mui-input-filled" placeholder="Filled" />
+        <input class="mui-input mui-input-outlined" placeholder="Outlined" />
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Selection Controls</div>
+      <div class="demo-stack">
+        <label class="mui-checkbox"><input type="checkbox" checked /> Label</label>
+        <label class="mui-checkbox"><input type="checkbox" /> Unchecked</label>
+        <div class="demo-row">
+          <div class="mui-switch"><div class="mui-switch-track"></div><div class="mui-switch-thumb"></div></div>
+          <div class="mui-switch active"><div class="mui-switch-track"></div><div class="mui-switch-thumb"></div></div>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Chips</div>
+      <div class="demo-row">
+        <span class="mui-chip">Default</span>
+        <span class="mui-chip filled">Filled</span>
+        <span class="mui-chip outlined">Outlined</span>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Alerts</div>
+      <div class="demo-stack">
+        <div class="mui-alert info">ℹ This is an info alert</div>
+        <div class="mui-alert success">✓ This is a success alert</div>
+        <div class="mui-alert warning">⚠ This is a warning alert</div>
+        <div class="mui-alert error">✕ This is an error alert</div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Tabs</div>
+      <div class="mui-tabs">
+        <div class="mui-tab active">Item One</div>
+        <div class="mui-tab">Item Two</div>
+        <div class="mui-tab">Item Three</div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Progress</div>
+      <div class="demo-stack">
+        <div class="mui-progress"><div class="mui-progress-bar" style="width: 70%"></div></div>
+        <div class="demo-row">
+          <div class="mui-circular"></div>
+          <span style="color: rgba(255,255,255,0.7);">Loading...</span>
+        </div>
+        <div class="mui-slider"></div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Avatars</div>
+      <div class="demo-row">
+        <div class="mui-avatar">H</div>
+        <div class="mui-avatar" style="background: #ce93d8;">N</div>
+        <div class="mui-avatar" style="background: #f44336;">OP</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

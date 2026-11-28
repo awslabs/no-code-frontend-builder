@@ -1,0 +1,88 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Local app data written by the backend during source development
+/settings.json
+/design-systems/
+/project-catalog/
+
+# Build outputs
+dist/
+build/
+*.egg-info/
+
+# Desktop packaging copies, staged from the sources by
+# desktop/scripts/stage.sh (run by build.sh and `npm start`). Never edit or
+# commit them; change backend/, web-app/, template/, prompt/ or starters/.
+/desktop/web-app/
+/desktop/backend/
+/desktop/template/
+/desktop/prompt/
+/desktop/starters/
+/desktop/legal/
+
+# Release artifacts (tracked on release branch only)
+releases/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Linter / type checker caches
+.ruff_cache/
+.mypy_cache/
+
+# Standalone runtimes (Electron packaging)
+**/node-standalone/
+**/python-standalone/
+
+
+# Code signing certificates and keychains
+*.p12
+*.cer
+*.key
+*.pem
+*.keychain
+*.keychain-db
+build.keychain
+*.p8
+
+# Logs
+*.log
+npm-debug.log*
+
+# Generated projects (user-created)
+projects/
+
+# Backend projects folder
+backend/projects/
+
+# History folders (contain botocore examples with fake AWS keys)
+.history/
+**/.history/
+.pytest_cache
+
+
+# Prevent cross-platform issues with template lock files
+
+# Repository tooling lives in desktop/scripts/ (build) and .github/scripts/ (CI).
+# Nothing belongs in a root scripts/ directory.
+/scripts/
+
+# Local agent/tooling state kept beside the checkout but never published
+.claude/
+.dockerignore

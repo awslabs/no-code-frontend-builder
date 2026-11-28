@@ -1,0 +1,175 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for design_system_service: validation, store, save-from-project,
+prompt rendering, and the Flask routes."""
+
+import json
+
+import pytest
+
+
+@pytest.fixture
+def ds(tmp_path, monkeypatch):
+    """design_system_service with its store redirected to a temp dir.
+
+    Avoids importlib.reload, which would rebind SettingsValidationError and
+    BUILTIN_DEFAULTS and break other suites sharing the process.
+    """
+    import design_system_service
+    store = tmp_path / 'design-systems'
+    monkeypatch.setattr(design_system_service, 'DESIGN_SYSTEMS_DIR', store)
+    return design_system_service
+
+
+def _valid(**over):
+    body = {
+        'name': 'Acme Bold',
+        'brand_colors': {'primary': '#ff0000', 'secondary': '#00ff00', 'accent': '#0000ff'},
+    }
+    body.update(over)
+    return body
+
+
+def test_create_slugifies_name_and_persists(ds, tmp_path):
+    system = ds.create_design_system(_valid())
+    assert system['id'] == 'acme-bold'
+    assert system['brand_colors']['primary'] == '#ff0000'
+    stored = json.loads((tmp_path / 'design-systems' / 'acme-bold.json').read_text())
+    assert stored['version'] == ds.DESIGN_SYSTEM_VERSION
+    assert stored['created_at'] and stored['updated_at']
+
+
+def test_create_defaults_are_applied(ds):
+    system = ds.create_design_system(_valid())
+    assert system['component_lib'] == 'cloudscape'
+    assert system['theme_mode'] == 'dark'
+    assert system['font'] == 'system'
+    assert system['radius'] == 'md'
+    assert system['density'] == 'comfortable'
+    assert system['neutrals'] is None
+
+
+def test_create_rejects_missing_brand_colors(ds):
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system({'name': 'No Colors'})
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system({'name': 'Partial', 'brand_colors': {'primary': '#ff0000'}})
+
+
+def test_create_rejects_bad_choices_and_colors(ds):
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system(_valid(font='comic-sans'))
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system(_valid(radius='huge'))
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system(_valid(brand_colors={'primary': 'red', 'secondary': '#00ff00', 'accent': '#0000ff'}))
+
+
+def test_duplicate_id_conflicts(ds):
+    ds.create_design_system(_valid())
+    with pytest.raises(ds.DesignSystemExists):
+        ds.create_design_system(_valid())
+
+
+def test_notes_strip_control_chars_and_cap_length(ds):
+    system = ds.create_design_system(_valid(notes='line1\x00\x07 line2'))
+    assert '\x00' not in system['notes'] and '\x07' not in system['notes']
+    with pytest.raises(ds.SettingsValidationError):
+        ds.create_design_system(_valid(name='Long', notes='x' * (ds.MAX_NOTES_LEN + 1)))
+
+
+def test_update_merges_and_preserves_created_at(ds):
+    created = ds.create_design_system(_valid())
+    updated = ds.update_design_system('acme-bold', {'radius': 'full', 'notes': 'tighter'})
+    assert updated['radius'] == 'full'
+    assert updated['notes'] == 'tighter'
+    assert updated['brand_colors']['primary'] == '#ff0000'  # untouched
+    assert updated['created_at'] == created['created_at']
+
+
+def test_update_missing_raises(ds):
+    with pytest.raises(ds.DesignSystemNotFound):
+        ds.update_design_system('ghost', {'radius': 'sm'})
+
+
+def test_delete(ds):
+    ds.create_design_system(_valid())
+    ds.delete_design_system('acme-bold')
+    assert ds.get_design_system('acme-bold') is None
+    with pytest.raises(ds.DesignSystemNotFound):
+        ds.delete_design_system('acme-bold')
+
+
+def test_invalid_id_is_not_found_not_traversal(ds, tmp_path):
+    # Path-y / dash-leading ids never resolve outside the store
+    assert ds.get_design_system('../secrets') is None
+    assert ds.get_design_system('-rf') is None
+    with pytest.raises(ds.SettingsValidationError):
+        ds._path_for('../escape')
+
+
+def test_load_skips_corrupt_and_invalid_files(ds, tmp_path):
+    d = tmp_path / 'design-systems'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'good.json').write_text(json.dumps({'id': 'good', 'name': 'Good',
+        'brand_colors': {'primary': '#111111', 'secondary': '#222222', 'accent': '#333333'}}))
+    (d / 'broken.json').write_text('{ not json')
+    (d / 'invalid.json').write_text(json.dumps({'id': 'invalid', 'name': ''}))  # missing colors + name
+    ids = [s['id'] for s in ds.list_design_systems()]
+    assert ids == ['good']
+
+
+def test_resolve_for_settings_and_dangling(ds):
+    system = ds.create_design_system(_valid())
+    assert ds.resolve_for_settings({'design_system': system['id']})['id'] == 'acme-bold'
+    assert ds.resolve_for_settings({'design_system': 'missing'}) is None
+    assert ds.resolve_for_settings({'design_system': ''}) is None
+    assert ds.resolve_for_settings(None) is None
+
+
+def test_instructions_include_all_facets(ds):
+    from kiro_integration import _format_brand_colors
+    system = ds.create_design_system(_valid(font='mono', radius='full', density='spacious',
+                                            neutrals={'background': '#0a0a0a', 'text': '#fafafa'},
+                                            notes='Editorial, generous margins.'))
+    text = ds.design_system_instructions(system, 'shadcn', _format_brand_colors)
+    assert 'DESIGN SYSTEM: Acme Bold' in text
+    assert 'ui-monospace' in text
+    assert '9999px' in text            # radius full
+    assert 'spacious' in text
+    assert 'Neutral palette' in text and '#0a0a0a' in text
+    assert 'Editorial, generous margins.' in text
+
+
+def test_save_from_project(ds, monkeypatch, tmp_path):
+    class FakeState:
+        projects = {
+            'p1': {
+                'id': 'p1', 'name': 'Dashboard', 'path': str(tmp_path),
+                'settings': {
+                    'component_lib': 'mui', 'theme_mode': 'light',
+                    'brand_colors': {'primary': '#123456', 'secondary': '#234567', 'accent': '#345678'},
+                },
+            }
+        }
+    # effective_project_settings reads the cached 'settings' when present
+    monkeypatch.setattr(ds, 'effective_project_settings', lambda p: p['settings'])
+    system = ds.design_system_from_project('p1', {'name': 'Dashboard System'}, FakeState())
+    assert system['component_lib'] == 'mui'
+    assert system['theme_mode'] == 'light'
+    assert system['brand_colors']['primary'] == '#123456'
+
+
+def test_save_from_project_without_colors_raises(ds, monkeypatch):
+    class FakeState:
+        projects = {'p1': {'id': 'p1', 'name': 'X', 'settings': {'component_lib': 'mui', 'theme_mode': 'dark', 'brand_colors': None}}}
+    monkeypatch.setattr(ds, 'effective_project_settings', lambda p: p['settings'])
+    with pytest.raises(ds.SettingsValidationError):
+        ds.design_system_from_project('p1', {}, FakeState())
+
+
+def test_options_shape(ds):
+    opts = ds.design_system_options()
+    assert {'fonts', 'radius_levels', 'density_levels'} <= set(opts)
+    assert any(f['id'] == 'system' for f in opts['fonts'])

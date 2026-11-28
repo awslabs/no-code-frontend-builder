@@ -1,0 +1,235 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for the data/*.json mock data editor backend."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+import mock_data_service as mds
+import project_files
+from errors import ApiError
+from state import AppState
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    root = tmp_path / 'proj'
+    (root / 'src').mkdir(parents=True)
+    (root / 'src' / 'App.tsx').write_text('app')
+    (root / 'data' / 'nested').mkdir(parents=True)
+    (root / 'data' / 'customers.json').write_text(json.dumps([
+        {'id': 1, 'name': 'Acme', 'active': True},
+        {'id': 2, 'name': 'Globex', 'active': False},
+    ]))
+    (root / 'data' / 'settings.json').write_text(json.dumps({'theme': 'dark', 'limits': {'max': 5}}))
+    (root / 'data' / 'nested' / 'orders.json').write_text(json.dumps([{'id': 1, 'lines': [{'sku': 'A'}]}]))
+    (root / 'data' / 'broken.json').write_text('{not json')
+    (root / 'data' / 'notes.txt').write_text('ignored')
+    # resolve_project_path() reads PROJECTS_DIR from project_files.
+    monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
+    return root
+
+
+def _state(root: Path) -> AppState:
+    s = AppState()
+    s.set_project('proj', {'id': 'proj', 'path': str(root)})
+    return s
+
+
+def _tuple_form(fn):
+    """A raised ApiError comes back as the ({'error': ...}, status) tuple it replaced."""
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ApiError as exc:
+            return exc.to_response()
+    return call
+
+
+_get = _tuple_form(mds.get_mock_data_file)
+_put = _tuple_form(mds.put_mock_data_file)
+_find = _tuple_form(mds.find_mock_data_text)
+
+
+def test_infer_shape():
+    assert mds.infer_shape([{'a': 1, 'b': 'x', 'c': None}]) == 'table'
+    assert mds.infer_shape([{'a': {'nested': 1}}]) == 'records'
+    assert mds.infer_shape([1, 2, 3]) == 'records'
+    assert mds.infer_shape([]) == 'records'
+    assert mds.infer_shape({'k': 'v'}) == 'object'
+
+
+def test_list_finds_only_json_under_data_with_shapes(project):
+    result = mds.list_mock_data('proj', _state(project))
+    by_path = {f['path']: f for f in result['files']}
+    assert set(by_path) == {'customers.json', 'settings.json', 'nested/orders.json', 'broken.json'}
+    assert by_path['customers.json']['shape'] == 'table' and by_path['customers.json']['rows'] == 2
+    assert by_path['settings.json']['shape'] == 'object'
+    assert by_path['nested/orders.json']['shape'] == 'records'
+    assert by_path['broken.json']['shape'] == 'invalid' and by_path['broken.json']['editable'] is False
+
+
+def test_list_without_data_dir_is_empty(project):
+    import shutil
+    shutil.rmtree(project / 'data')
+    assert mds.list_mock_data('proj', _state(project))['files'] == []
+
+
+def test_get_returns_parsed_data(project):
+    result = mds.get_mock_data_file('proj', 'customers.json', _state(project))
+    assert result['shape'] == 'table' and result['data'][1]['name'] == 'Globex'
+    assert _get('proj', 'missing.json', _state(project)) == ({'error': 'Data file not found'}, 404)
+    assert _get('proj', 'broken.json', _state(project))[1] == 422
+
+
+@pytest.mark.parametrize('bad', ['../src/App.tsx.json', '../../etc/passwd', 'customers.txt', '', 'x\x00.json', '/abs.json/../../../src/App.tsx.json'])
+def test_rejects_unsafe_or_non_json_paths(project, bad):
+    state = _state(project)
+    get = _get('proj', bad, state)
+    put = _put('proj', bad, {'data': []}, state)
+    assert get == ({'error': 'Invalid data file path'}, 400)
+    assert put == ({'error': 'Invalid data file path'}, 400)
+    assert (project / 'src' / 'App.tsx').read_text() == 'app'
+
+
+def test_put_round_trips_and_cuts_data_version(project):
+    state = _state(project)
+    new_rows = [{'id': 1, 'name': 'Acme Corp', 'active': True}, {'id': 3, 'name': 'Initech', 'active': True}]
+    result = mds.put_mock_data_file('proj', 'customers.json', {'data': new_rows}, state)
+    assert result['status'] == 'saved'
+    assert result['version']['kind'] == 'data'
+    assert result['version']['message'] == 'Edited data/customers.json'
+    assert result['version']['files_modified'] == ['data/customers.json']
+
+    on_disk = json.loads((project / 'data' / 'customers.json').read_text())
+    assert on_disk == new_rows
+    # Pretty-printed with trailing newline
+    assert (project / 'data' / 'customers.json').read_text().endswith('}\n]\n')
+
+    # The version copy includes data/
+    copied = project / '.history' / result['version']['timestamp'] / 'project' / 'data' / 'customers.json'
+    assert json.loads(copied.read_text()) == new_rows
+
+
+def test_put_creates_new_file_in_subdir(project):
+    result = mds.put_mock_data_file('proj', 'reports/q3.json', {'data': {'total': 10}}, _state(project))
+    assert result['status'] == 'saved'
+    assert json.loads((project / 'data' / 'reports' / 'q3.json').read_text()) == {'total': 10}
+
+
+def test_put_validates_body_and_limits(project, monkeypatch):
+    state = _state(project)
+    assert _put('proj', 'customers.json', {}, state) == ({'error': 'Request body must be {"data": ...}'}, 400)
+    assert _put('proj', 'customers.json', {'data': [{'x': object()}]}, state)[1] == 400
+    monkeypatch.setattr(mds, 'MAX_TABLE_ROWS', 3)
+    assert _put('proj', 'customers.json', {'data': [{'i': n} for n in range(4)]}, state) == ({'error': 'Data exceeds 3 rows'}, 413)
+    monkeypatch.setattr(mds, 'MAX_BYTES', 50)
+    assert _put('proj', 'customers.json', {'data': {'k': 'x' * 100}}, state) == ({'error': 'Data exceeds 0 MB'}, 413)
+    # Nothing was written by the rejected requests
+    assert json.loads((project / 'data' / 'customers.json').read_text())[0]['name'] == 'Acme'
+
+
+def test_find_text_locates_file(project):
+    res = mds.find_mock_data_text('proj', 'Globex', _state(project))
+    assert res == {'file': 'customers.json'}
+
+
+def test_find_text_normalizes_whitespace_and_misses(project):
+    assert mds.find_mock_data_text('proj', '  dark ', _state(project)) == {'file': 'settings.json'}
+    assert mds.find_mock_data_text('proj', 'Nope', _state(project)) == {'file': None}
+    assert _find('proj', '', _state(project)) == ({'error': 'text is required (max 500 chars)'}, 400)
+
+
+def test_data_directory_link_cannot_expose_or_overwrite_external_json(project):
+    import shutil
+    outside = project.parent / 'outside'
+    outside.mkdir()
+    target = outside / 'private.json'
+    target.write_text('{"value": "private"}')
+    shutil.rmtree(project / 'data')
+    (project / 'data').symlink_to(outside, target_is_directory=True)
+    state = _state(project)
+
+    assert mds.list_mock_data('proj', state)['files'] == []
+    assert _get('proj', 'private.json', state) == ({'error': 'Invalid data file path'}, 400)
+    assert _put('proj', 'private.json', {'data': {}}, state) == ({'error': 'Invalid data file path'}, 400)
+    assert mds.find_mock_data_text('proj', 'private', state) == {'file': None}
+    assert target.read_text() == '{"value": "private"}'
+
+
+@pytest.mark.parametrize('dangling', [False, True])
+def test_data_file_links_are_rejected(project, dangling):
+    outside = project.parent / 'private.json'
+    if not dangling:
+        outside.write_text('{"private": true}')
+    (project / 'data' / 'linked.json').symlink_to(outside)
+    state = _state(project)
+    assert _get('proj', 'linked.json', state) == ({'error': 'Invalid data file path'}, 400)
+    assert _put('proj', 'linked.json', {'data': {}}, state) == ({'error': 'Invalid data file path'}, 400)
+    assert 'linked.json' not in [entry['path'] for entry in mds.list_mock_data('proj', state)['files']]
+    assert outside.exists() is (not dangling)
+
+
+def test_failed_version_rolls_back_data_save(project, monkeypatch):
+    original = (project / 'data' / 'customers.json').read_bytes()
+
+    def fail_version(*args, **kwargs):
+        raise PermissionError('snapshot failed')
+
+    monkeypatch.setattr(mds, 'create_version', fail_version)
+    with pytest.raises(PermissionError):
+        mds.put_mock_data_file('proj', 'customers.json', {'data': []}, _state(project))
+    assert (project / 'data' / 'customers.json').read_bytes() == original
+    with pytest.raises(PermissionError):
+        mds.put_mock_data_file('proj', 'new.json', {'data': []}, _state(project))
+    assert not (project / 'data' / 'new.json').exists()
+
+
+def test_data_edits_accept_linked_project_root(project):
+    alias = project.parent / 'alias'
+    alias.symlink_to(project, target_is_directory=True)
+    state = _state(alias)
+    result = mds.put_mock_data_file('proj', 'settings.json', {'data': {'theme': 'light'}}, state)
+    assert result['status'] == 'saved'
+    assert mds.get_mock_data_file('proj', 'settings.json', state)['data'] == {'theme': 'light'}
+
+
+@pytest.mark.parametrize('new_file', [False, True])
+def test_failed_version_never_rolls_back_a_newer_external_edit(project, monkeypatch, new_file):
+    name = 'new.json' if new_file else 'customers.json'
+    target = project / 'data' / name
+    newer = b'{"value": "external edit"}'
+
+    def external_edit(*args, **kwargs):
+        target.write_bytes(newer)
+        raise OSError('Project changed while creating a version')
+
+    monkeypatch.setattr(mds, 'create_version', external_edit)
+    with pytest.raises(OSError):
+        mds.put_mock_data_file('proj', name, {'data': []}, _state(project))
+    assert target.read_bytes() == newer
+
+
+def test_failed_version_preserves_external_deletion(project, monkeypatch):
+    target = project / 'data' / 'customers.json'
+
+    def external_delete(*args, **kwargs):
+        target.unlink()
+        raise OSError('Project changed while creating a version')
+
+    monkeypatch.setattr(mds, 'create_version', external_delete)
+    with pytest.raises(OSError):
+        mds.put_mock_data_file('proj', 'customers.json', {'data': []}, _state(project))
+    assert not target.exists()
+
+
+def test_put_rejects_oversized_existing_file_without_overwriting(project, monkeypatch):
+    target = project / 'data' / 'customers.json'
+    before = target.read_bytes()
+    monkeypatch.setattr(mds, 'MAX_BYTES', 10)
+    result = _put('proj', 'customers.json', {'data': []}, _state(project))
+    assert result == ({'error': 'Existing data file is too large to edit'}, 413)
+    assert target.read_bytes() == before

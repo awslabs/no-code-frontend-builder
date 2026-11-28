@@ -1,0 +1,157 @@
+# Changelog
+
+## [4.0.0] - Unreleased
+
+Initial public release.
+
+### Added
+
+- Describe an app in plain language and Kiro CLI builds a frontend-only React
+  prototype with local mocked data. Freeflow, specification and discovery
+  build modes, with reflection and code validation passes.
+- Live local preview with chat-based edits; an Ask mode for read-only
+  questions; an element inspector that sends comments on the elements you
+  click and edits plain text in place; and runtime error capture with
+  one-click fix requests.
+- Linear version history: every build, edit and rewind is a numbered version
+  you can preview, diff against the current source, or rewind to.
+- Per-project Kiro CLI settings (model, effort, agent, tool-trust preset,
+  reflection) with app-level defaults, and reusable design systems applied to
+  builds and chat edits.
+- Preview tools: device frames, presentation mode, a dark/light toggle,
+  navigation and screen-flow maps, a live axe-core accessibility score, a demo
+  data editor, a read-only code view and component isolation.
+- Screenshots with annotation, capture of every page, and PowerPoint or PDF
+  deck export.
+- Project create, open, rename, duplicate, import and delete; architecture
+  documentation; a handoff bundle (`HANDOFF.md`, a Kiro steering file and a
+  chat transcript); ZIP export; and Open in Kiro IDE.
+- A starter gallery of example briefs and reference images to guide a build.
+- Eight ready-made design systems, one for each starter, covering every
+  supported component library in light and dark.
+
+### Fixed
+
+- Quitting on macOS no longer mistakes the app's own backend connection for an orphaned server and terminates the app before shutdown finishes.
+- Export Screenshots now counts captures saved by PowerPoint and PDF exports.
+  Previously, the menu and export message could show fewer files than the ZIP contained.
+- Exported screen-flow diagrams keep return arrows and their labels within the image.
+- Windows packages retain npm and its dependencies from the bundled Node.js
+  runtime. The packaging tool previously omitted the runtime's top-level
+  `node_modules` directory, leaving npm's launchers without their code.
+- Installing Kiro CLI while the app is open no longer needs a relaunch:
+  **Check Again** finds the new CLI, and its message keeps "not found" apart
+  from "not signed in". The backend still uses the bundled Node.js and npm
+  ahead of other copies on `PATH`. The macOS guide now says to open a new
+  Terminal window, or update `PATH`, before `kiro-cli login` and
+  `kiro-cli whoami`.
+- An imported Create React App or Next.js project keeps its own start command
+  after a relaunch. Previously it was restarted as a Vite project and its
+  preview never came up.
+- A preview is reported ready only when the project's own dev server is
+  running and accepting connections. A build or edit whose preview does not
+  start now shows "Source saved, preview unavailable" with **Retry preview**,
+  instead of "Your app is ready". A failed or timed-out `npm install` returns
+  an error with a hint instead of a generic server error, and opening a
+  project whose dev server prints nothing no longer hangs.
+- A new project is kept once its first version is saved. If its preview then
+  cannot be launched, its build details cannot be written (shown as a
+  warning), its chat history entry cannot be written (recorded in the
+  backend log), or the build is cancelled while the preview
+  restarts, the source and version history stay and the preview offers
+  **Retry preview**. A preview started with **Retry preview** keeps running
+  if the build is closed or cancelled afterwards. Previously, a preview that
+  failed to launch, or a failed write after the first version, deleted the
+  project. A project settings file that is not valid UTF-8 is now treated
+  like one that is not valid JSON; previously it deleted a new build after
+  its first version and stopped the project list from loading.
+- A Vite preview must get the port the app chose for it. A port another
+  program already uses is reported, with a retry, instead of showing that
+  program as the preview, and a dev server that cannot be launched returns an
+  error with a hint instead of a generic server error. A preview of an
+  earlier version follows the same rule.
+- Reflection's TypeScript check runs the project's own compiler. It no longer
+  falls back to `npx`. When the compiler is missing, cannot run, or fails
+  without naming a source error, or another check crashes, reflection reports
+  "Validation incomplete" with the reason instead of "Validation passed", and
+  starts no fix pass for it.
+- When port 5050 is already in use, the app says so and leaves the other
+  program running. It no longer stops whatever listens on that port at launch
+  or quit. On quit it stops only the backend it started and the preview
+  servers that backend reported starting, instead of stopping Node.js and npm
+  processes whose command line mentions the projects folder. If the backend
+  stops unexpectedly, the app stops those preview servers at once and no
+  longer sends requests or its local API token to the port. If the app itself
+  is force-quit or crashes, on macOS the backend stops the preview servers it
+  started before it exits.
+- The shadcn/ui components copied into the web app carry the upstream MIT
+  copyright and license, and `THIRD_PARTY_LICENSES.md` includes the full MIT
+  text. They were previously labelled as Apache-2.0 only.
+
+### Security
+
+- The project agent limits Kiro's file tools to the project directory
+  (verified with Kiro CLI 2.29 to 2.31; on 3.x see `SECURITY.md`), and a shell
+  block list refuses `rm` outside the project, `sudo`, `git push` and
+  `npm publish`. Shell commands are not limited to the project folder.
+- Ask mode, design reviews and import analysis give Kiro only its read, glob
+  and grep tools, so Kiro cannot write files or run commands in those runs.
+- The desktop renderer authenticates to the local API with a per-launch
+  credential; the local API, desktop IPC and preview windows are restricted to
+  loopback and the app.
+- A project folder can no longer widen its own Kiro tool permissions. The
+  tool-trust preset and the selected agent come from the app's own records,
+  not from the project's `ncfb/project.json`, and only an explicit choice in
+  settings widens them. Imported and duplicated projects start with **Files
+  and shell only** and no custom agent. Existing projects also use Files and
+  shell only and no custom agent until you choose again in their settings.
+- Kiro never runs without the app's project agent: if the agent cannot be
+  prepared, the run is refused instead of falling back to your own agent and
+  command-line trust. Kiro CLI versions the app cannot run safely are refused,
+  and the V2 agent engine is selected when the CLI offers it. Import analysis
+  then falls back to the app's own project detection.
+- With the experimental **All tools** preset, a project whose own MCP config
+  (`.kiro/settings/mcp.json`) is a link or not an ordinary file is refused
+  before Kiro starts. The default and read-only agents drop a base agent's
+  `useLegacyMcpJson` and `includeMcpJson` settings, so they never ask Kiro to
+  load MCP config files.
+- Settings, build metadata, design reviews and the project agent are never
+  written through a link inside a project, duplicates and copied imports skip
+  links instead of following them, and the Vite cache is removed after an
+  edit only when it is a real folder inside the project.
+- Delete, rename and duplicate are refused while a project's first build is
+  running, and a build never writes into a new project created under the same
+  name.
+- A project's tool-trust preset and agent belong to its folder, not only to
+  its name. A folder put in a project's place outside the app, or a linked
+  import whose link now points somewhere else, starts with **Files and shell
+  only** and no custom agent. So can a project restored from a backup, moved
+  to another Mac, or recreated by a sync tool; choose its preset again in its
+  settings. Saving a project's settings sends only the values you changed,
+  and saving anything other than the preset or agent leaves them as they
+  were. A preset or agent you choose applies to the folder whose settings
+  you were shown: if another folder is in the project's place by the time
+  you save, the save is refused and the dialog shows that folder's settings
+  so you can choose for it. If a first build's folder is replaced outside
+  the app, the build stops at its next step, including the next validation
+  or fix pass and each step of the final preview restart, and does not save
+  into, install or start a preview in, delete, or finish as the
+  replacement. Files Kiro wrote before that step may remain in it. A first
+  build refuses to start, before writing anything, on a file system that
+  does not report folder identities.
+- In credential-free browser development, the backend accepts only the local
+  Vite renderer's origin and the loopback API host.
+- The preview of an imported Next.js project is started with
+  `-H 127.0.0.1`, so `next dev` listens on 127.0.0.1 only. Previously it
+  listened on every network interface. A custom server that ignores `-H` is
+  not covered, and this is not a guarantee that an imported project cannot
+  listen on the network. With an `npm start` or `npm run-script` command, the
+  port and host now reach the project's script; npm previously read them as
+  its own options, so a Next.js project with only a `start` script did not
+  preview.
+- The README, `SECURITY.md` and the macOS guide state what builds and previews
+  can reach: they are not sandboxed, and Kiro's shell commands, npm, the
+  preview server and project scripts run with your account's access. The
+  import folder picker, the import dialog and these documents say to import
+  only projects you trust. The settings no longer say that Kiro's file tools
+  always stay inside the project; on Kiro CLI 3.x they may not.

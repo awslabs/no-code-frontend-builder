@@ -1,0 +1,128 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+const path = require('path');
+const fs = require('fs');
+
+/**
+ * Resolution of the bundled runtime executables (Python, Node, npm) used to
+ * launch the Flask backend and generated-project dev servers.
+ *
+ * Layout contract (kept in sync with build.sh / build-win.ps1 and the
+ * `extraResources` mapping in package.json):
+ *
+ *   - Packaged, Windows:  <resources>/python/python.exe, <resources>/node/node.exe,
+ *     <resources>/node/npm.cmd  (Windows archives unpack flat).
+ *   - Packaged, macOS:    <resources>/python/bin/python3, <resources>/node/bin/node,
+ *     <resources>/node/bin/npm  (POSIX archives keep their bin/ prefix).
+ *   - Development:        the same executable layout under desktop/python-standalone
+ *     and desktop/node-standalone if a prior packaged build left them behind,
+ *     otherwise a bare command name to be found on PATH.
+ *
+ * Packaged resolution never probes the filesystem: the installer either laid
+ * the runtime down or the app is broken, and returning the expected path keeps
+ * the failure visible at spawn time. Development resolution probes exactly one
+ * bundled candidate before falling back to PATH.
+ */
+
+// Per-runtime differences, consumed by resolveRuntimePath(). `windowsParts`
+// and `posixParts` are path segments below the runtime directory; they are the
+// same in packaged and development layouts, only the base directory differs.
+const RUNTIME_SPECS = {
+  python: {
+    packagedDir: 'python',
+    devDir: 'python-standalone',
+    windowsParts: ['python.exe'],
+    posixParts: ['bin', 'python3'],
+    windowsFallback: 'python',
+    posixFallback: 'python3',
+  },
+  node: {
+    packagedDir: 'node',
+    devDir: 'node-standalone',
+    windowsParts: ['node.exe'],
+    posixParts: ['bin', 'node'],
+    windowsFallback: 'node',
+    posixFallback: 'node',
+  },
+  npm: {
+    packagedDir: 'node',
+    devDir: 'node-standalone',
+    windowsParts: ['npm.cmd'],
+    posixParts: ['bin', 'npm'],
+    windowsFallback: 'npm',
+    posixFallback: 'npm',
+  },
+};
+
+// Default for the `packaged` option. Inside the Electron main process
+// require('electron') returns the real API and this reads app.isPackaged,
+// exactly as the inlined resolvers in main.js did. Under plain Node (tests),
+// the electron package exports a binary path string instead, so `app` is
+// undefined and this safely reports "not packaged".
+function defaultIsPackaged() {
+  try {
+    const { app } = require('electron');
+    return Boolean(app && app.isPackaged);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Shared resolver. Injection points exist so tests can exercise every
+ * platform/packaging branch without Electron or a real runtime layout; the
+ * defaults reproduce the production environment.
+ *
+ * @param {object} spec one of RUNTIME_SPECS
+ * @param {object} [options]
+ * @param {string} [options.platform] process.platform value ('win32', 'darwin', ...)
+ * @param {boolean} [options.packaged] Electron app.isPackaged
+ * @param {string} [options.resourcesRoot] process.resourcesPath when packaged
+ * @param {string} [options.devRoot] directory holding *-standalone dirs in development
+ * @param {(p: string) => boolean} [options.exists] existence probe for dev candidates
+ * @returns {string} absolute executable path, or a bare command name for PATH lookup
+ */
+function resolveRuntimePath(spec, options = {}) {
+  const {
+    platform = process.platform,
+    packaged = defaultIsPackaged(),
+    resourcesRoot = process.resourcesPath,
+    devRoot = __dirname,
+    exists = fs.existsSync,
+  } = options;
+
+  const windows = platform === 'win32';
+  const parts = windows ? spec.windowsParts : spec.posixParts;
+
+  if (packaged) {
+    return path.join(resourcesRoot, spec.packagedDir, ...parts);
+  }
+
+  const bundled = path.join(devRoot, spec.devDir, ...parts);
+  if (exists(bundled)) {
+    return bundled;
+  }
+  return windows ? spec.windowsFallback : spec.posixFallback;
+}
+
+// Get Python executable path (bundled)
+function getPythonPath(options) {
+  return resolveRuntimePath(RUNTIME_SPECS.python, options);
+}
+
+// Get Node.js executable path (bundled)
+function getNodePath(options) {
+  return resolveRuntimePath(RUNTIME_SPECS.node, options);
+}
+
+// Get npm path (bundled with node)
+function getNpmPath(options) {
+  return resolveRuntimePath(RUNTIME_SPECS.npm, options);
+}
+
+module.exports = {
+  getNodePath,
+  getNpmPath,
+  getPythonPath,
+};

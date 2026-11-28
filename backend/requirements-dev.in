@@ -1,0 +1,18 @@
+# Backend development tools: tests, lint, type checking and the dependency
+# audit. They are not packaged; the runtime closure is requirements.in.
+#
+# Compile the hash lock from the repository root with pip-tools (the command
+# is recorded in the header of requirements-dev.txt), then install it with
+#   python -m pip install --require-hashes -r backend/requirements-dev.txt
+#
+# The runtime lock constrains shared dependencies, so installing both locks
+# into one environment never moves a runtime package. Like requirements.txt,
+# this lock is resolved for Python 3.12 on macOS and Linux (CI).
+-c requirements.txt
+
+# pytest 9.0.3 fixes PYSEC-2026-1845 (predictable /tmp/pytest-of-<user>
+# directories on shared Unix machines).
+pytest==9.0.3
+ruff==0.13.3
+mypy==1.18.2
+pip-audit==2.10.1

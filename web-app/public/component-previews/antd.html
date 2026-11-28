@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ant Design Components</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #141414; color: rgba(255,255,255,0.85); padding: 24px; }
+    .header { margin-bottom: 24px; }
+    .header h1 { font-size: 24px; font-weight: 600; color: #fff; margin-bottom: 8px; }
+    .header p { color: rgba(255,255,255,0.45); font-size: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+    .card { background: #1f1f1f; border: 1px solid #303030; border-radius: 8px; padding: 20px; }
+    .card-title { font-size: 14px; font-weight: 500; color: rgba(255,255,255,0.85); margin-bottom: 16px; }
+    
+    /* Ant Design-style components */
+    .ant-button { background: #1677ff; color: #fff; border: none; padding: 8px 16px; border-radius: 6px; font-size: 14px; cursor: pointer; height: 32px; line-height: 1; }
+    .ant-button:hover { background: #4096ff; }
+    .ant-button.default { background: transparent; border: 1px solid #424242; color: rgba(255,255,255,0.85); }
+    .ant-button.default:hover { border-color: #1677ff; color: #1677ff; }
+    .ant-button.dashed { background: transparent; border: 1px dashed #424242; color: rgba(255,255,255,0.85); }
+    .ant-button.text { background: transparent; border: none; color: rgba(255,255,255,0.85); }
+    .ant-button.link { background: transparent; border: none; color: #1677ff; }
+    .ant-button.danger { background: #ff4d4f; }
+    
+    .ant-input { background: #141414; border: 1px solid #424242; border-radius: 6px; padding: 8px 12px; color: rgba(255,255,255,0.85); font-size: 14px; width: 100%; height: 32px; }
+    .ant-input:focus { outline: none; border-color: #1677ff; box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.1); }
+    .ant-input::placeholder { color: rgba(255,255,255,0.25); }
+    .ant-input-lg { height: 40px; padding: 10px 12px; font-size: 16px; }
+    
+    .ant-checkbox { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+    .ant-checkbox-inner { width: 16px; height: 16px; border: 1px solid #424242; border-radius: 4px; background: transparent; display: flex; align-items: center; justify-content: center; }
+    .ant-checkbox-inner.checked { background: #1677ff; border-color: #1677ff; color: #fff; font-size: 10px; }
+    
+    .ant-switch { width: 44px; height: 22px; background: rgba(255,255,255,0.25); border-radius: 11px; position: relative; cursor: pointer; }
+    .ant-switch::after { content: ''; position: absolute; width: 18px; height: 18px; background: #fff; border-radius: 50%; top: 2px; left: 2px; transition: 0.2s; }
+    .ant-switch.active { background: #1677ff; }
+    .ant-switch.active::after { left: 24px; }
+    
+    .ant-tag { display: inline-block; padding: 0 8px; border-radius: 4px; font-size: 12px; line-height: 22px; border: 1px solid #424242; background: transparent; }
+    .ant-tag.blue { background: rgba(22, 119, 255, 0.1); border-color: #1677ff; color: #1677ff; }
+    .ant-tag.green { background: rgba(82, 196, 26, 0.1); border-color: #52c41a; color: #52c41a; }
+    .ant-tag.red { background: rgba(255, 77, 79, 0.1); border-color: #ff4d4f; color: #ff4d4f; }
+    .ant-tag.orange { background: rgba(250, 173, 20, 0.1); border-color: #faad14; color: #faad14; }
+    
+    .ant-alert { padding: 12px 16px; border-radius: 8px; font-size: 14px; }
+    .ant-alert.info { background: rgba(22, 119, 255, 0.1); border: 1px solid #1677ff; }
+    .ant-alert.success { background: rgba(82, 196, 26, 0.1); border: 1px solid #52c41a; }
+    .ant-alert.warning { background: rgba(250, 173, 20, 0.1); border: 1px solid #faad14; }
+    .ant-alert.error { background: rgba(255, 77, 79, 0.1); border: 1px solid #ff4d4f; }
+    
+    .ant-tabs { border-bottom: 1px solid #303030; }
+    .ant-tabs-nav { display: flex; gap: 32px; }
+    .ant-tab { padding: 12px 0; color: rgba(255,255,255,0.65); cursor: pointer; font-size: 14px; position: relative; }
+    .ant-tab.active { color: #1677ff; }
+    .ant-tab.active::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; background: #1677ff; }
+    
+    .ant-avatar { width: 32px; height: 32px; border-radius: 50%; background: #1677ff; display: flex; align-items: center; justify-content: center; font-size: 14px; }
+    .ant-avatar.square { border-radius: 6px; }
+    .ant-avatar-lg { width: 40px; height: 40px; font-size: 18px; }
+    
+    .ant-progress { height: 8px; background: rgba(255,255,255,0.08); border-radius: 4px; overflow: hidden; }
+    .ant-progress-bar { height: 100%; background: #1677ff; border-radius: 4px; }
+    .ant-progress-bar.success { background: #52c41a; }
+    .ant-progress-bar.exception { background: #ff4d4f; }
+    
+    .ant-spin { width: 24px; height: 24px; border: 2px solid rgba(22, 119, 255, 0.2); border-top-color: #1677ff; border-radius: 50%; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    
+    .ant-badge { position: relative; display: inline-block; }
+    .ant-badge-count { position: absolute; top: -8px; right: -8px; min-width: 20px; height: 20px; background: #ff4d4f; border-radius: 10px; font-size: 12px; color: #fff; display: flex; align-items: center; justify-content: center; padding: 0 6px; }
+    .ant-badge-dot { position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; background: #ff4d4f; border-radius: 50%; }
+    
+    .ant-steps { display: flex; gap: 8px; }
+    .ant-step { flex: 1; display: flex; align-items: center; gap: 8px; }
+    .ant-step-icon { width: 32px; height: 32px; border-radius: 50%; background: rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: center; font-size: 14px; }
+    .ant-step-icon.active { background: #1677ff; }
+    .ant-step-icon.done { background: #52c41a; }
+    .ant-step-content { font-size: 14px; }
+    .ant-step-title { color: rgba(255,255,255,0.85); }
+    .ant-step-desc { color: rgba(255,255,255,0.45); font-size: 12px; }
+    
+    .demo-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .demo-stack { display: flex; flex-direction: column; gap: 12px; }
+
+    /* Light mode — uses official Ant Design 5 seed/map tokens */
+    body.light { background: #f5f5f5; color: rgba(0,0,0,0.88); }
+    body.light .header h1 { color: rgba(0,0,0,0.88); }
+    body.light .header p { color: rgba(0,0,0,0.45); }
+    body.light .card { background: #fff; border-color: #d9d9d9; }
+    body.light .card-title { color: rgba(0,0,0,0.88); }
+    body.light .ant-button.default { background: transparent; border-color: #d9d9d9; color: rgba(0,0,0,0.88); }
+    body.light .ant-button.dashed { background: transparent; border-color: #d9d9d9; color: rgba(0,0,0,0.88); }
+    body.light .ant-button.text { background: transparent; color: rgba(0,0,0,0.88); }
+    body.light .ant-input { background: #fff; border-color: #d9d9d9; color: rgba(0,0,0,0.88); }
+    body.light .ant-input::placeholder { color: rgba(0,0,0,0.25); }
+    body.light .ant-checkbox { color: rgba(0,0,0,0.88); }
+    body.light .ant-checkbox-inner { border-color: #d9d9d9; }
+    body.light .ant-switch { background: rgba(0,0,0,0.25); }
+    body.light .ant-tag { border-color: #d9d9d9; color: rgba(0,0,0,0.88); }
+    body.light .ant-alert.info { background: #e6f4ff; border-color: #91caff; }
+    body.light .ant-alert.success { background: #f6ffed; border-color: #b7eb8f; }
+    body.light .ant-alert.warning { background: #fffbe6; border-color: #ffe58f; }
+    body.light .ant-alert.error { background: #fff2f0; border-color: #ffccc7; }
+    body.light .ant-tabs { border-bottom-color: #d9d9d9; }
+    body.light .ant-tab { color: rgba(0,0,0,0.65); }
+    body.light .ant-progress { background: rgba(0,0,0,0.06); }
+    body.light .ant-spin { border-color: rgba(22, 119, 255, 0.15); border-top-color: #1677ff; }
+    body.light .ant-step-icon { background: rgba(0,0,0,0.06); color: rgba(0,0,0,0.45); }
+    body.light .ant-step-title { color: rgba(0,0,0,0.88); }
+    body.light .ant-step-desc { color: rgba(0,0,0,0.45); }
+  </style>
+  <script>
+    const theme = new URLSearchParams(window.location.search).get('theme');
+    if (theme === 'light') document.addEventListener('DOMContentLoaded', () => document.body.classList.add('light'));
+  </script>
+</head>
+<body>
+  <div class="header">
+    <h1>🐜 Ant Design</h1>
+    <p>Enterprise-class UI design language and React UI library</p>
+  </div>
+  
+  <div class="grid">
+    <div class="card">
+      <div class="card-title">Buttons</div>
+      <div class="demo-stack">
+        <div class="demo-row">
+          <button class="ant-button">Primary</button>
+          <button class="ant-button default">Default</button>
+          <button class="ant-button dashed">Dashed</button>
+        </div>
+        <div class="demo-row">
+          <button class="ant-button text">Text</button>
+          <button class="ant-button link">Link</button>
+          <button class="ant-button danger">Danger</button>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Input</div>
+      <div class="demo-stack">
+        <input class="ant-input" placeholder="Basic usage" />
+        <input class="ant-input ant-input-lg" placeholder="Large size" />
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Checkbox & Switch</div>
+      <div class="demo-stack">
+        <label class="ant-checkbox">
+          <div class="ant-checkbox-inner checked">✓</div>
+          Checked
+        </label>
+        <label class="ant-checkbox">
+          <div class="ant-checkbox-inner"></div>
+          Unchecked
+        </label>
+        <div class="demo-row">
+          <div class="ant-switch"></div>
+          <div class="ant-switch active"></div>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Tags</div>
+      <div class="demo-row">
+        <span class="ant-tag">Default</span>
+        <span class="ant-tag blue">Blue</span>
+        <span class="ant-tag green">Green</span>
+        <span class="ant-tag red">Red</span>
+        <span class="ant-tag orange">Orange</span>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Alerts</div>
+      <div class="demo-stack">
+        <div class="ant-alert info">Info message</div>
+        <div class="ant-alert success">Success message</div>
+        <div class="ant-alert warning">Warning message</div>
+        <div class="ant-alert error">Error message</div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Tabs</div>
+      <div class="ant-tabs">
+        <div class="ant-tabs-nav">
+          <div class="ant-tab active">Tab 1</div>
+          <div class="ant-tab">Tab 2</div>
+          <div class="ant-tab">Tab 3</div>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Avatar & Badge</div>
+      <div class="demo-row">
+        <div class="ant-badge">
+          <div class="ant-avatar ant-avatar-lg">U</div>
+          <span class="ant-badge-count">5</span>
+        </div>
+        <div class="ant-badge">
+          <div class="ant-avatar ant-avatar-lg square">A</div>
+          <span class="ant-badge-dot"></span>
+        </div>
+        <div class="ant-avatar ant-avatar-lg" style="background: #52c41a;">K</div>
+      </div>
+    </div>
+    
+    <div class="card">
+      <div class="card-title">Progress</div>
+      <div class="demo-stack">
+        <div class="ant-progress"><div class="ant-progress-bar" style="width: 70%"></div></div>
+        <div class="ant-progress"><div class="ant-progress-bar success" style="width: 100%"></div></div>
+        <div class="ant-progress"><div class="ant-progress-bar exception" style="width: 50%"></div></div>
+        <div class="demo-row">
+          <div class="ant-spin"></div>
+          <span style="color: rgba(255,255,255,0.45);">Loading...</span>
+        </div>
+      </div>
+    </div>
+    
+    <div class="card" style="grid-column: span 2;">
+      <div class="card-title">Steps</div>
+      <div class="ant-steps">
+        <div class="ant-step">
+          <div class="ant-step-icon done">✓</div>
+          <div class="ant-step-content">
+            <div class="ant-step-title">Finished</div>
+            <div class="ant-step-desc">This is a description</div>
+          </div>
+        </div>
+        <div class="ant-step">
+          <div class="ant-step-icon active">2</div>
+          <div class="ant-step-content">
+            <div class="ant-step-title">In Progress</div>
+            <div class="ant-step-desc">This is a description</div>
+          </div>
+        </div>
+        <div class="ant-step">
+          <div class="ant-step-icon">3</div>
+          <div class="ant-step-content">
+            <div class="ant-step-title">Waiting</div>
+            <div class="ant-step-desc">This is a description</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

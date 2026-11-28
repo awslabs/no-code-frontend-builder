@@ -1,0 +1,1095 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Opening and restarting a project's preview.
+
+The real-process tests run a stub ``npm`` (a Python script standing in for
+npm and Vite) from a temp directory, against a disposable projects dir:
+nothing here runs real npm, touches the network, or uses real projects.
+
+- A failed or timed-out install becomes a typed API error, not a dead
+  preview or an HTML 500.
+- A URL is advertised only when this launch's child is alive and a
+  listener in its own process group serves the port (by lsof); another
+  program's listener, even one that appears after the pre-spawn check, is
+  never advertised, a stale port held by someone else is never reused,
+  and Vite launches pass ``--strictPort`` so a Vite child cannot be alive
+  on the next port while someone else answers on the advertised one.
+- A dev server that cannot even be spawned is the same typed error.
+- Failed launches, including configured imports, are cleaned up.
+- A quiet or slow dev server cannot hold the request or the project lock
+  past the readiness deadline (no blocking reads from its pipes).
+- The restart after an edit removes only an unlinked Vite cache inside the
+  project, warns on an install failure, and reports ``preview_unavailable``
+  instead of a ready preview when the server does not come back.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import process_manager
+from process_manager import PreviewStartError
+from state import AppState
+
+posix_only = pytest.mark.skipif(sys.platform == 'win32', reason='POSIX stub executable')
+
+STUB = r'''#!{python}
+import json, os, socket, sys, time
+control = json.load(open({control!r}, encoding='utf-8'))
+with open({pids!r}, 'a', encoding='utf-8') as f:
+    f.write(f"{{os.getpid()}}\n")
+args = sys.argv[1:]
+if args[:1] == ['install']:
+    time.sleep(control.get('install_sleep', 0))
+    sys.stderr.write(control.get('install_stderr', ''))
+    code = control.get('install_exit', 0)
+    if code == 0:
+        os.makedirs(os.path.join('node_modules', '.bin'), exist_ok=True)
+        open(os.path.join('node_modules', '.bin', 'vite'), 'w').close()
+    sys.exit(code)
+if args[:2] == ['run', 'dev']:
+    mode = control.get('dev_mode', 'listen')
+    if mode == 'exit':
+        sys.exit(1)
+    if mode == 'fork':
+        # npm -> vite: the listener is a child in the launched process group.
+        server = os.fork()
+        if server:
+            os.waitpid(server, 0)
+            sys.exit(0)
+        with open({pids!r}, 'a', encoding='utf-8') as f:
+            f.write(f"{{os.getpid()}}\n")
+    port = int(args[args.index('--port') + 1])
+    time.sleep(control.get('dev_delay', 0))
+    if mode == 'quiet':
+        time.sleep(120)  # alive, silent, never listening
+        sys.exit(0)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(('127.0.0.1', port))
+    except OSError:
+        # What Vite 7 does on a taken port: exit with --strictPort, otherwise
+        # say "trying another one" and serve the next port.
+        if '--strictPort' in args:
+            sys.stderr.write(f"Error: Port {{port}} is already in use\n")
+            sys.exit(1)
+        s.bind(('127.0.0.1', port + 1))
+    s.listen(8)
+    while True:
+        conn, _ = s.accept()
+        conn.close()
+sys.exit(3)
+'''
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    projects = tmp_path / 'projects'
+    projects.mkdir()
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    control = tools / 'control.json'
+    pids = tools / 'pids.txt'
+    npm = tools / 'npm'
+    npm.write_text(STUB.format(python=sys.executable, control=str(control), pids=str(pids)),
+                   encoding='utf-8')
+    npm.chmod(0o755)
+
+    def set_control(**values):
+        control.write_text(json.dumps(values), encoding='utf-8')
+
+    set_control()
+    monkeypatch.setattr(process_manager, 'PROJECTS_DIR', projects)
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: str(npm))
+    monkeypatch.setattr(process_manager, 'PREVIEW_READY_TIMEOUT_S', 5.0)
+    # Keep the start path free of unrelated side effects.
+    monkeypatch.setattr('preview_plugins.sync_preview_plugins', lambda p: None)
+    monkeypatch.setattr('snapshot_service.ensure_baseline_version', lambda p: None)
+    monkeypatch.setattr('settings_service.effective_project_settings', lambda p: {})
+
+    def make_project(name: str, installed: bool = True) -> Path:
+        root = projects / name
+        (root / 'src').mkdir(parents=True)
+        (root / 'package.json').write_text('{"scripts": {"dev": "vite"}}', encoding='utf-8')
+        if installed:
+            (root / 'node_modules' / '.bin').mkdir(parents=True)
+            (root / 'node_modules' / '.bin' / 'vite').write_text('', encoding='utf-8')
+        return root
+
+    state = AppState()
+    yield SimpleNamespace(projects=projects, control=set_control, make_project=make_project,
+                          state=state, pids=pids, npm=npm)
+
+    # Kill every process the stub started, even if a test failed mid-way.
+    for project in list(state.list_projects().values()):
+        if project.get('dev_process') is not None:
+            process_manager.kill_process_tree(project['dev_process'])
+    if pids.exists():
+        for line in pids.read_text(encoding='utf-8').split():
+            for kill in (lambda p: os.killpg(p, signal.SIGKILL), lambda p: os.kill(p, signal.SIGKILL)):
+                try:
+                    kill(int(line))
+                except OSError:
+                    pass
+
+
+def _start(env, project_id='p'):
+    return process_manager.start_project_dev_server_v2(project_id, env.state)
+
+
+def _lock_is_free(state, project_id='p') -> bool:
+    lock = state.project_lock(project_id)
+    if not lock.acquire(timeout=1):
+        return False
+    lock.release()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# m4: no blocking reads; the request and the lock finish by the deadline
+# ---------------------------------------------------------------------------
+
+@posix_only
+def test_quiet_startup_releases_request_and_lock_by_the_deadline(env, monkeypatch):
+    monkeypatch.setattr(process_manager, 'PREVIEW_READY_TIMEOUT_S', 1.0)
+    env.make_project('p')
+    env.control(dev_mode='quiet')
+    outcome: dict = {}
+
+    def call():
+        try:
+            outcome['result'] = _start(env)
+        except PreviewStartError as exc:
+            outcome['error'] = exc
+
+    started = time.monotonic()
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive(), 'start request is still blocked on the quiet dev server'
+    assert time.monotonic() - started < 10
+    assert _lock_is_free(env.state)
+    assert outcome['error'].kind == 'PreviewNotReady'
+    project = env.state.get_project('p')
+    assert project['port'] is None and project['dev_process'] is None
+
+
+@posix_only
+def test_slow_startup_is_waited_for_and_then_advertised(env):
+    env.make_project('p')
+    env.control(dev_mode='listen', dev_delay=1.5)
+    started = time.monotonic()
+    result = _start(env)
+    assert time.monotonic() - started < process_manager.PREVIEW_READY_TIMEOUT_S + 2
+    assert _lock_is_free(env.state)
+    project = env.state.get_project('p')
+    assert result['url'] == f"http://localhost:{result['port']}"
+    assert project['port'] == result['port']
+    assert project['dev_process'].poll() is None
+    assert process_manager._port_accepts(result['port'])
+
+
+def test_dev_server_output_is_never_piped(tmp_path, monkeypatch):
+    project = tmp_path / 'p'
+    (project / 'node_modules' / '.bin').mkdir(parents=True)
+    (project / 'node_modules' / '.bin' / 'vite').write_text('', encoding='utf-8')
+    spawned = []
+
+    class Alive:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    def popen(argv, **kwargs):
+        spawned.append(kwargs)
+        return Alive()
+
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: 'child')
+    process_manager.start_frontend_project('p', project, {'id': 'p', 'dev_process': None}, AppState())
+    (kwargs,) = spawned
+    assert kwargs['stdout'] is subprocess.DEVNULL and kwargs['stderr'] is subprocess.DEVNULL
+
+
+# ---------------------------------------------------------------------------
+# m5: install failure / timeout, stale port, cleanup, retry
+# ---------------------------------------------------------------------------
+
+@posix_only
+def test_install_failure_is_a_typed_api_error(env, flask_app, monkeypatch):
+    import app as app_module
+    monkeypatch.setattr(app_module, 'app_state', env.state)
+    env.make_project('p', installed=False)
+    env.control(install_exit=1, install_stderr='npm ERR! code ENOTFOUND\nnpm ERR! network unreachable\n')
+
+    with flask_app.test_client() as client:
+        response = client.post('/api/projects/p/start')
+
+    assert response.status_code == 500
+    assert response.is_json
+    body = response.get_json()
+    assert body['type'] == 'InstallFailed'
+    assert 'exit code 1' in body['error'] and 'network unreachable' in body['error']
+    assert 'network' in body['hint']
+    project = env.state.get_project('p')
+    assert project['port'] is None and project['dev_process'] is None
+    assert _lock_is_free(env.state)
+
+
+@posix_only
+def test_install_timeout_is_a_typed_error_and_starts_nothing(env, monkeypatch):
+    monkeypatch.setattr(process_manager, 'START_INSTALL_TIMEOUT_S', 0.5)
+    env.make_project('p', installed=False)
+    env.control(install_sleep=10)
+
+    with pytest.raises(PreviewStartError) as caught:
+        _start(env)
+
+    assert caught.value.kind == 'InstallTimeout'
+    body, status = caught.value.to_response()
+    assert status == 500 and body['type'] == 'InstallTimeout' and body['hint']
+    assert len(env.pids.read_text(encoding='utf-8').split()) == 1  # the install only, no dev server
+    assert env.state.get_project('p')['port'] is None
+
+
+@posix_only
+def test_failed_launch_is_cleaned_up_and_never_advertised(env):
+    env.make_project('p')
+    env.control(dev_mode='exit')
+
+    with pytest.raises(PreviewStartError) as caught:
+        _start(env)
+
+    assert caught.value.kind == 'PreviewExited'
+    project = env.state.get_project('p')
+    assert project['port'] is None and project['dev_process'] is None
+
+
+@posix_only
+def test_successful_retry_after_an_install_failure(env):
+    env.make_project('p', installed=False)
+    env.control(install_exit=1, install_stderr='npm ERR! offline\n')
+    with pytest.raises(PreviewStartError):
+        _start(env)
+
+    env.control(install_exit=0)
+    result = _start(env)
+
+    project = env.state.get_project('p')
+    assert project['port'] == result['port']
+    assert project['dev_process'].poll() is None
+    assert process_manager._port_accepts(result['port'])
+
+
+@posix_only
+@pytest.mark.parametrize('stale_child', ['none', 'exited'])
+def test_stale_port_held_by_an_unrelated_listener_is_never_reused(env, stale_child):
+    env.make_project('p')
+    unrelated = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    unrelated.bind(('127.0.0.1', 0))
+    unrelated.listen(8)
+    stale_port = unrelated.getsockname()[1]
+    try:
+        dead = None
+        if stale_child == 'exited':
+            dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+            dead.wait(timeout=10)
+        env.state.set_project('p', {'id': 'p', 'path': str(env.projects / 'p'), 'status': 'built',
+                                    'port': stale_port, 'dev_process': dead})
+
+        result = _start(env)
+
+        assert result['port'] != stale_port
+        assert env.state.get_project('p')['dev_process'].poll() is None
+        # The unrelated listener was neither reused nor disturbed.
+        with socket.create_connection(('127.0.0.1', stale_port), timeout=1):
+            pass
+    finally:
+        unrelated.close()
+
+
+@posix_only
+def test_live_own_server_is_reused(env):
+    env.make_project('p')
+    first = _start(env)
+    second = _start(env)
+    assert second['port'] == first['port']
+    assert len(env.pids.read_text(encoding='utf-8').split()) == 1
+
+
+def _config(**overrides) -> dict:
+    cfg = {
+        'type': 'vite', 'framework': 'react', 'language': 'typescript',
+        'dev_command': 'npm run dev', 'dev_cwd': '.', 'port_arg': 'cli:--port',
+        'default_port': 5173, 'main_files': ['src/App.tsx'],
+        'install_commands': [{'cmd': 'npm install', 'cwd': '.'}],
+        'description': 'An imported app', 'notes': None,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _register_import(env, project_id='imp'):
+    env.state.set_project(project_id, {'id': project_id, 'path': str(env.projects / project_id),
+                                       'status': 'built', 'port': None, 'dev_process': None,
+                                       'config': _config()})
+
+
+@posix_only
+def test_configured_import_install_failure_is_typed_and_starts_nothing(env):
+    env.make_project('imp', installed=False)
+    _register_import(env)
+    env.control(install_exit=1, install_stderr='npm ERR! 404\n')
+
+    with pytest.raises(PreviewStartError) as caught:
+        _start(env, 'imp')
+
+    assert caught.value.kind == 'InstallFailed'
+    assert len(env.pids.read_text(encoding='utf-8').split()) == 1
+    assert env.state.get_project('imp')['port'] is None
+
+
+@posix_only
+def test_configured_import_failed_launch_is_cleaned_up(env):
+    env.make_project('imp')
+    _register_import(env)
+    env.control(dev_mode='exit')
+
+    with pytest.raises(PreviewStartError) as caught:
+        _start(env, 'imp')
+
+    assert caught.value.kind == 'PreviewExited'
+    project = env.state.get_project('imp')
+    assert project['port'] is None and project['dev_process'] is None
+    assert _lock_is_free(env.state, 'imp')
+
+
+@posix_only
+def test_configured_import_starts_when_ready(env):
+    env.make_project('imp')
+    _register_import(env)
+    result = _start(env, 'imp')
+    project = env.state.get_project('imp')
+    assert project['port'] == result['port'] and project['dev_process'].poll() is None
+    assert result['type'] == 'vite'
+
+
+# ---------------------------------------------------------------------------
+# m5: the requested port is enforced for Vite; a failed spawn is typed
+# ---------------------------------------------------------------------------
+
+def _foreign_listener() -> socket.socket:
+    """Another program's loopback listener, on a port the OS picked."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(8)
+    return listener
+
+
+class _ViteLike:
+    """A Vite child on a port someone else already holds: alive on the next
+    port without --strictPort, exited with code 1 with it."""
+
+    pid = 4242
+
+    def __init__(self, argv):
+        self.argv = list(argv)
+        self.code = 1 if '--strictPort' in self.argv else None
+
+    def poll(self):
+        return self.code
+
+
+@pytest.mark.parametrize('launch', ['generated', 'configured'])
+def test_vite_on_a_taken_port_is_never_advertised(tmp_path, monkeypatch, launch):
+    """The TCP probe accepts (someone else's listener on the requested port)
+    and the child is a live Vite that moved on: no URL may be returned."""
+    (tmp_path / 'node_modules' / '.bin').mkdir(parents=True)
+    (tmp_path / 'node_modules' / '.bin' / 'vite').write_text('', encoding='utf-8')
+    spawned: list = []
+
+    def popen(argv, **kwargs):
+        spawned.append(_ViteLike(argv))
+        return spawned[-1]
+
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    project = {'id': 'p', 'dev_process': None, 'port': None}
+
+    with pytest.raises(PreviewStartError) as caught:
+        if launch == 'generated':
+            process_manager.start_frontend_project('p', tmp_path, project, AppState())
+        else:
+            process_manager.start_with_config('p', tmp_path, _config(install_commands=[]), project,
+                                              AppState())
+
+    assert caught.value.kind == 'PreviewExited'
+    assert project['port'] is None and project['dev_process'] is None
+    (child,) = spawned
+    assert '--strictPort' in child.argv
+
+
+def test_every_app_vite_launch_requires_its_port(tmp_path, monkeypatch):
+    """--strictPort on the build's first server, the generated-project start,
+    the restart and configured Vite imports; never on CRA or Next, whose
+    CLIs do not take it."""
+    import kiro_integration
+    (tmp_path / 'node_modules' / '.bin').mkdir(parents=True)
+    (tmp_path / 'node_modules' / '.bin' / 'vite').write_text('', encoding='utf-8')
+    argvs: list = []
+
+    class Alive:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+    def popen(argv, **kwargs):
+        argvs.append(list(argv))
+        return Alive()
+
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager.shutil, 'which', lambda name: f'/fake/{name}')
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 0, stdout='', stderr=''))
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: 'child')
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None, raising=False)
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: None)
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+
+    kiro_integration._start_dev_server(kiro_integration._BuildRun(), tmp_path, '/fake/npm')
+    process_manager.start_frontend_project('p', tmp_path, {'id': 'p', 'dev_process': None}, AppState())
+    list(process_manager.restart_dev_server_after_change(
+        {'id': 'p', 'port': 5999, 'dev_process': Alive()}, tmp_path, 'TEST'))
+    process_manager.start_with_config('p', tmp_path, _config(install_commands=[]),
+                                      {'id': 'p', 'dev_process': None}, AppState())
+    vite = argvs[:]
+    process_manager.start_with_config(
+        'p', tmp_path, _config(type='cra', dev_command='npm start', port_arg='env:PORT', install_commands=[]),
+        {'id': 'p', 'dev_process': None}, AppState())
+    process_manager.start_with_config(
+        'p', tmp_path, _config(type='nextjs', port_arg='cli:-p', install_commands=[]),
+        {'id': 'p', 'dev_process': None}, AppState())
+
+    assert len(vite) == 4
+    for argv in vite:
+        assert '--strictPort' in argv, argv
+        assert argv[argv.index('--port') + 1].isdigit() and argv[-2:] == ['--host', '127.0.0.1']
+    for argv in argvs[4:]:
+        assert '--strictPort' not in argv, argv
+
+
+@posix_only
+def test_restart_onto_a_port_taken_by_another_program_reports_unavailable(env):
+    """Real processes: after an edit the old server is gone and another
+    program holds its port. The answer on that port is not this preview's,
+    so the restart reports the preview unavailable and starts nothing."""
+    root = env.make_project('p')
+    foreign = _foreign_listener()
+    taken = foreign.getsockname()[1]
+    project: dict = {}
+    try:
+        old = subprocess.Popen([sys.executable, '-c', 'pass'])
+        old.wait(timeout=10)
+        project.update({'id': 'p', 'port': taken, 'dev_process': old})
+        chunks = list(process_manager.restart_dev_server_after_change(project, root, 'TEST'))
+        events = [json.loads(c[len('data: '):]) for c in chunks]
+
+        assert [e['status'] for e in events] == ['restarting', 'preview_unavailable'], events
+        assert f'already using port {taken}' in events[-1]['message']
+        assert project['port'] is None and project['dev_process'] is None
+        assert len(env.pids.read_text(encoding='utf-8').split()) == 1  # the install only
+        with socket.create_connection(('127.0.0.1', taken), timeout=1):
+            pass  # the other program's listener is untouched
+    finally:
+        foreign.close()
+        spawned = project.get('dev_process')
+        if spawned is not None and spawned is not old:
+            process_manager.kill_process_tree(spawned)
+
+
+@posix_only
+def test_start_on_a_port_taken_meanwhile_is_typed_and_a_retry_succeeds(env, monkeypatch):
+    """Real processes: the chosen port is taken before the server binds it.
+    The start fails with a typed error and no URL; the next start succeeds."""
+    env.make_project('p')
+    foreign = _foreign_listener()
+    taken = foreign.getsockname()[1]
+    ports = iter([taken])
+    real_free_port = process_manager._find_free_port
+    monkeypatch.setattr(process_manager, '_find_free_port', lambda: next(ports, None) or real_free_port())
+    try:
+        with pytest.raises(PreviewStartError) as caught:
+            _start(env)
+        assert caught.value.kind == 'PortInUse'
+        body, status = caught.value.to_response()
+        assert status == 500 and body['type'] == 'PortInUse' and 'free port' in body['hint']
+        project = env.state.get_project('p')
+        assert project['port'] is None and project['dev_process'] is None
+        assert not env.pids.exists() or env.pids.read_text(encoding='utf-8').split() == []
+
+        result = _start(env)
+        retried = env.state.get_project('p')
+        assert retried is not None and result['port'] != taken
+        assert retried['dev_process'].poll() is None and process_manager._port_accepts(result['port'])
+    finally:
+        foreign.close()
+
+
+@posix_only
+@pytest.mark.parametrize('kind', ['generated', 'configured'])
+def test_spawn_failure_is_typed_json_and_a_retry_succeeds(env, flask_app, monkeypatch, kind):
+    """A dev server that cannot be spawned (here: npm not executable) gets
+    the typed JSON error, not an HTML 500, leaves nothing running, and the
+    next start works once the launcher is fixed."""
+    import app as app_module
+    monkeypatch.setattr(app_module, 'app_state', env.state)
+    # Render errors the way the packaged app does instead of re-raising.
+    monkeypatch.setitem(flask_app.config, 'PROPAGATE_EXCEPTIONS', False)
+    project_id = 'imp' if kind == 'configured' else 'p'
+    env.make_project(project_id)
+    if kind == 'configured':
+        _register_import(env, project_id)
+    env.npm.chmod(0o644)
+
+    with flask_app.test_client() as client:
+        response = client.post(f'/api/projects/{project_id}/start')
+        assert response.status_code == 500
+        assert response.is_json, response.get_data(as_text=True)[:200]
+        body = response.get_json()
+        assert body['type'] == 'PreviewLaunchFailed'
+        assert 'could not be started' in body['error'] and body['hint'] == 'Retry the preview.'
+        project = env.state.get_project(project_id)
+        assert project['port'] is None and project['dev_process'] is None
+        assert _lock_is_free(env.state, project_id)
+
+        env.npm.chmod(0o755)
+        retry = client.post(f'/api/projects/{project_id}/start')
+
+    assert retry.status_code == 200, retry.get_data(as_text=True)[:200]
+    retried = env.state.get_project(project_id)
+    assert retried is not None and retried['port'] == retry.get_json()['port']
+    assert retried['dev_process'].poll() is None
+
+
+# ---------------------------------------------------------------------------
+# m5: only this launch's process group may answer for the preview
+# ---------------------------------------------------------------------------
+#
+# Real processes. Another program (this test process) starts listening on a
+# dev server's port after every pre-spawn check, while the stub server is
+# still asleep; the stub then tries to bind, gets EADDRINUSE and exits, as
+# Vite does with --strictPort. An alive child plus a port that accepts is
+# not proof: no URL may name that port.
+
+_LSOF_PATHS = ('/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof')
+_LSOF = next((p for p in _LSOF_PATHS if os.access(p, os.X_OK)), '')
+needs_lsof = pytest.mark.skipif(not _LSOF, reason='no lsof to attribute a listener independently')
+
+
+def _listening_groups(port: int) -> set[int]:
+    """Process groups with a TCP listener on ``port``, by lsof, independent of the code under test."""
+    out = subprocess.run([_LSOF, '-nP', '-w', f'-iTCP:{port}', '-sTCP:LISTEN', '-Fpg'],
+                         capture_output=True, text=True, encoding='utf-8', timeout=10).stdout
+    return {int(line[1:]) for line in out.splitlines() if line.startswith('g')}
+
+
+def _ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(('::1', 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.fixture
+def foreign_on_spawn(monkeypatch):
+    """Right after the next dev server is spawned, bind another program's
+    listener on its ``--port``: after the pre-spawn check, before the stub
+    (asleep for ``dev_delay``) tries to bind."""
+    real_popen = subprocess.Popen
+    hook = SimpleNamespace(armed=1, host='127.0.0.1', sockets=[], ports=[])
+
+    def popen(argv, *args, **kwargs):
+        child = real_popen(argv, *args, **kwargs)
+        argv = [str(a) for a in argv]
+        if hook.armed and argv[1:3] == ['run', 'dev'] and '--port' in argv:
+            hook.armed -= 1
+            port = int(argv[argv.index('--port') + 1])
+            family = socket.AF_INET6 if ':' in hook.host else socket.AF_INET
+            listener = socket.socket(family, socket.SOCK_STREAM)
+            listener.bind((hook.host, port))
+            listener.listen(8)
+            hook.sockets.append(listener)
+            hook.ports.append(port)
+        return child
+
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    yield hook
+    for listener in hook.sockets:
+        listener.close()
+
+
+def _foreign_host(host: str) -> str:
+    if ':' in host and not _ipv6_loopback():
+        pytest.skip('no IPv6 loopback')
+    return host
+
+
+def _stub_pids_alive(env) -> list[int]:
+    alive = []
+    for line in (env.pids.read_text(encoding='utf-8').split() if env.pids.exists() else []):
+        try:
+            os.kill(int(line), 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        alive.append(int(line))
+    return alive
+
+
+@posix_only
+@needs_lsof
+@pytest.mark.parametrize('foreign', ['127.0.0.1', '::1'])
+@pytest.mark.parametrize('launch', ['generated', 'configured'])
+def test_a_listener_that_appears_after_the_precheck_is_never_advertised(env, foreign_on_spawn, launch, foreign):
+    """The start endpoint (a generated project, a configured import): a
+    listener of another program on the chosen port, on either loopback
+    address that ``localhost`` can name, is a typed error and no URL. The
+    other program is left alone, and the next start works."""
+    foreign_on_spawn.host = _foreign_host(foreign)
+    project_id = 'imp' if launch == 'configured' else 'p'
+    env.make_project(project_id)
+    if launch == 'configured':
+        _register_import(env, project_id)
+    env.control(dev_delay=1.0)
+
+    try:
+        result = _start(env, project_id)
+    except PreviewStartError as exc:
+        error = exc
+    else:
+        pytest.fail(f"advertised {result['url']} while another program listens on "
+                    f"{foreign}:{foreign_on_spawn.ports}")
+
+    (taken,) = foreign_on_spawn.ports
+    # PortInUse when lsof names the other program; PreviewExited if lsof
+    # could not answer before the stub gave up. Either way: typed, no URL.
+    assert error.kind in ('PortInUse', 'PreviewExited'), (error.kind, error.message)
+    assert error.kind != 'PortInUse' or f'port {taken}' in error.message
+    project = env.state.get_project(project_id)
+    assert project['port'] is None and project['dev_process'] is None
+    assert _lock_is_free(env.state, project_id)
+    assert _stub_pids_alive(env) == []  # this launch's server was stopped
+    with socket.create_connection((foreign, taken), timeout=1):
+        pass  # the other program's listener is untouched
+
+    retry = _start(env, project_id)
+    served = env.state.get_project(project_id)['dev_process']
+    assert retry['port'] != taken and _listening_groups(retry['port']) == {served.pid}
+
+
+@posix_only
+@needs_lsof
+@pytest.mark.parametrize('foreign', ['127.0.0.1', '::1'])
+def test_a_restart_never_advertises_a_listener_that_appears_after_the_precheck(env, foreign_on_spawn, foreign):
+    """After a saved edit or build: the restart reports the preview
+    unavailable, clears the port, and stops only its own servers."""
+    foreign_on_spawn.host = _foreign_host(foreign)
+    root = env.make_project('p')
+    env.control(dev_delay=1.0)
+    # The server the restart replaces: this test's own process group.
+    old = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    project: dict = {'id': 'p', 'port': process_manager._find_free_port(), 'dev_process': old}
+    try:
+        chunks = list(process_manager.restart_dev_server_after_change(project, root, 'TEST'))
+        events = [json.loads(c[len('data: '):]) for c in chunks]
+
+        assert [e['status'] for e in events] == ['restarting', 'preview_unavailable'], events
+        (taken,) = foreign_on_spawn.ports
+        message = events[-1]['message']
+        assert f'port {taken}' in message or 'stopped (exit code' in message, message
+        assert project['port'] is None and project['dev_process'] is None
+        assert old.poll() is not None
+        assert _stub_pids_alive(env) == []
+        with socket.create_connection((foreign, taken), timeout=1):
+            pass
+    finally:
+        for proc in (old, project.get('dev_process')):
+            if proc is not None and proc.poll() is None:
+                process_manager.kill_process_tree(proc)
+
+
+@posix_only
+@needs_lsof
+@pytest.mark.parametrize('foreign', ['127.0.0.1', '::1'])
+def test_the_builds_first_server_never_names_a_port_another_program_answers_on(env, foreign_on_spawn, foreign):
+    """The build's first server: the port it returns (the one preview_ready
+    names) is never one another program answers on; it is served by this
+    build's own process group."""
+    import kiro_integration
+    foreign_on_spawn.host = _foreign_host(foreign)
+    root = env.make_project('p')
+    env.control(dev_delay=1.0)
+    run = kiro_integration._BuildRun()
+    try:
+        port = kiro_integration._start_dev_server(run, root, str(env.npm))
+
+        (taken,) = foreign_on_spawn.ports
+        assert port != taken, f'preview_ready would name port {taken}, where another program answers'
+        assert run.dev_process is not None and run.dev_process.poll() is None
+        assert _listening_groups(port) == {run.dev_process.pid}
+    finally:
+        if run.dev_process is not None:
+            process_manager.kill_process_tree(run.dev_process)
+
+
+@posix_only
+@needs_lsof
+def test_a_running_entry_is_not_reused_when_another_program_answers_on_its_port(env):
+    """Already running: this project's child is alive, but the answer on its
+    port comes from someone else. That port is not reused: the child is
+    stopped, the other program is left alone, and a fresh server starts."""
+    env.make_project('p')
+    foreign = _foreign_listener()
+    taken = foreign.getsockname()[1]
+    # This project's child: alive, in its own group, not listening anywhere.
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+    try:
+        env.state.set_project('p', {'id': 'p', 'path': str(env.projects / 'p'), 'status': 'built',
+                                    'port': taken, 'dev_process': child})
+
+        result = _start(env)
+
+        assert result['port'] != taken, f"reused {result['url']}, answered by another program"
+        served = env.state.get_project('p')['dev_process']
+        assert served is not child and _listening_groups(result['port']) == {served.pid}
+        assert child.poll() is not None
+        with socket.create_connection(('127.0.0.1', taken), timeout=1):
+            pass
+    finally:
+        foreign.close()
+        if child.poll() is None:
+            process_manager.kill_process_tree(child)
+
+
+@posix_only
+@needs_lsof
+def test_a_listener_in_a_child_of_the_launched_server_is_its_own(env):
+    """npm -> vite: the listener is a descendant in the launched group, not
+    the launched process itself. That is this launch's preview."""
+    env.make_project('p')
+    env.control(dev_mode='fork')
+    result = _start(env)
+    launched = env.state.get_project('p')['dev_process']
+    assert _listening_groups(result['port']) == {launched.pid}
+    listeners = subprocess.run([_LSOF, '-nP', '-w', f"-iTCP:{result['port']}", '-sTCP:LISTEN', '-Fp'],
+                               capture_output=True, text=True, encoding='utf-8', timeout=10).stdout
+    assert f'p{launched.pid}\n' not in listeners  # served by the forked child, not the launcher
+
+
+class _Leader:
+    """A launched dev server leading process group 700."""
+
+    pid = 700
+
+    def poll(self):
+        return None
+
+
+def _owner_with(monkeypatch, *, answers, lsof_out='', code=0, lsof='/usr/sbin/lsof', platform='darwin',
+                raises=None):
+    """``_listener_owner`` for a given probe answer and lsof output, no real processes."""
+    calls: list = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if raises is not None:
+            raise raises
+        return subprocess.CompletedProcess(argv, code, stdout=lsof_out, stderr='')
+
+    monkeypatch.setattr(process_manager, '_loopback_answers',
+                        lambda port, hosts=('127.0.0.1', '::1'): set(answers) & set(hosts))
+    monkeypatch.setattr(process_manager, '_lsof_executable', lambda: lsof)
+    monkeypatch.setattr(process_manager.sys, 'platform', platform)
+    monkeypatch.setattr(process_manager.subprocess, 'run', run)
+    return process_manager._listener_owner(_Leader(), 5999), calls  # 5999 is a stand-in
+
+
+@pytest.mark.parametrize('answers, lsof_out, expected', [
+    # The launched group serves every address that answers.
+    ({'127.0.0.1'}, 'p701\ng700\nf20\nn127.0.0.1:5999\n', 'child'),
+    # Wildcards of both families; one family's wildcard proves only its own
+    # loopback address (test_preview_address_family.py).
+    ({'127.0.0.1', '::1'}, 'p701\ng700\nf20\ntIPv4\nn*:5999\nf21\ntIPv6\nn*:5999\n', 'child'),
+    ({'127.0.0.1', '::1'}, 'p701\ng700\nf20\ntIPv6\nn*:5999\n', 'none'),
+    ({'127.0.0.1', '::1'}, 'p701\ng700\nf20\nn127.0.0.1:5999\nf21\nn[::1]:5999\n', 'child'),
+    # Another process listens on the port, on the same or the other address.
+    ({'127.0.0.1'}, 'p701\ng700\nf20\nn127.0.0.1:5999\np900\ng900\nf3\nn[::1]:5999\n', 'other'),
+    ({'127.0.0.1'}, 'p900\ng900\nf3\nn127.0.0.1:5999\n', 'other'),
+    ({'127.0.0.1'}, 'p900\nf3\nn127.0.0.1:5999\n', 'other'),  # group not reported: not ours
+    # An answer with no listener lsof can see (another user's), or none yet.
+    ({'127.0.0.1', '::1'}, 'p701\ng700\nf20\nn127.0.0.1:5999\n', 'none'),
+    ({'127.0.0.1'}, '', 'none'),
+])
+def test_listener_owner_decides_from_the_groups_and_addresses_that_answer(monkeypatch, answers, lsof_out,
+                                                                          expected):
+    owner, calls = _owner_with(monkeypatch, answers=answers, lsof_out=lsof_out, code=0 if lsof_out else 1)
+    assert owner == expected
+    (argv,) = calls
+    assert argv[0] == '/usr/sbin/lsof' and '-iTCP:5999' in argv and '-sTCP:LISTEN' in argv
+    assert any(a.startswith('-F') and 't' in a for a in argv), 'the family (file type) is requested'
+
+
+def test_listener_owner_does_not_run_lsof_when_nothing_answers(monkeypatch):
+    owner, calls = _owner_with(monkeypatch, answers=set())
+    assert owner == 'none' and calls == []
+
+
+@pytest.mark.parametrize('failure', [dict(code=2), dict(raises=OSError('gone')),
+                                     dict(raises=subprocess.TimeoutExpired('lsof', 3))])
+def test_a_failed_lsof_proves_nothing(monkeypatch, failure):
+    owner, _ = _owner_with(monkeypatch, answers={'127.0.0.1'}, lsof_out='p701\ng700\nf20\nn127.0.0.1:5999\n',
+                           **failure)
+    assert owner == 'none'
+
+
+@pytest.mark.parametrize('platform, expected', [('darwin', 'none'), ('linux', 'unchecked')])
+def test_without_lsof_macos_fails_closed_and_other_platforms_fall_back(monkeypatch, platform, expected):
+    """macOS ships lsof, so a Mac without it starts no preview. Windows (no
+    lsof) and a Linux without it keep the previous rule: the child is alive
+    and its port answers."""
+    owner, calls = _owner_with(monkeypatch, answers={'127.0.0.1'}, lsof=None, platform=platform)
+    assert owner == expected and calls == []
+
+
+def test_lsof_is_only_run_from_a_fixed_system_path(monkeypatch, tmp_path):
+    planted = tmp_path / 'lsof'
+    planted.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    planted.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    found = process_manager._lsof_executable()
+    assert found is None or found in process_manager._LSOF_PATHS
+
+
+@pytest.mark.parametrize('owner, expected', [('child', None), ('unchecked', None), ('other', 'PortInUse'),
+                                             ('none', 'PreviewNotReady')])
+def test_wait_for_preview_advertises_only_this_launchs_listener(monkeypatch, owner, expected):
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: True)
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: owner)
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    failure = process_manager._wait_for_preview(_Leader(), 5999, 0.05)
+    assert (failure.kind if failure else None) == expected
+
+
+# ---------------------------------------------------------------------------
+# Restart after an edit: Vite cache (A2) and preview status (M3)
+# ---------------------------------------------------------------------------
+
+class _Proc:
+    def __init__(self, exit_code=None):
+        self.pid = 4242
+        self.exit_code = exit_code
+
+    def poll(self):
+        return self.exit_code
+
+
+@pytest.fixture
+def restart_env(monkeypatch):
+    calls = SimpleNamespace(install_codes=[0], killed=[], spawned=[], ready=True, new_exit=None)
+
+    def run(argv, **kwargs):
+        code = calls.install_codes.pop(0) if len(calls.install_codes) > 1 else calls.install_codes[0]
+        return subprocess.CompletedProcess(argv, code, stdout='', stderr='npm ERR! offline\n' if code else '')
+
+    def popen(argv, **kwargs):
+        proc = _Proc(calls.new_exit)
+        calls.spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(process_manager, 'find_npm_executable', lambda: '/fake/npm')
+    monkeypatch.setattr(process_manager, 'kill_process_tree', calls.killed.append)
+    monkeypatch.setattr(process_manager.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(process_manager.subprocess, 'run', run)
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager, '_port_accepts', lambda port: calls.ready)
+    monkeypatch.setattr(process_manager, '_listener_owner', lambda process, port, timeout=0: 'child')  # fake children
+    # 5999 is a stand-in: never probe a fixed port on this machine.
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None, raising=False)
+    monkeypatch.setattr(process_manager, 'PREVIEW_READY_TIMEOUT_S', 0.05)
+    return calls
+
+
+def _restart(project_path: Path, project: dict | None = None) -> tuple[dict, list[dict]]:
+    project = project or {'id': 'p', 'port': 5999, 'dev_process': _Proc()}
+    chunks = list(process_manager.restart_dev_server_after_change(project, project_path, 'TEST'))
+    return project, [json.loads(c[len('data: '):]) for c in chunks]
+
+
+def test_restart_removes_a_plain_vite_cache(tmp_path, restart_env):
+    project = tmp_path / 'p'
+    cache = project / 'node_modules' / '.vite' / 'deps'
+    cache.mkdir(parents=True)
+    (cache / 'chunk.js').write_text('x', encoding='utf-8')
+    (project / 'node_modules' / 'keep.txt').write_text('kept', encoding='utf-8')
+
+    _restart(project)
+
+    assert not (project / 'node_modules' / '.vite').exists()
+    assert (project / 'node_modules' / 'keep.txt').read_text(encoding='utf-8') == 'kept'
+
+
+def _outside_cache(tmp_path: Path) -> Path:
+    outside = tmp_path / 'outside'
+    (outside / '.vite' / 'deps').mkdir(parents=True)
+    (outside / '.vite' / 'deps' / 'chunk.js').write_text('outside', encoding='utf-8')
+    return outside
+
+
+def test_restart_leaves_a_cache_behind_a_linked_node_modules(tmp_path, restart_env):
+    outside = _outside_cache(tmp_path)
+    project = tmp_path / 'p'
+    project.mkdir()
+    (project / 'node_modules').symlink_to(outside, target_is_directory=True)
+
+    _, events = _restart(project)
+
+    assert (outside / '.vite' / 'deps' / 'chunk.js').read_text(encoding='utf-8') == 'outside'
+    assert (project / 'node_modules').is_symlink()
+    # The edit's restart carried on regardless.
+    assert len(restart_env.spawned) == 1
+    assert [e['status'] for e in events] == ['restarting']
+
+
+def test_restart_leaves_a_linked_vite_cache_outside(tmp_path, restart_env):
+    outside = _outside_cache(tmp_path)
+    project = tmp_path / 'p'
+    (project / 'node_modules').mkdir(parents=True)
+    (project / 'node_modules' / '.vite').symlink_to(outside / '.vite', target_is_directory=True)
+
+    _, events = _restart(project)
+
+    assert (outside / '.vite' / 'deps' / 'chunk.js').read_text(encoding='utf-8') == 'outside'
+    assert (project / 'node_modules' / '.vite').is_symlink()
+    assert len(restart_env.spawned) == 1
+    assert [e['status'] for e in events] == ['restarting']
+
+
+def test_restart_cache_check_error_never_fails_the_edit(tmp_path, restart_env, monkeypatch):
+    project = tmp_path / 'p'
+    (project / 'node_modules' / '.vite').mkdir(parents=True)
+
+    def denied(self):
+        raise PermissionError('denied')
+
+    monkeypatch.setattr(Path, 'is_dir', denied)
+    _, events = _restart(project)
+    assert [e['status'] for e in events] == ['restarting']
+    assert len(restart_env.spawned) == 1
+
+
+def test_restart_without_a_cache_is_fine(tmp_path, restart_env):
+    project = tmp_path / 'p'
+    project.mkdir()
+    _, events = _restart(project)
+    assert [e['status'] for e in events] == ['restarting']
+
+
+def test_restart_install_failure_warns_then_recovers(tmp_path, restart_env):
+    restart_env.install_codes = [1]
+    project, events = _restart(tmp_path)
+
+    assert [e['status'] for e in events] == ['restarting', 'warning']
+    assert 'npm install failed with exit code 1' in events[1]['message']
+    assert project['port'] == 5999
+    assert project['dev_process'] is restart_env.spawned[0]
+
+
+def test_restart_final_failure_reports_preview_unavailable(tmp_path, restart_env):
+    restart_env.install_codes = [1]
+    restart_env.new_exit = 1
+    project, events = _restart(tmp_path)
+
+    assert [e['status'] for e in events] == ['restarting', 'warning', 'preview_unavailable']
+    assert 'stopped (exit code 1)' in events[-1]['message']
+    assert project['port'] is None and project['dev_process'] is None
+    assert restart_env.spawned[0] in restart_env.killed
+
+
+def test_restart_silent_server_is_stopped_and_reported(tmp_path, restart_env):
+    restart_env.ready = False
+    project, events = _restart(tmp_path)
+
+    assert [e['status'] for e in events] == ['restarting', 'preview_unavailable']
+    assert 'did not accept connections' in events[-1]['message']
+    assert project['port'] is None
+    assert restart_env.spawned[0] in restart_env.killed
+
+
+@pytest.mark.parametrize('where', ['spawn', 'kill', 'cache', 'install', 'wait'])
+def test_restart_step_error_reports_preview_unavailable(tmp_path, restart_env, monkeypatch, where):
+    """M3: an exception from any restart step (not just a child that starts
+    and exits) becomes preview_unavailable with the port and process cleared,
+    so a chat edit, rewind or build keeps its saved source and can retry."""
+    def broken(*a, **k):
+        raise (OSError if where == 'spawn' else RuntimeError)(f'{where} failed')
+
+    target = {'spawn': (process_manager.subprocess, 'Popen'),
+              'kill': (process_manager, 'kill_process_tree'),
+              'cache': (process_manager, '_remove_vite_cache'),
+              'install': (process_manager, '_run_install'),
+              'wait': (process_manager, '_wait_for_preview')}[where]
+    monkeypatch.setattr(*target, broken)
+    old = _Proc()
+    project, events = _restart(tmp_path, {'id': 'p', 'port': 5999, 'dev_process': old})
+
+    assert [e['status'] for e in events] == ['restarting', 'preview_unavailable']
+    assert f'{where} failed' in events[-1]['message'] and 'Retry the preview' in events[-1]['message']
+    assert project['port'] is None and project['dev_process'] is None
+    if where == 'wait':
+        # The launched child is stopped; the old server was already stopped once.
+        assert restart_env.killed == [old, restart_env.spawned[0]]
+    elif where not in ('kill',):
+        assert restart_env.killed == [old]
+
+
+def test_tcp_self_connect_is_not_a_listener(monkeypatch):
+    """Probing an unbound ephemeral port can connect a socket to itself;
+    that must not count as the dev server being ready."""
+
+    class SelfConnected:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def getsockname(self):
+            return ('127.0.0.1', 50123)
+
+        def getpeername(self):
+            return ('127.0.0.1', 50123)
+
+    monkeypatch.setattr(process_manager.socket, 'create_connection', lambda *a, **k: SelfConnected())
+    assert process_manager._port_accepts(50123) is False

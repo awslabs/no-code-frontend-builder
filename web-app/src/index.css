@@ -1,0 +1,561 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/*
+ * Builder theme tokens.
+ *
+ * The builder window is themed by a class on <html>: `dark` (default) or
+ * `light`, set by lib/builderTheme.ts. This is the BUILDER document; the
+ * preview iframe is a separate document with its own scheme and is untouched.
+ *
+ * Components use semantic tokens, not raw colours. The dominant idiom in the
+ * dark design was "N% of white" (text-white/40, bg-white/[0.06],
+ * border-white/10): it reads as "N% foreground" on a dark surface, so each
+ * step has a token (fg-40, surface-2, line-2) whose light value is the same
+ * step of near-black. scripts/codemod-builder-theme.mjs did the mechanical
+ * mapping; see that file for the table.
+ */
+:root, .dark {
+  color-scheme: dark;
+  --bg: #0a0a0a;
+  --bg-elevated: #161616;      /* dialogs, menus (was #161616 / #1a1a1a / #1c1c1c / #1e1a2e) */
+  --bg-popover: #1a1a1a;
+  --fg: rgba(255,255,255,0.9);
+  --fg-solid: #ffffff;
+  --fg-90: rgba(255,255,255,0.9);
+  --fg-85: rgba(255,255,255,0.85);
+  --fg-80: rgba(255,255,255,0.8);
+  --fg-70: rgba(255,255,255,0.7);
+  --fg-60: rgba(255,255,255,0.6);
+  /* Lower steps are raised from the original 0.5/0.45/0.4/0.3 so 12px text
+     at fg-40 reaches WCAG AA on the elevated surface (axe gate in the
+     browser suite); fg-30 and fg-20 are for decoration and large text. */
+  --fg-50: rgba(255,255,255,0.62);
+  --fg-45: rgba(255,255,255,0.58);
+  --fg-40: rgba(255,255,255,0.55);
+  --fg-30: rgba(255,255,255,0.46);
+  --fg-20: rgba(255,255,255,0.3);
+  --surface-1: rgba(255,255,255,0.04);
+  --surface-2: rgba(255,255,255,0.06);
+  --surface-3: rgba(255,255,255,0.1);
+  --surface-4: rgba(255,255,255,0.15);
+  --surface-5: rgba(255,255,255,0.2);
+  --line-1: rgba(255,255,255,0.05);
+  --line-2: rgba(255,255,255,0.1);
+  --line-3: rgba(255,255,255,0.2);
+  --scrim: rgba(0,0,0,0.6);    /* dialog backdrops */
+  --shadow: rgba(0,0,0,0.5);
+}
+.light {
+  color-scheme: light;
+  --bg: #f7f7f8;
+  --bg-elevated: #ffffff;
+  --bg-popover: #ffffff;
+  --fg: rgba(17,17,20,0.92);
+  --fg-solid: #111114;
+  --fg-90: rgba(17,17,20,0.92);
+  --fg-85: rgba(17,17,20,0.86);
+  --fg-80: rgba(17,17,20,0.8);
+  --fg-70: rgba(17,17,20,0.72);
+  --fg-60: rgba(17,17,20,0.7);
+  --fg-50: rgba(17,17,20,0.66);
+  --fg-45: rgba(17,17,20,0.64);
+  --fg-40: rgba(17,17,20,0.62);  /* 12px muted text: AA on surface-2 over white */
+  --fg-30: rgba(17,17,20,0.56);
+  --fg-20: rgba(17,17,20,0.4);
+  --surface-1: rgba(17,17,20,0.035);
+  --surface-2: rgba(17,17,20,0.055);
+  --surface-3: rgba(17,17,20,0.09);
+  --surface-4: rgba(17,17,20,0.13);
+  --surface-5: rgba(17,17,20,0.18);
+  --line-1: rgba(17,17,20,0.07);
+  --line-2: rgba(17,17,20,0.12);
+  --line-3: rgba(17,17,20,0.22);
+  --scrim: rgba(17,17,20,0.35);
+  --shadow: rgba(17,17,20,0.18);
+}
+
+/*
+ * Accent tints. The -200/-300/-400 shades read well on dark; on a light
+ * surface they fall below AA. Tailwind v4 resolves `text-violet-300` from
+ * `--color-violet-300`, so overriding those variables under `.light` re-tints
+ * every accent-text site at once, with the hue preserved. Backgrounds using
+ * the same shades (bg-violet-500/10 etc.) are low-alpha tints and are fine.
+ */
+.light {
+  --color-violet-100: var(--color-violet-800);
+  --color-cyan-100: var(--color-cyan-800);
+  --color-emerald-100: var(--color-emerald-800);
+  --color-sky-100: var(--color-sky-800);
+  --color-amber-100: var(--color-amber-800);
+  --color-red-100: var(--color-red-800);
+  --color-violet-200: var(--color-violet-700);
+  --color-violet-300: var(--color-violet-700);
+  --color-violet-400: var(--color-violet-600);
+  --color-purple-300: var(--color-purple-700);
+  --color-purple-400: var(--color-purple-600);
+  --color-fuchsia-300: var(--color-fuchsia-700);
+  --color-fuchsia-400: var(--color-fuchsia-600);
+  --color-indigo-300: var(--color-indigo-700);
+  --color-amber-200: var(--color-amber-800);
+  --color-amber-300: var(--color-amber-800);
+  --color-amber-400: var(--color-amber-700);
+  --color-amber-500: var(--color-amber-800);
+  --color-orange-400: var(--color-orange-600);
+  --color-red-200: var(--color-red-700);
+  --color-red-300: var(--color-red-700);
+  --color-red-400: var(--color-red-600);
+  --color-rose-300: var(--color-rose-700);
+  --color-emerald-200: var(--color-emerald-800);
+  --color-emerald-300: var(--color-emerald-700);
+  --color-emerald-400: var(--color-emerald-600);
+  --color-green-300: var(--color-green-700);
+  --color-green-400: var(--color-green-600);
+  --color-blue-300: var(--color-blue-700);
+  --color-blue-400: var(--color-blue-600);
+  --color-sky-200: var(--color-sky-800);
+  --color-sky-300: var(--color-sky-700);
+  --color-cyan-300: var(--color-cyan-700);
+  --color-cyan-400: var(--color-cyan-600);
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--fg);
+  --color-card: var(--bg);
+  --color-card-foreground: var(--fg);
+  --color-popover: var(--bg-popover);
+  --color-popover-foreground: var(--fg);
+  --color-primary: #8b5cf6;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: var(--surface-2);
+  --color-secondary-foreground: var(--fg-70);
+  --color-muted: var(--surface-1);
+  --color-muted-foreground: var(--fg-40);
+  --color-accent: #d946ef;
+  --color-accent-foreground: #ffffff;
+  --color-destructive: #ef4444;
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--surface-2);
+  --color-input: var(--surface-2);
+  --color-ring: #8b5cf6;
+
+  /* Builder chrome tokens (see the comment above). */
+  --color-elevated: var(--bg-elevated);
+  --color-fg: var(--fg);
+  --color-fg-solid: var(--fg-solid);
+  --color-fg-90: var(--fg-90);
+  --color-fg-85: var(--fg-85);
+  --color-fg-80: var(--fg-80);
+  --color-fg-70: var(--fg-70);
+  --color-fg-60: var(--fg-60);
+  --color-fg-50: var(--fg-50);
+  --color-fg-45: var(--fg-45);
+  --color-fg-40: var(--fg-40);
+  --color-fg-30: var(--fg-30);
+  --color-fg-20: var(--fg-20);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-surface-4: var(--surface-4);
+  --color-surface-5: var(--surface-5);
+  --color-line-1: var(--line-1);
+  --color-line-2: var(--line-2);
+  --color-line-3: var(--line-3);
+  --color-scrim: var(--scrim);
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
+  }
+}
+
+
+/* Markdown prose styling */
+.prose-invert {
+  color: var(--fg-90);
+}
+
+.prose-invert p {
+  margin: 0.5em 0;
+}
+
+.prose-invert p:first-child {
+  margin-top: 0;
+}
+
+.prose-invert p:last-child {
+  margin-bottom: 0;
+}
+
+.prose-invert strong {
+  color: var(--fg-solid);
+  font-weight: 600;
+}
+
+.prose-invert code {
+  background: var(--surface-3);
+  padding: 0.2em 0.4em;
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+
+.prose-invert pre {
+  background: var(--surface-2);
+  padding: 1em;
+  border-radius: 8px;
+  overflow-x: auto;
+  margin: 0.75em 0;
+}
+
+.prose-invert pre code {
+  background: none;
+  padding: 0;
+}
+
+.prose-invert ul, .prose-invert ol {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+.prose-invert li {
+  margin: 0.25em 0;
+}
+
+.prose-invert a {
+  color: #a78bfa;
+  text-decoration: underline;
+}
+
+.prose-invert blockquote {
+  border-left: 3px solid var(--line-3);
+  padding-left: 1em;
+  margin: 0.75em 0;
+  color: var(--fg-70);
+}
+
+/* Architecture Document Styling */
+.architecture-doc {
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
+}
+
+.architecture-doc pre {
+  font-family: 'SF Mono', 'Fira Code', 'JetBrains Mono', Consolas, monospace;
+  line-height: 1.4;
+  font-size: 13px;
+  letter-spacing: 0;
+}
+
+/* ASCII art diagrams - preserve spacing */
+.architecture-doc p {
+  white-space: pre-wrap;
+}
+
+/* Detect ASCII art blocks (lines with box drawing chars) */
+.architecture-doc p:has(code),
+.architecture-doc pre {
+  font-family: 'SF Mono', 'Fira Code', 'JetBrains Mono', Consolas, monospace !important;
+}
+
+/* Table styling */
+.architecture-doc table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.architecture-doc th {
+  background: rgba(139, 92, 246, 0.1);
+}
+
+.architecture-doc tr:nth-child(even) td {
+  background: var(--surface-1);
+}
+
+/* Emoji sizing */
+.architecture-doc h1,
+.architecture-doc h2 {
+  font-feature-settings: "liga" 1;
+}
+
+/* Horizontal rules as section dividers */
+.architecture-doc hr {
+  border: none;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--surface-3), transparent);
+  margin: 2rem 0;
+}
+
+/* Mermaid diagram placeholder styling */
+.architecture-doc pre code.language-mermaid {
+  display: block;
+  background: rgba(139, 92, 246, 0.05);
+  border: 1px dashed rgba(139, 92, 246, 0.3);
+  border-radius: 8px;
+  padding: 1rem;
+  color: var(--fg-50);
+  font-style: italic;
+}
+
+
+/* Magic shimmer animation for AI generation */
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes pulse-glow {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.6;
+  }
+}
+
+/* Building phase animations */
+@keyframes orbit {
+  from { transform: rotate(0deg) translateX(60px) rotate(0deg); }
+  to { transform: rotate(360deg) translateX(60px) rotate(-360deg); }
+}
+
+@keyframes float-up {
+  0% { opacity: 0; transform: translateY(20px) scale(0.8); }
+  20% { opacity: 1; transform: translateY(0) scale(1); }
+  80% { opacity: 1; transform: translateY(0) scale(1); }
+  100% { opacity: 0; transform: translateY(-20px) scale(0.8); }
+}
+
+@keyframes code-line {
+  0% { width: 0; opacity: 0.5; }
+  50% { opacity: 1; }
+  100% { width: 100%; opacity: 0.3; }
+}
+
+.orbit-dot {
+  animation: orbit 3s linear infinite;
+}
+
+.orbit-dot:nth-child(2) { animation-delay: -1s; }
+.orbit-dot:nth-child(3) { animation-delay: -2s; }
+
+.file-tag-enter {
+  animation: float-up 3s ease-in-out forwards;
+}
+
+.code-line-anim {
+  animation: code-line 2s ease-out forwards;
+}
+
+.magic-shimmer-overlay {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(139, 92, 246, 0.1) 25%,
+    rgba(217, 70, 239, 0.15) 50%,
+    rgba(139, 92, 246, 0.1) 75%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 2s ease-in-out infinite;
+  pointer-events: none;
+  z-index: 10;
+  border-radius: inherit;
+}
+
+.magic-shimmer-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(139, 92, 246, 0.08) 0%,
+    transparent 70%
+  );
+  animation: pulse-glow 1.5s ease-in-out infinite;
+}
+
+/* Sidebar transitions */
+aside {
+  will-change: width;
+}
+
+/* Textarea resize handle styling - works on both Mac and Windows (Chromium) */
+textarea::-webkit-resizer {
+  background: linear-gradient(
+    135deg,
+    transparent 0%,
+    transparent 50%,
+    var(--surface-3) 50%,
+    var(--surface-3) 60%,
+    transparent 60%,
+    transparent 70%,
+    var(--surface-3) 70%,
+    var(--surface-3) 80%,
+    transparent 80%,
+    transparent 90%,
+    var(--surface-3) 90%,
+    var(--surface-3) 100%
+  );
+  cursor: ns-resize;
+}
+
+/* ===== VISUAL POLISH ===== */
+
+/* Subtle dot grid background pattern */
+.bg-dot-pattern {
+  background-image: radial-gradient(var(--surface-1) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Animated gradient border */
+@keyframes gradient-rotate {
+  0% { --angle: 0deg; }
+  100% { --angle: 360deg; }
+}
+
+@property --angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.glow-border {
+  position: relative;
+}
+
+.glow-border::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(from var(--angle), transparent 40%, rgba(139, 92, 246, 0.4), rgba(217, 70, 239, 0.3), transparent 60%);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: gradient-rotate 4s linear infinite;
+  pointer-events: none;
+}
+
+/* Glow effect for buttons */
+.glow-violet {
+  box-shadow: 0 0 20px rgba(139, 92, 246, 0.15), 0 0 40px rgba(139, 92, 246, 0.05);
+  transition: box-shadow 0.3s ease;
+}
+
+.glow-violet:hover {
+  box-shadow: 0 0 25px rgba(139, 92, 246, 0.25), 0 0 50px rgba(139, 92, 246, 0.1);
+}
+
+/* Glass morphism */
+.glass {
+  background: var(--surface-1);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Sliding tab indicator animation */
+@keyframes tab-slide {
+  from { opacity: 0; transform: scaleX(0.8); }
+  to { opacity: 1; transform: scaleX(1); }
+}
+
+.tab-active {
+  animation: tab-slide 0.2s ease-out;
+}
+
+/* Build button shine effect */
+@keyframes btn-shine {
+  0% { left: -100%; }
+  100% { left: 200%; }
+}
+
+.btn-shine {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-shine::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -100%;
+  width: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--surface-5), transparent);
+  transition: none;
+  pointer-events: none;
+}
+
+.btn-shine:hover::after {
+  animation: btn-shine 0.6s ease-out;
+}
+
+/* Ambient glow behind main content */
+.ambient-glow {
+  position: fixed;
+  width: 600px;
+  height: 600px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(139, 92, 246, 0.06) 0%, rgba(217, 70, 239, 0.03) 40%, transparent 70%);
+  pointer-events: none;
+  z-index: 0;
+  filter: blur(80px);
+}
+
+/* Chat message entrance */
+@keyframes msg-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.msg-enter {
+  animation: msg-in 0.3s ease-out;
+}
+
+/* Textarea focus glow */
+.textarea-glow:focus-within {
+  box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.3), 0 0 20px rgba(139, 92, 246, 0.08);
+}
+
+/* Smooth scrollbar styling */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--surface-3);
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--surface-5);
+}
+
+/* Code view (shiki output) */
+.ncfb-code pre.shiki { margin: 0; padding: 12px 0; font-size: 12px; line-height: 20px; background: transparent !important; }
+.ncfb-code .line { display: block; padding-right: 16px; }
+.ncfb-code .ncfb-ln { display: inline-block; width: 44px; margin-right: 16px; padding-right: 8px; text-align: right; color: var(--fg-30); user-select: none; border-right: 1px solid var(--line-2); }
+.ncfb-code .ncfb-line-hit { background: rgba(139, 92, 246, 0.18); box-shadow: inset 3px 0 0 #8b5cf6; }

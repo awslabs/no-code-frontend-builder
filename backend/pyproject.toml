@@ -1,0 +1,93 @@
+# Tooling configuration for the Flask backend. Configuration only: the
+# backend is not a pip-installable distribution (it is run in place and
+# packaged by the desktop build scripts), so there is deliberately no
+# [project] or [build-system] table here.
+#
+# Run both tools from backend/ so this file is picked up and so neither tool
+# ever crawls the generated packaging copies under desktop/:
+#
+#   python -m pytest -q
+#   python -m ruff check .
+#   python -m mypy .
+
+[tool.pytest.ini_options]
+# Tests live in tests/unit and tests/integration; the application modules
+# they import are in this directory, so put it on sys.path.
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"  # matches the packaged Python runtime
+extend-exclude = ["trusted_parser", "tests/integration/conftest\\.py"]  # vendored Node project; dist/ and node_modules only
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "W",   # pycodestyle warnings
+    "B",   # bugbear
+    "UP",  # pyupgrade
+    # Blind excepts: every remaining `except Exception` carries a
+    # `noqa: BLE001` with a comment naming why it must stay broad (SSE
+    # error boundaries, finally/cleanup guards, per-item aggregation).
+    # A new broad catch needs the same justification.
+    "BLE", # flake8-blind-except
+]
+# Import sorting (I) is deliberately NOT enabled: the backend relies on
+# deferred in-function imports and a hand-ordered module-level import layout
+# to break import cycles; automatic reordering is not safe here.
+ignore = [
+    # Long lines are established style in this codebase: 1,568 of 18,749
+    # lines (8.4%) exceed 79 columns, 66 exceed 120, max is 238. Any limit
+    # short of the max forces a mass reformat, so E501 is disabled.
+    "E501",
+    # UP028 (yield-over-for -> yield from) is disabled because the one site
+    # it fires on (kiro_integration's reflection-loop delegation) sits inside
+    # a try/except GeneratorExit block; `yield from` changes how close() and
+    # GeneratorExit propagate into the inner generator, and that propagation
+    # behavior is load-bearing for build/chat stream cancellation.
+    "UP028",
+]
+
+[tool.mypy]
+python_version = "3.12"
+# Pin the platform so results do not depend on the contributor's OS.
+# Windows-only subprocess attributes are behind runtime platform guards and
+# carry targeted ignores; a floating platform would flip those ignores
+# between "needed" and "unused" and trip warn_unused_ignores.
+platform = "linux"
+files = ["."]
+exclude = ["trusted_parser", "tests/integration/conftest\\.py"]
+# Gradual mode: not strict. check_untyped_defs is the important flag here --
+# it type-checks call sites inside unannotated functions, which is the
+# recurring bug class in this repo (functions called with the wrong
+# arguments, e.g. the effective_project_settings misuse fixed in earlier
+# sessions).
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+# flask, flask_cors and friends ship no stubs in this environment.
+ignore_missing_imports = true
+
+# Baseline override: these test modules index Optional-returning service
+# results directly (state.get_project(...)['x'] and friends). A None there
+# fails the test loudly at runtime, so these are noise rather than defects.
+# 33 such [index] findings across these 11 modules at the time of writing;
+# the intent is to shrink this list by asserting non-None at the call sites
+# and deleting entries as modules go clean. All other error codes stay
+# enforced for these modules, and [index] stays enforced everywhere else.
+[[tool.mypy.overrides]]
+module = [
+    "test_ask_mode",              #  2
+    "test_build_cancel_cleanup",  #  4
+    "test_mock_data_service",     #  4
+    "test_parse_tool_lines",      #  1
+    "test_review_lifecycle",      #  1
+    "test_route_edges",           #  6
+    "test_route_parser_service",  # 10
+    "test_settings_service",      #  1
+    "test_transcript_service",    #  1
+    "test_trusted_source_parser", #  2
+    "test_version_preview",       #  1
+]
+disable_error_code = ["index"]
