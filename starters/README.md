@@ -14,4 +14,4 @@ Each starter is a `<id>.json` file plus a hand-drawn `<id>.svg` thumbnail:
 
 Selecting a starter only fills the form — nothing builds until the user presses Build.
 Starters are packaged with the desktop app like `prompt/`; they are validated by
-`backend/test_starter_service.py`.
+[`backend/tests/unit/test_starter_service.py`](../backend/tests/unit/test_starter_service.py).

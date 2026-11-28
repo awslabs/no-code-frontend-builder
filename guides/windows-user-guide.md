@@ -44,7 +44,11 @@ discovery operation requires it.
 
 ## Install
 
-1. Run the downloaded installer.
+This source release does not include a Windows installer. The source
+quickstart in the repository README is for macOS. If you already have a
+Windows installer:
+
+1. Run the installer.
 2. Complete the WSL setup prompts if they appear.
 3. Launch No-Code Frontend Builder.
 
@@ -98,7 +102,8 @@ explaining where something is:
 **Edit demo data directly.** Sample data lives in JSON files under `data/`
 in the project. **Tools → Data** opens it as an editable table: change names
 and numbers, add or remove rows, or round-trip through CSV, and save without
-a chat turn. The preview updates immediately and a version is recorded. For
+a chat turn. Saving changes the data file and records a version. A preview
+that reads previously saved browser data may still show the old values. For
 imported projects that hard-code their sample data, the panel offers a
 one-click request to move it into `data/`.
 
@@ -142,7 +147,7 @@ from code or data instead offers **Edit in Data** or a chat prefill.
 each page of the app in the background and saves a screenshot (errors on
 pages you weren't looking at appear in the error badge, tagged with their
 route). ⋯ → **Export deck…** turns those captures into a PowerPoint or PDF —
-title slide, a screen-flow slide, one slide per page with speaker notes, and
+title slide, an optional screen-flow slide for multi-page apps, one slide per page with speaker notes, and
 a closing slide — saved under `exports/` in the project. Choose desktop or
 phone framing and light or dark slides.
 

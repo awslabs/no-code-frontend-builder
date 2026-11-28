@@ -117,12 +117,13 @@ def test_documentation_link_is_treated_as_absent(project, outside):
 
 def test_handoff_stream_does_not_write_through_links(project, outside, monkeypatch):
     import handoff_service
+    import kiro_integration
     (project / 'HANDOFF.md').symlink_to(outside / 'victim.txt')
     (project / 'TRANSCRIPT.md').symlink_to(outside / 'victim.txt')
     (project / '.kiro').symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(handoff_service, 'prepare_kiro_project',
                         lambda pid, st: ({'id': pid}, project, {}))
-    monkeypatch.setattr(handoff_service, 'run_kiro_collect',
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream',
                         lambda *a, **k: iter(['# Handoff', 'body']))
     events = list(handoff_service.generate_handoff_stream('proj', AppState()))
     assert any('HANDOFF.md' in e and 'error' in e for e in events)

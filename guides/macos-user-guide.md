@@ -37,7 +37,12 @@ or discovery operation.
 
 ## Install
 
-1. Open the downloaded DMG.
+This source release does not include a prebuilt DMG. To launch the desktop
+app directly on Apple silicon, follow [Develop Locally](../README.md#develop-locally)
+in the repository README. To build your own unsigned DMG, follow
+[Package for macOS](../README.md#package-for-macos). If you have a DMG:
+
+1. Open the DMG.
 2. Drag `No-Code Frontend Builder.app` to Applications.
 3. Launch the application.
 4. If macOS asks for Documents access, allow it so local projects can be
@@ -93,7 +98,8 @@ explaining where something is:
 **Edit demo data directly.** Sample data lives in JSON files under `data/`
 in the project. **Tools → Data** opens it as an editable table: change names
 and numbers, add or remove rows, or round-trip through CSV, and save without
-a chat turn. The preview updates immediately and a version is recorded. For
+a chat turn. Saving changes the data file and records a version. A preview
+that reads previously saved browser data may still show the old values. For
 imported projects that hard-code their sample data, the panel offers a
 one-click request to move it into `data/`.
 
@@ -137,7 +143,7 @@ from code or data instead offers **Edit in Data** or a chat prefill.
 each page of the app in the background and saves a screenshot (errors on
 pages you weren't looking at appear in the error badge, tagged with their
 route). ⋯ → **Export deck…** turns those captures into a PowerPoint or PDF —
-title slide, a screen-flow slide, one slide per page with speaker notes, and
+title slide, an optional screen-flow slide for multi-page apps, one slide per page with speaker notes, and
 a closing slide — saved under `exports/` in the project. Choose desktop or
 phone framing and light or dark slides.
 
@@ -297,6 +303,9 @@ tools inside the project folder, but on Kiro CLI 3.x that limit may not hold,
 because the default tool setting passes `--trust-tools` (see Kiro CLI
 Compatibility in the project's SECURITY.md). None of this is an
 operating-system sandbox.
+
+To import, choose a frontend folder with a `package.json` and a dev or start
+script. An HTML-only folder cannot be imported.
 
 Import only projects you trust: import analysis sends project content to
 Kiro, and installs, previews and Kiro's commands then run with your Mac

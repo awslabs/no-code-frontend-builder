@@ -8,6 +8,13 @@ preview where you can request changes, point to the element you mean, and
 revisit earlier versions. You don't need to write code to shape the prototype,
 and you can export the React project when you're ready to develop it further.
 
+**Run from source on macOS.** This source release does not include a prebuilt
+installer. On an Apple silicon Mac, follow [Develop Locally](#develop-locally)
+to launch the desktop app, or [Package for macOS](#package-for-macos) to build
+your own unsigned DMG. The first build downloads public dependencies. No AWS
+credentials are needed. Install and sign in to Kiro CLI separately when
+you're ready to generate or edit a project.
+
 For example, a community workshop could prototype a stockroom desk: receive
 a delivery, see the on-hand count change, and check which supplies still
 need reordering.
@@ -20,7 +27,7 @@ and does not collect telemetry.
 
 - Frontend-only React project generation with local mocked data
 - Local preview and chat-based edits
-- Create, open, rename, duplicate, and delete projects; import existing projects on macOS
+- Create, open, rename, duplicate, and delete projects; on macOS, import frontend projects with a `package.json` and a dev or start script. HTML-only folders are not supported.
 - Snapshot history, screenshots, architecture documentation, and ZIP export
 - Per-project Kiro settings (model, effort, agent, tool trust, reflection)
   with app-level defaults that new projects inherit
@@ -97,7 +104,7 @@ Open `http://localhost:5173`.
 
 ## Package for macOS
 
-The current verification target is an unsigned macOS package:
+To build an unsigned DMG on your Mac, start at the repository root and run:
 
 ```bash
 cd desktop

@@ -5,4 +5,4 @@
  * opens before the import dialog, so this is the first place the
  * prerequisites are shown; the dialog lists them in full. */
 export const IMPORT_HINT =
-  'Import a frontend app folder that has a package.json or index.html. The inspector, accessibility score and error capture work only in projects created here.'
+  'Import a frontend app folder with a package.json and a dev or start script. The inspector, accessibility score and error capture work only in projects created here.'

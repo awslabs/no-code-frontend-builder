@@ -657,7 +657,7 @@ def test_no_backend_module_reaps_children_behind_their_popen():
         assert not list(_reaping_waits(ast.parse(looks))), looks
     offenders = []
     for path in sorted(BACKEND.rglob('*.py')):
-        if 'tests' in path.relative_to(BACKEND).parts or 'node_modules' in path.parts:
+        if {'tests', 'node_modules', '.venv', 'venv'}.intersection(path.relative_to(BACKEND).parts):
             continue
         text = path.read_text(encoding='utf-8')
         offenders += [f'{path.relative_to(BACKEND)}:{node.lineno}: {ast.unparse(node)}'

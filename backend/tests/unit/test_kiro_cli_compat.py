@@ -379,8 +379,8 @@ def test_import_analysis_keeps_the_link_refusals_next_to_the_cli_fallback(
         assert chats == [], 'no chat run started'
     else:
         assert len(chats) == 1 and project_agent.agent_name_for(project, read_only=True) in chats[0]
-        rendered = json.loads(agent_file.read_text(encoding='utf-8'))
-        assert not {'includeMcpJson', 'useLegacyMcpJson', 'mcpServers'} & set(rendered)
+        assert '--trust-tools=read,glob,grep' in chats[0]
+        assert not agent_file.exists(), 'analysis must not install the agent in the selected folder'
 
 
 def test_import_analysis_without_kiro_cli_falls_back_to_local_detection(tmp_path, monkeypatch):
@@ -406,9 +406,9 @@ def test_import_analysis_without_kiro_cli_falls_back_to_local_detection(tmp_path
     monkeypatch.setattr(kiro_cli.subprocess, 'run', missing)
     monkeypatch.setattr(kiro_cli.subprocess, 'Popen', missing)
     assert kiro_cli.get_kiro_bin() == 'kiro-cli', 'the bare token: nothing was found'
-    project = tmp_path / 'static-site'
+    project = tmp_path / 'frontend'
     project.mkdir()
-    (project / 'index.html').write_text('<!doctype html>', encoding='utf-8')
+    (project / 'package.json').write_text('{"scripts":{"dev":"vite"}}', encoding='utf-8')
 
     events = _analyze(project)
 

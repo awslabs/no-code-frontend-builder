@@ -5151,7 +5151,7 @@ a { color: #6d28d9; }
               <p className="text-fg-70 font-medium">Before you import</p>
               <ul className="list-disc pl-4 space-y-1">
                 <li>Import only projects you trust. Analysis sends project content to Kiro, and installs, previews and Kiro&apos;s commands run with your user account&apos;s access.</li>
-                <li>Choose a frontend app folder with a <code>package.json</code> (Vite, Next.js, Create React App, Remix or Astro), or a static site with an <code>index.html</code>.</li>
+                <li>Choose a frontend app folder with a <code>package.json</code> and a dev or start script. HTML-only folders are not supported.</li>
                 <li>Its dev server must start from an npm, pnpm, yarn or bun script.</li>
                 <li>The element inspector, inline text editing, the accessibility score and runtime error capture work only in projects created here.</li>
                 <li>Linking edits your original folder and adds the app&apos;s own folders to it. Copy leaves the original untouched.</li>

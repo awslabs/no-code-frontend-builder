@@ -69,11 +69,13 @@ def test_handoff_resolves_settings(project, monkeypatch):
 
     def fake_stream(prompt, cwd, app_state=None, **kw):
         seen.update(cwd=cwd, settings=kw.get('settings'))
-        yield 'Done.'
+        yield '\x1b[1m> # Project Handoff\x1b[0m'
+        yield 'The header is rendered by src/App.tsx.'
 
     monkeypatch.setattr(kiro_integration, 'run_kiro_stream', fake_stream)
     events = _events(handoff_service.generate_handoff_stream('proj', state))
     assert not any('error' in e for e in events), events
+    assert (root / 'HANDOFF.md').read_text(encoding='utf-8').splitlines()[0] == '# Project Handoff'
     assert seen['settings'] is not None and Path(seen['cwd']) == root
 
 
@@ -113,22 +115,60 @@ def test_critique_survives_tool_progress_lines(project, monkeypatch):
     assert len(events[-1]['findings']) == 1
 
 
-def test_handoff_excludes_tool_and_echo_lines(project, monkeypatch):
+@pytest.mark.parametrize('prefix', ['', '> '], ids=['plain-h1', 'cli-prefixed-h1'])
+def test_handoff_excludes_tool_and_echo_lines(project, monkeypatch, prefix):
     import handoff_service
     root, state = project
 
     def fake_stream(prompt, cwd, app_state=None, **kw):
+        yield "I'll start by exploring the project structure."
         yield '[tool] Writing HANDOFF.md'
         yield '> generate a handoff'
-        yield '# Handoff'
-        yield 'Real content.'
+        yield "The project is small. I'll read all the source and documentation files at once."
+        yield 'Let me check for a TypeScript config, lockfile, and whether dependencies are installed.'
+        yield prefix + '# Project Handoff — proj'
+        yield ''
+        yield '## Components'
+        yield '[tool] Reading src/App.tsx'
+        yield '> generate a handoff'
+        yield '- The header is in `src/App.tsx`.'
 
     monkeypatch.setattr(kiro_integration, 'run_kiro_stream', fake_stream)
     events = _events(handoff_service.generate_handoff_stream('proj', state))
     assert not any('error' in e for e in events), events
-    written = (root / 'HANDOFF.md').read_text()
-    assert '[tool]' not in written and '> generate' not in written
-    assert 'Real content.' in written
+    written = (root / 'HANDOFF.md').read_text(encoding='utf-8')
+    assert written == '# Project Handoff — proj\n\n## Components\n- The header is in `src/App.tsx`.\n'
+    streamed = [e['text'] for e in events if e.get('status') == 'generating']
+    assert streamed[0] == '# Project Handoff — proj'
+
+
+@pytest.mark.parametrize('lines', [
+    ['Looking for the entry point.', '## Files inspected'],
+    ['# Handoff', ''],
+])
+def test_handoff_incomplete_answer_keeps_existing_bundle(project, monkeypatch, lines):
+    root, state = project
+    files = ('HANDOFF.md', '.kiro/steering/project.md', 'TRANSCRIPT.md')
+    for name in files:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(f'Previous {name}', encoding='utf-8')
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', lambda *a, **kw: iter(lines))
+
+    events = _events(handoff_service.generate_handoff_stream('proj', state))
+    assert 'error' in events[-1]
+    assert not any(e.get('status') == 'writing_files' for e in events)
+    for name in files:
+        assert (root / name).read_text(encoding='utf-8') == f'Previous {name}'
+
+
+def test_handoff_reports_only_companions_written(project, monkeypatch):
+    root, state = project
+    (root / '.kiro/steering/project.md').mkdir(parents=True)
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream',
+                        lambda *a, **kw: iter(['# Handoff', 'See `src/App.tsx`.']))
+    events = _events(handoff_service.generate_handoff_stream('proj', state))
+    assert events[-1] == {'status': 'complete', 'files': ['HANDOFF.md', 'TRANSCRIPT.md']}
+    assert (root / 'HANDOFF.md').read_text(encoding='utf-8') == '# Handoff\nSee `src/App.tsx`.\n'
 
 
 def test_handoff_writes_steering_file_and_reports_it(project, monkeypatch):
@@ -155,7 +195,10 @@ def test_handoff_writes_steering_file_and_reports_it(project, monkeypatch):
     assert steering.exists(), 'steering file was not written'
     content = steering.read_text()
     assert content.startswith('# Project Steering — proj')
-    assert 'This is a single-page React application built with Vite' in content
+    assert '`package.json`' in content and '`HANDOFF.md`' in content
+    for unsupported in ('generated with', 'imported', 'vite', 'cloudscape', 'dark mode',
+                        '#8b5cf6', 'src/main.tsx', '`index.html`', 'npm run dev'):
+        assert unsupported not in content.lower()
 
     complete = events[-1]
     assert complete['status'] == 'complete'
@@ -175,6 +218,7 @@ def test_handoff_transcript_includes_the_chat_log(project, monkeypatch):
 
     def fake_stream(prompt, cwd, app_state=None, **kw):
         yield '# Project Handoff — proj'
+        yield 'Find the header in src/App.tsx.'
 
     monkeypatch.setattr(kiro_integration, 'run_kiro_stream', fake_stream)
     events = _events(handoff_service.generate_handoff_stream('proj', state))

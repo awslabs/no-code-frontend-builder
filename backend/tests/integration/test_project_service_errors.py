@@ -102,6 +102,19 @@ class TestBulkDelete:
 
 
 class TestImport:
+    @pytest.mark.parametrize(('route', 'copy'), [('analyze', True), ('import', True), ('import', False)])
+    def test_html_only_refused_before_analysis_or_registration(self, client, projects_dir, tmp_path,
+                                                               monkeypatch, route, copy):
+        source = tmp_path / 'html-only'
+        source.mkdir()
+        (source / 'index.html').write_text('<h1>Example</h1>', encoding='utf-8')
+        monkeypatch.setattr(project_service, 'run_kiro_for_json', lambda *a, **kw: None)
+        response = client.post(f'/api/projects/{route}', json={'path': str(source), 'copy': copy})
+        _assert_error(response, 400, 'HTML-only projects are not supported. Choose a frontend project with a package.json.')
+        assert list(projects_dir.iterdir()) == []
+        assert not project_service.project_catalog.get('html-only')
+        assert list(source.iterdir()) == [source / 'index.html']
+
     def test_missing_path(self, client, projects_dir):
         r = client.post('/api/projects/import', json={})
         _assert_error(r, 400, 'Source path is required')
@@ -119,6 +132,7 @@ class TestImport:
     def test_link_failure(self, client, projects_dir, tmp_path, monkeypatch):
         source = tmp_path / 'external'
         source.mkdir()
+        (source / 'package.json').write_text('{"scripts":{"dev":"vite"}}', encoding='utf-8')
 
         def fail(self, target):
             raise OSError('cannot link')
@@ -126,6 +140,12 @@ class TestImport:
         monkeypatch.setattr(Path, 'symlink_to', fail)
         r = client.post('/api/projects/import', json={'path': str(source)})
         _assert_error(r, 500, 'cannot link')
+
+    def test_other_html_entry_does_not_bypass_direct_import(self, client, projects_dir, tmp_path):
+        (tmp_path / 'about.html').write_text('<h1>About</h1>', encoding='utf-8')
+        response = client.post('/api/projects/import', json={'path': str(tmp_path), 'copy': True})
+        assert response.status_code == 400 and 'package.json' in response.get_json()['error']
+        assert not list(projects_dir.iterdir())
 
 
 class TestAnalyze:
@@ -147,4 +167,4 @@ class TestAnalyze:
         empty = tmp_path / 'empty'
         empty.mkdir()
         r = client.post('/api/projects/analyze', json={'path': str(empty)})
-        _assert_error(r, 400, 'Not a recognized project (no package.json, requirements.txt, or index.html)')
+        _assert_error(r, 400, 'Not a recognized project. Choose a frontend project with a package.json.')

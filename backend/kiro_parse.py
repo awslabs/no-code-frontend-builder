@@ -13,6 +13,7 @@ turn raw kiro-cli text into structured data.
   (used by ``kiro_integration.run_kiro_for_json``).
 - ``clean_kiro_output`` is the legacy prose-only helper built on
   ``parse_kiro_output``.
+- ``discovery_prose`` keeps Markdown lists and indentation outside CLI diffs.
 
 ``kiro_output`` is deliberately separate: its charter (see its docstring) is
 the shared noise-prefix filter and run-and-collect loop for services that
@@ -22,8 +23,10 @@ tied to event classification.
 
 import re
 import json
+from collections.abc import Iterable, Iterator
 
 from config import logger
+from kiro_output import is_kiro_noise
 
 
 def extract_json_object(text: str) -> dict | None:
@@ -75,16 +78,20 @@ def extract_json_object(text: str) -> dict | None:
 
 
 
-def parse_kiro_output(line: str) -> dict | None:
-    """Parse Kiro CLI output into structured data"""
-
+def strip_cli_controls(line: str) -> str:
     # Strip ANSI escape codes and control sequences
     clean = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', line)
     clean = re.sub(r'\[\?25[lh]', '', clean)  # cursor show/hide
     clean = re.sub(r'\[1G', '', clean)  # cursor position
-    clean = re.sub(r'\[2K', '', clean)  # clear line
-    clean = clean.strip()
+    return re.sub(r'\[2K', '', clean)  # clear line
 
+
+def parse_kiro_output(line: str) -> dict | None:
+    """Parse Kiro CLI output into structured data"""
+    return _classify_line(strip_cli_controls(line).strip())
+
+
+def _classify_line(clean: str) -> dict | None:
     # Empty after stripping
     if not clean:
         return None
@@ -153,7 +160,7 @@ def parse_kiro_output(line: str) -> dict | None:
     if '✓' in clean:
         return {'type': 'tool_complete', 'message': clean}
 
-    if clean.startswith('+') or clean.startswith('-') or clean.startswith('@@'):
+    if clean.startswith(('+', '-', '@@')):
         return None
 
     if '(using tool:' in clean:
@@ -224,4 +231,71 @@ def clean_kiro_output(line: str) -> str | None:
     if result and result.get('type') == 'output':
         return result.get('text')
     return None
+
+
+_DIFF_HUNK = re.compile(r'^@@ -\d+(?:,(\d{1,9}))? \+\d+(?:,(\d{1,9}))? @@')
+_LIST_ITEM = re.compile(r'^(?:[-+*]|\d+[.)])[ \t]+\S')
+
+
+def discovery_prose(lines: Iterable[str]) -> Iterator[str]:
+    """Yield Markdown lines, distinguishing list markers from unified diff rows."""
+    old = new = 0
+    in_tool = False
+    seen_prose = pending_blank = False
+    for raw in lines:
+        line = strip_cli_controls(re.sub(r'\x1b\[\?25[lh]', '', raw)).rstrip()
+        text = line.lstrip()
+        if text.startswith('>'):
+            # The first answer line can carry the CLI prompt marker.
+            line = re.sub(r'^(?:[ \t]*> ?)+', '', line)
+            text = line.lstrip()
+            if not text:
+                continue
+        if hunk := _DIFF_HUNK.match(text):
+            old, new = (int(n or '1') for n in hunk.groups())
+            continue
+        if text == r'\ No newline at end of file':
+            continue
+        # Counts end the hunk even when the very next answer line is "- prose".
+        # run_kiro_stream rstrips rows, so an empty diff context row arrives as "".
+        if old or new:
+            marker = line[:1] or ' '
+            if marker == ' ' and old and new:
+                old -= 1
+                new -= 1
+                continue
+            if marker == '-' and old:
+                old -= 1
+                continue
+            if marker == '+' and new:
+                new -= 1
+                continue
+            old = new = 0
+        if not text:
+            pending_blank = seen_prose
+            continue
+        if text.startswith('[tool]') or '(using tool:' in text:
+            in_tool = not text.startswith('[tool] status:')
+            continue
+        if re.match(r'^(?:- |✓ )?Completed in \d+(?:\.\d+)?(?:ms|s)\b', text):
+            in_tool = False
+            continue
+        if in_tool and re.match(r'^[+-]\s+\d+:(?:\s|$)', text):
+            continue
+        if text.startswith('diff --git ') or re.match(r'^index [0-9a-f]+\.\.[0-9a-f]+\b', text):
+            continue
+        if not _LIST_ITEM.match(text):
+            parsed = _classify_line(text)
+            # The build classifier also calls prose containing a check mark
+            # or "Completed in" a tool completion. Discovery needs the text.
+            prose_completion = (parsed and parsed['type'] == 'tool_complete'
+                                and not in_tool and not text.startswith('✓ '))
+            if not parsed or (parsed['type'] != 'output' and not prose_completion) or is_kiro_noise(text):
+                continue
+        in_tool = False
+        if pending_blank:
+            yield ''
+            pending_blank = False
+        yield line
+        seen_prose = True
 

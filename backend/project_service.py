@@ -15,7 +15,7 @@ from typing import Any
 from config import PROJECTS_DIR, logger
 from validation import (
     ProjectConfigError, validate_project_name, sanitize_project_name,
-    validate_path_within_directory, validate_project_config,
+    validate_path_within_directory, validate_project_config, validate_unlinked_project_path,
 )
 from process_manager import _stop_project_dev_server_locked
 from settings_service import (
@@ -531,6 +531,11 @@ def bulk_delete_projects(project_ids, app_state):
     }
 
 
+def _reject_html_only_source(source: Path) -> None:
+    if (source / 'index.html').is_file() and not (source / 'package.json').is_file():
+        raise InvalidRequest('HTML-only projects are not supported. Choose a frontend project with a package.json.')
+
+
 def import_project(request_data, app_state):
     """Import an external project into No-Code Frontend Builder."""
     source_path = request_data.get('path', '').strip()
@@ -559,6 +564,11 @@ def import_project(request_data, app_state):
         is_valid, error_msg = validate_project_name(project_name)
         if not is_valid:
             raise InvalidRequest(error_msg)
+
+    manifest = source / config.get('dev_cwd', '.') / 'package.json'
+    if not validate_unlinked_project_path(manifest, source) or not manifest.is_file():
+        _reject_html_only_source(source)
+        raise InvalidRequest('Choose a frontend project with a package.json in its start directory.')
 
     safe_name = sanitize_project_name(base_name)
 
@@ -630,6 +640,34 @@ def _import_project_locked(source, target, safe_name, project_name, copy_mode, c
         raise InternalError(str(e)) from e
 
 
+def _analyze_import_config(project_path: Path, app_state):
+    from import_analysis import analysis_workspace
+    from project_agent import agent_file_for
+
+    with analysis_workspace(project_path) as workspace:
+        config = None
+        # Keep the existing refusal of a linked/special agent path in a selected
+        # repo. Never load its agent or run either the CLI or fallback in that repo.
+        agent = agent_file_for(project_path, read_only=True)
+        if validate_unlinked_project_path(agent, project_path) and (not agent.exists() or agent.is_file()):
+            try:
+                config = run_kiro_for_json(load_prompt('analyze_project'), str(workspace), app_state,
+                                           timeout=90, read_only=True)
+            except KiroCliIncompatible as e:
+                logger.warning(f"[ANALYZE] Kiro not run for {project_path}; using local detection: {e}")
+        if config:
+            if config.get('has_backend') or config.get('type') in {'monorepo', 'express', 'flask', 'fastapi', 'django'}:
+                raise InvalidRequest('Only frontend projects can be imported')
+            try:
+                return validate_project_config(config)
+            except ProjectConfigError as e:
+                logger.warning(f"[ANALYZE] Rejected agent-authored config for {project_path}: {e}")
+        try:
+            return validate_project_config(fallback_project_detection(workspace))
+        except ProjectConfigError as e:
+            raise InvalidRequest('Could not analyze project') from e
+
+
 def analyze_project(request_data, app_state):
     """Analyze an external project using Kiro to determine how to run it — returns a generator."""
 
@@ -649,53 +687,19 @@ def analyze_project(request_data, app_state):
     has_package_json = (project_path / 'package.json').exists()
     has_requirements = (project_path / 'requirements.txt').exists()
     has_pyproject = (project_path / 'pyproject.toml').exists()
-    has_index_html = (project_path / 'index.html').exists()
+    _reject_html_only_source(project_path)
 
-    if not any([has_package_json, has_requirements, has_pyproject, has_index_html]):
-        raise InvalidRequest('Not a recognized project (no package.json, requirements.txt, or index.html)')
+    if not any([has_package_json, has_requirements, has_pyproject]):
+        raise InvalidRequest('Not a recognized project. Choose a frontend project with a package.json.')
 
     def generate():
         yield sse_event({'status': 'analyzing', 'message': 'Kiro is analyzing the project...'})
 
         try:
-            analysis_prompt = load_prompt('analyze_project')
-            # Analysis only reads the directory and returns JSON. The directory is
-            # an arbitrary, possibly untrusted repo whose README/config is read by
-            # the agent, so it must never get write or shell tools.
-            try:
-                config = run_kiro_for_json(analysis_prompt, str(project_path), app_state,
-                                           timeout=90, read_only=True)
-            except KiroCliIncompatible as e:
-                # Kiro is refused before it starts, but the local detection
-                # below needs no Kiro, so the import can still go ahead.
-                logger.warning(f"[ANALYZE] Kiro not run for {project_path}; using local detection: {e}")
-                config = None
-
-            if not config:
-                config = fallback_project_detection(project_path)
-
+            config = _analyze_import_config(project_path, app_state)
             if not config:
                 yield sse_event({'error': 'Could not analyze project'})
                 return
-
-            if config.get('has_backend') or config.get('type') in {'monorepo', 'express', 'flask', 'fastapi', 'django'}:
-                yield sse_event({'error': 'Only frontend projects can be imported'})
-                return
-
-            # The analysis output is LLM-authored from the contents of a
-            # third-party directory, so prompt injection in that directory can
-            # shape it. Validate before it is returned (and later re-submitted
-            # to import); on failure fall back to deterministic detection.
-            try:
-                config = validate_project_config(config)
-            except ProjectConfigError as e:
-                logger.warning(f"[ANALYZE] Rejected agent-authored config for {project_path}: {e}")
-                fallback = fallback_project_detection(project_path)
-                try:
-                    config = validate_project_config(fallback)
-                except ProjectConfigError:
-                    yield sse_event({'error': 'Could not analyze project'})
-                    return
 
             config['source_path'] = str(project_path)
             config['name'] = project_path.name
@@ -757,10 +761,12 @@ def fallback_project_detection(project_path: Path) -> dict | None:
                     'main_files': ['src/App.tsx', 'src/App.js']
                 })
 
-            if 'dev' in scripts:
+            if isinstance(scripts, dict) and scripts.get('dev'):
                 config['dev_command'] = 'npm run dev'
-            elif 'start' in scripts:
+            elif isinstance(scripts, dict) and scripts.get('start'):
                 config['dev_command'] = 'npm start'
+            else:
+                return None
 
             if 'typescript' in deps or (project_path / 'tsconfig.json').exists():
                 config['language'] = 'typescript'
@@ -768,6 +774,8 @@ def fallback_project_detection(project_path: Path) -> dict | None:
             config['description'] = pkg.get('description', f'{project_path.name} project')
 
         except json.JSONDecodeError:
-            pass
+            return None
+    else:
+        return None
 
     return config

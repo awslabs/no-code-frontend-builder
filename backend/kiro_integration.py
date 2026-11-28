@@ -39,7 +39,7 @@ from kiro_cli import (  # noqa: F401
     build_kiro_command, check_kiro_auth, list_kiro_models, list_kiro_agents,
     validate_model_choice, run_kiro_stream, run_kiro_for_json,
 )
-from kiro_parse import parse_kiro_output, extract_json_object, clean_kiro_output  # noqa: F401
+from kiro_parse import parse_kiro_output, extract_json_object, clean_kiro_output, discovery_prose  # noqa: F401
 
 
 def load_prompt(name: str) -> str:
@@ -590,10 +590,8 @@ def working_backwards_stream(request_data, app_state):
 
     def generate():
         try:
-            for line in run_kiro_stream(full_prompt, temp_dir, app_state, settings=settings):
-                clean_line = clean_kiro_output(line)
-                if clean_line:
-                    yield sse_event({'text': clean_line + chr(10)})
+            for line in discovery_prose(run_kiro_stream(full_prompt, temp_dir, app_state, settings=settings)):
+                yield sse_event({'text': line + '\n'})
             yield sse_event({'done': True})
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)

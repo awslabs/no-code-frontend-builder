@@ -22,7 +22,9 @@ IMPORTANT RULES:
 3. For Create React App, port is via PORT env var
 4. Analyze frontend-only projects. Do not return backend frameworks or monorepos.
 5. Look at the actual scripts in package.json to determine the correct dev_command.
-6. Check for .env files or config that might indicate required environment variables.
+6. If frontend source references a required environment variable, mention its name only.
+   Do not open or search .env files (including .env.*), inspect the process environment,
+   or include credential values in the response. If the names are unclear, omit them.
 7. dev_command and every install_commands[].cmd must start with npm, pnpm, yarn or bun and
    name a package script (run/start/install/ci). Never use npx, exec, dlx, a shell, an
    interpreter, or a path to a binary. dev_cwd and install cwd must be relative paths

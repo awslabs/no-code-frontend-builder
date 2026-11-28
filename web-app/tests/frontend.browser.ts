@@ -1278,7 +1278,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
       dev_command: 'npm run dev', dev_cwd: '.', port_arg: null, default_port: 5173,
       main_files: ['src/App.tsx'], install_commands: [], description: 'A demo app', notes: null,
     }
-    let analyzeFails = true
+    let analysis: 'http-error' | 'stream-error' | 'success' = 'http-error'
     const imports: { path: string; name: string; copy: boolean }[] = []
     await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
       const path = new URL(route.request().url()).pathname
@@ -1286,7 +1286,11 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
       if (route.request().method() === 'OPTIONS') {
         await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
       } else if (path === '/api/projects/analyze') {
-        const event = analyzeFails ? { error: 'No package.json found in that folder' } : { status: 'complete', config }
+        if (analysis === 'http-error') {
+          await route.fulfill({ status: 400, json: { error: 'HTML-only projects are not supported.' }, headers: cors })
+          return
+        }
+        const event = analysis === 'stream-error' ? { error: 'No package.json found in that folder' } : { status: 'complete', config }
         await route.fulfill({ body: `data: ${JSON.stringify(event)}\n\n`, contentType: 'text/event-stream', headers: cors })
       } else if (path === '/api/projects/import') {
         imports.push(route.request().postDataJSON() as never)
@@ -1308,7 +1312,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     // The Import button's hover hint states the prerequisites up front: on the
     // desktop app the folder picker opens before the dialog does.
     await page.getByRole('button', { name: 'Import Existing Project' }).hover()
-    await page.getByRole('tooltip').getByText(/package\.json or index\.html/).waitFor()
+    await page.getByRole('tooltip').getByText(/package\.json and a dev or start script/).waitFor()
     await page.getByRole('button', { name: 'Import Existing Project' }).click()
     await page.getByRole('heading', { name: 'Import Existing Project' }).waitFor()
 
@@ -1316,7 +1320,7 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     const prereqs = page.getByTestId('import-prereqs')
     await prereqs.getByText('Before you import').waitFor()
     for (const text of [/^Import only projects you trust\. Analysis sends project content to Kiro, and installs, previews and Kiro's commands run with your user account's access\.$/,
-      /Vite, Next\.js, Create React App, Remix or Astro/, /npm, pnpm, yarn or bun script/,
+      /HTML-only folders are not supported/, /npm, pnpm, yarn or bun script/,
       /work only in projects created here/, /Copy leaves the original untouched/]) {
       assert.equal(await prereqs.getByText(text).count(), 1, String(text))
     }
@@ -1325,10 +1329,14 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     const pathInput = page.getByPlaceholder('/path/to/your/project')
     await pathInput.fill('/tmp/demo-app')
     await page.getByRole('button', { name: 'Analyze', exact: true }).click()
+    await page.getByText('HTML-only projects are not supported.', { exact: true }).waitFor()
+    assert.equal(imports.length, 0)
+    analysis = 'stream-error'
+    await page.getByRole('button', { name: 'Analyze', exact: true }).click()
     await page.getByText('No package.json found in that folder', { exact: true }).waitFor()
 
     // A successful analysis renders the config card; copy mode is honored.
-    analyzeFails = false
+    analysis = 'success'
     await page.getByRole('button', { name: 'Analyze', exact: true }).click()
     await page.getByText('demo-app', { exact: true }).waitFor()
     await page.getByText('node • react • ts', { exact: true }).waitFor()

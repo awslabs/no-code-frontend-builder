@@ -30,7 +30,7 @@ export function useImportWizard(getDeps: () => ImportWizardDeps) {
 
   const openImportDialog = async () => {
     // Import is disabled on Windows for now: the imported-project start path
-    // can't launch npm.cmd (see Asana: "Import Existing Project broken on Windows")
+    // can't launch npm.cmd.
     const isWin = window.noCodeFrontendBuilder?.platform === 'win32' || navigator.platform?.startsWith('Win')
     if (isWin) {
       alert('Import Existing Project is not yet available on Windows.\n\nFor now, please create projects directly in No-Code Frontend Builder.')
@@ -62,6 +62,11 @@ export function useImportWizard(getDeps: () => ImportWizardDeps) {
 
     try {
       const response = await api.projects.analyzeStream(getDeps().apiUrl, path)
+      if (!response.ok) {
+        const body = await response.json().catch(() => null)
+        setImportError(typeof body?.error === 'string' ? body.error : `Project analysis failed (HTTP ${response.status}).`)
+        return
+      }
 
       await readSseStream<StreamEvent>(response, data => {
         if (data.status === 'complete' && data.config) {
