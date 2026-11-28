@@ -12,7 +12,7 @@
 
 # pytest 9.0.3 fixes PYSEC-2026-1845 (predictable /tmp/pytest-of-<user>
 # directories on shared Unix machines).
-pytest==9.0.3
+pytest==9.2.0
 ruff==0.13.3
 mypy==1.18.2
 pip-audit==2.10.1
