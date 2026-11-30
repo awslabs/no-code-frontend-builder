@@ -17,6 +17,12 @@ from project_files import authorized_project_root, iter_project_files
 import kiro_ide
 
 
+LAUNCH_FAILED_MESSAGE = (
+    'Kiro IDE could not be started. Try again, or open the project folder '
+    'from Kiro IDE (File > Open Folder).'
+)
+
+
 def export_project_zip(project_id, app_state):
     """Export the entire project as a ZIP file — returns (zip_buffer, filename) or raises ApiError."""
     project = app_state.get_project(project_id)
@@ -72,10 +78,11 @@ def open_in_kiro(project_id, app_state):
     abs_path = str(project_path.resolve())
     try:
         cmd = kiro_ide.launch_command(abs_path)
-    except kiro_ide.UnsupportedLaunchPath as e:
+    except kiro_ide.UnsupportedLaunchPath:
         # Kiro IDE is installed; only this folder's path cannot be handed to
-        # its batch-file launcher. Nothing has been started.
-        return {'error': str(e), 'installed': True}, 409
+        # its batch-file launcher. Nothing has been started. The fixed
+        # message is returned, not the exception text.
+        return {'error': kiro_ide.BATCH_PATH_MESSAGE, 'installed': True}, 409
     if cmd is None:
         return {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}, 409
 
@@ -84,8 +91,10 @@ def open_in_kiro(project_id, app_state):
         return {'status': 'ok', 'path': abs_path}
     except FileNotFoundError:
         return {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}, 409
-    except (OSError, subprocess.SubprocessError) as e:
-        return {'error': str(e)}, 500
+    except (OSError, subprocess.SubprocessError):
+        # The exception text names the launcher and project paths and OS
+        # detail; the client gets a fixed, actionable message instead.
+        return {'error': LAUNCH_FAILED_MESSAGE}, 500
 
 
 # ---------------------------------------------------------------------------

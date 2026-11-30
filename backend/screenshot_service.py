@@ -30,6 +30,13 @@ _SCREENSHOT_PATTERNS = ('*.png', '*.jpg', '*.jpeg')
 # Only names this service generates: no separators, no traversal.
 _SCREENSHOT_NAME_RE = re.compile(r'^screenshot_(?:manual|auto)_\d{8}_\d{6}_\d{6}(?:_\d+)?(?:-annotated(?:_\d+)?)?\.(?:png|jpe?g)$')
 _LINKED_SCREENSHOTS_DIR = 'Screenshots directory is a link'
+# Shown for any write failure instead of the OSError text, which carries the
+# absolute project path and OS detail; save_screenshots_bulk copies it into
+# each failed item, so the batch response stays free of that detail too.
+_SAVE_FAILED_MESSAGE = (
+    'Failed to save image. Check that the project folder is writable and the '
+    'disk has free space, then try again.'
+)
 
 
 def _screenshots_dir(project_path):
@@ -165,8 +172,8 @@ def save_screenshot(project_id, request_data, app_state):
         return {'error': 'Screenshot path is a link'}, 400
     try:
         filepath.write_bytes(image_bytes)
-    except OSError as e:
-        return {'error': f'Failed to save image: {str(e)}'}, 500
+    except OSError:
+        return {'error': _SAVE_FAILED_MESSAGE}, 500
 
     metadata = {
         'filename': filename,

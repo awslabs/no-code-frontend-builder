@@ -270,13 +270,22 @@ def update(project_id: str, **changes) -> dict:
 def remove(project_id, *, instance_id: str | None = None) -> bool:
     """Delete the record. With ``instance_id``, only if it still carries it.
 
+    Only the record's own entry is unlinked. A linked catalog directory is
+    refused before anything in it is read or unlinked, with or without
+    ``instance_id``: a record reached through it is not the app's. A missing
+    catalog directory is left missing; there is simply nothing to remove.
+
     Returns True when a record was removed. Raises ``OSError`` if it could
-    not be.
+    not be, including when the catalog directory is linked.
     """
     path = _record_path(project_id)
     if path is None:
         return False
     with _LOCK:
+        # Checked directly, not through ``_verified_dir``: removing a record
+        # must never create the catalog directory.
+        if _catalog_dir_is_linked():
+            raise OSError(errno.ELOOP, 'Refusing a linked project catalog directory', str(CATALOG_DIR))
         if instance_id is not None:
             current = _read(path)
             if current is None or current['instance_id'] != instance_id:
@@ -288,27 +297,59 @@ def remove(project_id, *, instance_id: str | None = None) -> bool:
         return True
 
 
-def move(old_id: str, new_id: str, *, keep_source: bool = False) -> None:
-    """Carry a record to a renamed project, replacing anything at ``new_id``.
+class RecordExists(FileExistsError):
+    """A rename destination already has a catalog entry (``move`` with
+    ``keep_source``)."""
+
+
+def _entry_exists(path: Path) -> bool:
+    """Whether anything, a dangling link included, is at ``path``. Only a
+    missing entry is absence; any other error is raised."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def move(old_id: str, new_id: str, *, keep_source: bool = False) -> dict | None:
+    """Carry a record to a renamed project.
 
     The record moves unchanged, ``dir_identity`` and ``link`` included: a
     rename moves the same directory (or link), so its identity, and a link's
-    target, still match.
+    target, still match. A linked catalog directory is refused with
+    ``OSError`` before anything is read or changed.
 
-    With no record at ``old_id``, a stale record at ``new_id`` is removed so
-    the renamed project does not inherit it.
+    Without ``keep_source`` the record replaces anything at ``new_id`` and
+    the one at ``old_id`` is removed; with no record at ``old_id``, a stale
+    record at ``new_id`` is removed so the renamed project does not inherit
+    it. Returns None.
+
+    In both modes an unreadable source record is an error, not an absence.
+    With ``keep_source`` (the first step of a project rename), an occupied
+    destination raises ``RecordExists``. Return the staged record, or None
+    for a legacy project, so rollback can remove just the staged instance.
     """
     old_path, new_path = _record_path(old_id), _record_path(new_id)
     if old_path is None or new_path is None:
         raise OSError(errno.EINVAL, 'Invalid project id for the catalog', f'{old_id} -> {new_id}')
     with _LOCK:
-        record = _read(old_path)
+        if _catalog_dir_is_linked():
+            raise OSError(errno.ELOOP, 'Refusing a linked project catalog directory', str(CATALOG_DIR))
+        if keep_source and _entry_exists(new_path):
+            raise RecordExists(errno.EEXIST, 'A catalog record already exists', new_path.name)
+        if not _entry_exists(old_path):
+            if not keep_source:
+                new_path.unlink(missing_ok=True)
+            return None
+        record = _read(old_path, strict_binding=True)
         if record is None:
-            new_path.unlink(missing_ok=True)
-            return
+            raise OSError(errno.EINVAL, 'Refusing an unreadable or invalid catalog record', old_path.name)
         _write_atomic(new_path, record)
-        if not keep_source:
-            old_path.unlink(missing_ok=True)
+        if keep_source:
+            return record
+        old_path.unlink(missing_ok=True)
+        return None
 
 
 def restore_run_config(project: dict) -> None:

@@ -398,30 +398,52 @@ def _rename_project_locked(project_id, new_id, app_state, new_name=None):
         return {'status': 'ok', 'project_id': project_id, 'renamed': False}
 
     target = PROJECTS_DIR / new_id
-    if target.exists():
+    # Any entry at the name is occupied, a dangling link included (a rename
+    # of a link would replace it). Only a missing entry is free.
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise InternalError('Could not rename the project folder') from e
+    else:
         raise Conflict(f'A project named "{new_id}" already exists')
 
     if not validate_path_within_directory(target, PROJECTS_DIR):
         raise InvalidRequest('Invalid project name')
 
     linked_import = _is_link(project_path)
-    if project:
-        # The folder path changes, so any running dev server must be stopped
-        _stop_project_dev_server_locked(project_id, app_state)
-        time.sleep(0.3)
 
-    # Establish the destination binding first. A failed catalog write leaves
-    # the original folder and record intact, rather than making it a legacy folder.
+    # Establish the destination binding first, before anything else changes.
+    # A refused or failed catalog step leaves the original folder, record
+    # and dev server as they were, rather than making it a legacy folder. An
+    # existing destination record is never replaced, and an unreadable
+    # source record is not taken for a project without one.
     try:
-        project_catalog.move(project_id, new_id, keep_source=True)
+        staged = project_catalog.move(project_id, new_id, keep_source=True)
+    except project_catalog.RecordExists as e:
+        raise Conflict(f'A project named "{new_id}" already exists') from e
     except OSError as e:
         raise InternalError('Could not record the renamed project') from e
+    # Undo removes only the record this rename wrote (same instance id),
+    # never one put at either id by anything else.
+    staged_instance = staged['instance_id'] if staged else None
     try:
+        if project:
+            # The folder path changes, so any running dev server must be stopped
+            _stop_project_dev_server_locked(project_id, app_state)
+            time.sleep(0.3)
         project_path.rename(target)
     except OSError as e:
-        _forget_catalog_record(new_id)
+        if staged_instance:
+            _forget_catalog_record(new_id, staged_instance)
         raise InternalError('Could not rename the project folder') from e
-    _forget_catalog_record(project_id)
+    except BaseException:
+        if staged_instance:
+            _forget_catalog_record(new_id, staged_instance)
+        raise
+    if staged_instance:
+        _forget_catalog_record(project_id, staged_instance)
     # The moved slot is checked again before anything is written through it.
     renamed_root = authorized_project_root(new_id, None, projects_dir=PROJECTS_DIR)
     if renamed_root is not None:
