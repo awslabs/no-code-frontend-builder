@@ -1,5 +1,10 @@
 # No-Code Frontend Builder
 
+> **For local prototyping only. Do not use the builder in production.**
+> Builds and previews run with your user account's permissions, not in a sandbox.
+> Before deploying a generated app, review its source and dependencies, test it,
+> and address any security issues. See [Security](#security) for details.
+
 No-Code Frontend Builder is a desktop app for turning a product idea or
 specification into a working React frontend. Use it when you want to try a
 workflow, compare layouts, or give engineering more than a written description
@@ -15,13 +20,14 @@ your own unsigned DMG. The first build downloads public dependencies. No AWS
 credentials are needed. Install and sign in to Kiro CLI separately when
 you're ready to generate or edit a project.
 
-For example, a community workshop could prototype a stockroom desk: receive
-a delivery, see the on-hand count change, and check which supplies still
-need reordering.
+For a first build, try this in **Describe**: *Build a stockroom desk with
+three mock supplies. Show each supply's on-hand count and a Receive delivery
+button that adds one unit.* In the preview, click the button for one supply
+and check that only its count increases.
 
-The application uses an installed `kiro-cli` at the point where a build, chat
-edit, specification, or discovery conversation requires it. It runs locally
-and does not collect telemetry.
+The desktop app runs locally and does not collect telemetry. That does not
+mean AI features work offline: the app passes prompts and relevant project
+content to Kiro CLI for generation, edits, and import analysis.
 
 ## Features
 
@@ -38,8 +44,9 @@ and does not collect telemetry.
 ## Requirements
 
 - macOS, or Windows with WSL for Kiro CLI
-- Kiro CLI, signed in with `kiro-cli login` for generation and chat. On
-  Windows, install and sign in inside your default WSL distribution.
+- [Kiro CLI](https://kiro.dev/docs/getting-started/installation/), signed in
+  with `kiro-cli login` for generation and chat. On Windows, install and sign
+  in inside your default WSL distribution.
 - For source development: Node.js 24 and Python 3.12 (the versions used in CI)
 
 The desktop app stores generated projects under your Documents folder:
@@ -133,10 +140,8 @@ applies to project discussions and contributions.
 
 ## Security
 
-This is sample, non-production software. Review, test, and secure generated
-code before production use. Do not put secrets or sensitive data in prompts or
-generated projects without independently assessing the resulting code and data
-flow.
+Use synthetic data for prototypes. Keep secrets and sensitive data out of
+prompts, project files, and reference images.
 
 The application runs a local backend, starts local development servers for
 previews, and invokes an installed Kiro CLI for generation workflows.
