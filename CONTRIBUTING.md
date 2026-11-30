@@ -132,9 +132,11 @@ python -m ruff check .
 python -m mypy .
 ```
 
-For dependency
-changes, run `npm audit` in `web-app/`, `desktop/`, and
-`backend/trusted_parser/`, and run
+For dependency changes, run `npm audit` in `web-app/`, `desktop/`,
+`backend/trusted_parser/`, and `template/frontend-template/`. Include
+development dependencies in this local check: users install the template's
+build tools when they run a generated project. From the repository root,
+with the Python development environment active, also run
 `pip-audit --disable-pip -r backend/requirements.txt -r backend/requirements-dev.txt`
 (pip-audit comes from the development lock).
 If you add or update a dependency, say so in the pull request: maintainers
@@ -152,12 +154,10 @@ the user or machine level; `package-lock.json` should contain no `resolved`
 URL pointing anywhere else. Python requirements are compiled against
 `https://pypi.org/simple` with hashes and without emitting an index URL (see
 the header of `backend/requirements.txt`). The generated-project template
-(`template/frontend-template/`) commits its lockfile too, because that
-lockfile is copied into every new project: the twelve exact pins in its
-`package.json` control twelve of roughly 130 installed packages, and the
-lockfile is what holds the rest still so every new project starts from the
-same audited set. It has no `.npmrc` registry pin, since generated projects
-are the user's own and may be built behind a corporate mirror; npm rewrites
+(`template/frontend-template/`) commits its lockfile too. Its `package.json`
+pins direct dependencies; its lockfile pins transitive dependencies and is
+copied into every new project. It has no `.npmrc` registry pin, since
+generated projects are the user's own and may be built behind a corporate mirror; npm rewrites
 the lockfile's public-registry URLs to the configured mirror on install. The
 app runs `npm install` in generated projects (not `npm ci`) because they add
 dependencies during implementation, and `npm install` honours the lockfile
@@ -167,8 +167,10 @@ and commit both.
 
 Continuous integration (`.github/workflows/ci.yml`) runs the backend suite
 with ruff and mypy, the web-app lint/type-check/tests/build, the Electron
-tests, the dependency audits, and a check that every committed lockfile entry
-resolves from the public npm registry.
+tests, and dependency checks. CI runs `npm audit --omit=dev` for the
+renderer, desktop, and trusted parser, audits both Python locks, and checks
+the public registry URLs in all four JavaScript lockfiles. The registry
+check is not a vulnerability audit of the template.
 
 Packaged builds must use the supported build scripts in `desktop/`. Application
 dependencies use `npm ci`; do not replace generated-project `npm install`
