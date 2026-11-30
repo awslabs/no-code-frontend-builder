@@ -7,7 +7,7 @@ import difflib
 from pathlib import Path
 
 from errors import InvalidRequest, NotFound
-from project_files import iter_project_files, resolve_project_path
+from project_files import authorized_project_root, iter_project_files
 from snapshot_service import _is_valid_snapshot_timestamp, _read_metadata, _require_safe_path
 from validation import validate_unlinked_project_path
 
@@ -54,9 +54,9 @@ def get_snapshot_diff(project_id: str, timestamp: str, app_state, *, expand_coll
         raise InvalidRequest('Invalid snapshot timestamp')
 
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     snapshot_dir = project_path / '.history' / timestamp

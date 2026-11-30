@@ -21,7 +21,7 @@ from config import logger
 from screenshot_service import route_thumbnails
 from trusted_source_parser import MAX_SOURCE_BYTES, ParserUnavailable, parse_routes_batch, parser_revision
 from validation import validate_unlinked_project_path
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 
 # Parsed routes keyed by (parser revision, SHA-256 of the file's bytes). Keying
 # on content rather than path or mtime means edits, renames, additions and
@@ -111,11 +111,14 @@ def _parse_files(files: list[Path]) -> list[list[dict]]:
 def get_project_routes(project_id: str, app_state) -> dict | None:
     """Return all discovered React Router routes for a project."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
+    return _project_routes_at(project_path)
 
+
+def _project_routes_at(project_path: Path) -> dict:
     src_dir = project_path / 'src'
     if not src_dir.exists() or not validate_unlinked_project_path(src_dir, project_path):
         return {'routes': []}
@@ -499,11 +502,12 @@ def extract_edges(src_dir: Path, routes: list[dict]) -> tuple[list[dict], int]:
 
 def get_navigation_map(project_id: str, app_state) -> dict | None:
     """Routes plus edges, unresolved link count, and route → thumbnail filename."""
-    base = get_project_routes(project_id, app_state)
-    if base is None:
-        return None
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
+        return None
+    # One root for the routes, the edges and the thumbnails.
+    base = _project_routes_at(project_path)
     src_dir = project_path / 'src'
     # Edges resolve against every route, redirects included: the catch-all is
     # what absorbs links to paths no concrete route claims. Only the node list

@@ -6,7 +6,7 @@ const { spawn, execSync, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
-const { getNodePath, getNpmPath, getPythonPath } = require('./runtime-paths');
+const { getNodePath, getNpmPath, getPythonPath, prependBundledPathDirs } = require('./runtime-paths');
 const { createBackendProcess, createQuitHandler } = require('./backend-process');
 const { registerIpcHandlers } = require('./ipc-handlers');
 const { readBuilderThemePreference, resolveBuilderTheme, backgroundColorFor } = require('./builder-theme');
@@ -251,30 +251,48 @@ function checkKiroCli() {
     };
   }
 
-  // macOS/Linux
+  // macOS/Linux. A kiro-cli that is found is returned as an absolute path:
+  // the backend starts it with a project folder as the working directory,
+  // where a relative path (a relative override, or `which` answering through
+  // a relative PATH entry) would name a different file. A relative path is
+  // made absolute against the directory it was just found from; an absolute
+  // one is kept as it is. Its folder goes on PATH only as a single absolute
+  // entry (prependBundledPathDirs): never '.', a relative folder, or a name
+  // containing ':', which would split into several entries.
+  const absoluteKiroPath = (p) => (path.isAbsolute(p) ? p : path.resolve(process.cwd(), p));
+  const prependKiroDir = (kiroPath) => {
+    const nextPath = prependBundledPathDirs([path.dirname(kiroPath)], process.env.PATH,
+      { platform: process.platform });
+    if (nextPath !== undefined) process.env.PATH = nextPath;
+  };
+
   const override = process.env.NO_CODE_FRONTEND_BUILDER_KIRO_BIN;
   if (override && fs.existsSync(override)) {
-    log.info(`kiro-cli using NO_CODE_FRONTEND_BUILDER_KIRO_BIN override: ${override}`);
-    process.env.PATH = `${path.dirname(override)}:${process.env.PATH}`;
-    return { available: true, useWsl: false, path: override };
+    const overridePath = absoluteKiroPath(override);
+    log.info(`kiro-cli using NO_CODE_FRONTEND_BUILDER_KIRO_BIN override: ${override}` +
+      (overridePath === override ? '' : ` (${overridePath})`));
+    prependKiroDir(overridePath);
+    return { available: true, useWsl: false, path: overridePath };
   }
 
   // Ask the user's login shell first, so the app runs the same kiro-cli as
   // their Terminal even when it lives outside the probed folders or an older
-  // copy sits in one of them (see kiro-cli-path.js).
+  // copy sits in one of them (see kiro-cli-path.js). Its answer is already
+  // an absolute path.
   const viaShell = findKiroCliViaLoginShell();
   if (viaShell) {
-    process.env.PATH = `${path.dirname(viaShell.path)}:${process.env.PATH}`;
+    prependKiroDir(viaShell.path);
     log.info(`kiro-cli resolved via login shell (${viaShell.shell} ${viaShell.flags}): ${viaShell.path}`);
     return { available: true, useWsl: false, path: viaShell.path };
   }
 
-  // Then `which`, with the app's own PATH.
+  // Then `which`, with the app's own PATH (left as it is).
   try {
     const resolved = execSync('which kiro-cli', { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
     if (resolved) {
-      log.info(`kiro-cli resolved via which: ${resolved}`);
-      return { available: true, useWsl: false, path: resolved };
+      const whichPath = absoluteKiroPath(resolved);
+      log.info(`kiro-cli resolved via which: ${whichPath}`);
+      return { available: true, useWsl: false, path: whichPath };
     }
   } catch {}
 
@@ -288,9 +306,10 @@ function checkKiroCli() {
   ];
   for (const p of possiblePaths) {
     if (fs.existsSync(p)) {
-      process.env.PATH = `${path.dirname(p)}:${process.env.PATH}`;
-      log.info(`kiro-cli found via fallback: ${p}`);
-      return { available: true, useWsl: false, path: p };
+      const found = absoluteKiroPath(p);
+      prependKiroDir(found);
+      log.info(`kiro-cli found via fallback: ${found}`);
+      return { available: true, useWsl: false, path: found };
     }
   }
 
@@ -313,9 +332,12 @@ function setupEnvironment() {
   const nodePath = path.dirname(getNodePath());
   const pythonPath = path.dirname(getPythonPath());
   
-  // Add bundled tools to PATH (use ; on Windows, : on Unix)
-  const pathSep = isWindows ? ';' : ':';
-  process.env.PATH = `${nodePath}${pathSep}${pythonPath}${pathSep}${process.env.PATH}`;
+  // Add bundled tools to PATH (use ; on Windows, : on Unix), Node first. A
+  // runtime that is not bundled resolves to a bare command whose dirname is
+  // '.'; it is left to the inherited PATH rather than added as an entry.
+  const nextPath = prependBundledPathDirs([nodePath, pythonPath], process.env.PATH,
+    { platform: process.platform });
+  if (nextPath !== undefined) process.env.PATH = nextPath;
   
   log.info('Platform:', process.platform);
   log.info('Node path:', nodePath);

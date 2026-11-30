@@ -44,7 +44,7 @@ def test_upload_logs_description_length_not_content(tmp_path, monkeypatch, caplo
     """The description is user text; the log records its length only."""
     project = tmp_path / 'proj'
     project.mkdir()
-    monkeypatch.setattr(ris, 'resolve_project_path', lambda *_a, **_k: project)
+    monkeypatch.setattr(ris, 'authorized_project_root', lambda *_a, **_k: project)
 
     class _State:
         def get_project(self, _pid):
@@ -63,7 +63,7 @@ def test_list_returns_image_data_url(tmp_path, monkeypatch):
     can show persisted thumbnails, not only freshly-added ones."""
     project = tmp_path / 'proj'
     project.mkdir()
-    monkeypatch.setattr(ris, 'resolve_project_path', lambda *_a, **_k: project)
+    monkeypatch.setattr(ris, 'authorized_project_root', lambda *_a, **_k: project)
 
     class _State:
         def get_project(self, _pid):
@@ -83,7 +83,7 @@ def test_list_prunes_missing_files(tmp_path, monkeypatch):
     """An entry whose file was removed is dropped from the list and manifest."""
     project = tmp_path / 'proj'
     project.mkdir()
-    monkeypatch.setattr(ris, 'resolve_project_path', lambda *_a, **_k: project)
+    monkeypatch.setattr(ris, 'authorized_project_root', lambda *_a, **_k: project)
 
     class _State:
         def get_project(self, _pid):

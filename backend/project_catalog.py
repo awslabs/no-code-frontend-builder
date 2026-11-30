@@ -32,6 +32,16 @@ what the app must not take from the project itself:
   elsewhere) does not inherit them. A rename keeps the identity (same
   directory, same inode). A record without one grants nothing beyond the
   defaults.
+- ``link``: the evidence that the project is a linked import, written by
+  the import once its link is in place and never by a settings save:
+  ``{'type': 'linked_import', 'target': <canonical folder the user
+  selected>, 'identity': <its [st_dev, st_ino]>}``. A link at the project's
+  slot in the projects folder is followed only while it still resolves to
+  exactly that folder and the folder still has that identity
+  (``project_files.authorized_project_root``). An identity alone is not
+  enough (inode numbers are reused), and a link without this evidence is
+  never followed. ``dir_identity`` is the trust grant's identity; changing
+  it never changes the adoption.
 
 Records are written with ``safe_write.write_text_atomic``: a fresh temporary
 file in the verified catalog directory, then ``os.replace``. Unreadable or
@@ -52,7 +62,8 @@ from safe_write import write_text_atomic
 from validation import validate_project_id
 
 CATALOG_DIR = DATA_DIR / 'project-catalog'
-FIELDS = ('instance_id', 'tool_trust', 'agent', 'run_config', 'dir_identity')
+FIELDS = ('instance_id', 'tool_trust', 'agent', 'run_config', 'dir_identity', 'link')
+LINKED_IMPORT = 'linked_import'
 _INSTANCE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 # Serializes read-modify-write of records within this process.
 _LOCK = threading.RLock()
@@ -100,6 +111,29 @@ def same_directory(recorded, path) -> bool:
     return recorded is not None and directory_identity(path) == recorded
 
 
+def _coerce_link(value) -> dict | None:
+    """Linked-import evidence in its one valid shape, or None."""
+    if not isinstance(value, dict) or value.get('type') != LINKED_IMPORT:
+        return None
+    target = value.get('target')
+    identity = _coerce_identity(value.get('identity'))
+    if (not isinstance(target, str) or not target or '\0' in target
+            or not os.path.isabs(target) or os.path.normpath(target) != target
+            or identity is None):
+        return None
+    return {'type': LINKED_IMPORT, 'target': target, 'identity': identity}
+
+
+def linked_import_evidence(target: str, identity) -> dict:
+    """The ``link`` value for a linked import of the canonical folder
+    ``target`` whose identity is ``identity``. Raises ``ValueError`` for
+    anything that is not a canonical absolute path and a known identity."""
+    evidence = _coerce_link({'type': LINKED_IMPORT, 'target': target, 'identity': identity})
+    if evidence is None:
+        raise ValueError('A linked import needs a canonical folder and its identity')
+    return evidence
+
+
 def _catalog_dir_is_linked() -> bool:
     return _is_link(CATALOG_DIR)
 
@@ -123,7 +157,7 @@ def _write_atomic(path: Path, record: dict) -> None:
     write_text_atomic(path, json.dumps(record, indent=2) + '\n', root=directory.parent)
 
 
-def _read(path: Path) -> dict | None:
+def _read(path: Path, *, strict_binding: bool = False) -> dict | None:
     try:
         if _catalog_dir_is_linked() or path.is_symlink() or not path.is_file():
             return None
@@ -137,12 +171,18 @@ def _read(path: Path) -> dict | None:
     if not isinstance(instance_id, str) or not _INSTANCE_ID_RE.match(instance_id):
         logger.warning(f"[CATALOG] Ignoring record without a valid instance id: {path.name}")
         return None
+    identity = _coerce_identity(data.get('dir_identity'))
+    link = _coerce_link(data.get('link'))
+    if strict_binding and ((data.get('dir_identity') is not None and identity is None)
+                           or (data.get('link') is not None and link is None)):
+        return None
     return {
         'instance_id': instance_id,
         'tool_trust': data['tool_trust'] if isinstance(data.get('tool_trust'), str) else '',
         'agent': data['agent'] if isinstance(data.get('agent'), str) else '',
         'run_config': data['run_config'] if isinstance(data.get('run_config'), dict) else None,
-        'dir_identity': _coerce_identity(data.get('dir_identity')),
+        'dir_identity': identity,
+        'link': link,
     }
 
 
@@ -153,6 +193,27 @@ def get(project_id) -> dict | None:
         return None
     with _LOCK:
         return _read(path)
+
+
+def ordinary_directory_allowed(project_id: str, directory: Path) -> bool:
+    """Only an absent record denotes a legacy folder; an unreadable record does not."""
+    path = _record_path(project_id)
+    if path is None:
+        return False
+    with _LOCK:
+        if _catalog_dir_is_linked():
+            return False
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        record = _read(path, strict_binding=True)
+        if record is None or record['link'] is not None:
+            return False
+        identity = record['dir_identity']
+        return identity is None or same_directory(identity, directory)
 
 
 def instance_id(project_id) -> str | None:
@@ -177,6 +238,7 @@ def create(project_id: str, *, tool_trust: str, agent: str = '', run_config: dic
         'agent': agent,
         'run_config': run_config or None,
         'dir_identity': _coerce_identity(dir_identity),
+        'link': None,
     }
     with _LOCK:
         _write_atomic(path, record)
@@ -194,9 +256,12 @@ def update(project_id: str, **changes) -> dict:
         raise OSError(errno.EINVAL, 'Invalid project id for the catalog', str(project_id))
     if 'dir_identity' in changes:
         changes['dir_identity'] = _coerce_identity(changes['dir_identity'])
+    if 'link' in changes:
+        changes['link'] = _coerce_link(changes['link'])
     with _LOCK:
         record = _read(path) or {'instance_id': uuid.uuid4().hex, 'tool_trust': '',
-                                 'agent': '', 'run_config': None, 'dir_identity': None}
+                                 'agent': '', 'run_config': None, 'dir_identity': None,
+                                 'link': None}
         record.update(changes)
         _write_atomic(path, record)
         return record
@@ -205,13 +270,22 @@ def update(project_id: str, **changes) -> dict:
 def remove(project_id, *, instance_id: str | None = None) -> bool:
     """Delete the record. With ``instance_id``, only if it still carries it.
 
+    Only the record's own entry is unlinked. A linked catalog directory is
+    refused before anything in it is read or unlinked, with or without
+    ``instance_id``: a record reached through it is not the app's. A missing
+    catalog directory is left missing; there is simply nothing to remove.
+
     Returns True when a record was removed. Raises ``OSError`` if it could
-    not be.
+    not be, including when the catalog directory is linked.
     """
     path = _record_path(project_id)
     if path is None:
         return False
     with _LOCK:
+        # Checked directly, not through ``_verified_dir``: removing a record
+        # must never create the catalog directory.
+        if _catalog_dir_is_linked():
+            raise OSError(errno.ELOOP, 'Refusing a linked project catalog directory', str(CATALOG_DIR))
         if instance_id is not None:
             current = _read(path)
             if current is None or current['instance_id'] != instance_id:
@@ -223,25 +297,59 @@ def remove(project_id, *, instance_id: str | None = None) -> bool:
         return True
 
 
-def move(old_id: str, new_id: str) -> None:
-    """Carry a record to a renamed project, replacing anything at ``new_id``.
+class RecordExists(FileExistsError):
+    """A rename destination already has a catalog entry (``move`` with
+    ``keep_source``)."""
 
-    The record moves unchanged, ``dir_identity`` included: a rename moves
-    the same directory (or link), so its identity still matches.
 
-    With no record at ``old_id``, a stale record at ``new_id`` is removed so
-    the renamed project does not inherit it.
+def _entry_exists(path: Path) -> bool:
+    """Whether anything, a dangling link included, is at ``path``. Only a
+    missing entry is absence; any other error is raised."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def move(old_id: str, new_id: str, *, keep_source: bool = False) -> dict | None:
+    """Carry a record to a renamed project.
+
+    The record moves unchanged, ``dir_identity`` and ``link`` included: a
+    rename moves the same directory (or link), so its identity, and a link's
+    target, still match. A linked catalog directory is refused with
+    ``OSError`` before anything is read or changed.
+
+    Without ``keep_source`` the record replaces anything at ``new_id`` and
+    the one at ``old_id`` is removed; with no record at ``old_id``, a stale
+    record at ``new_id`` is removed so the renamed project does not inherit
+    it. Returns None.
+
+    In both modes an unreadable source record is an error, not an absence.
+    With ``keep_source`` (the first step of a project rename), an occupied
+    destination raises ``RecordExists``. Return the staged record, or None
+    for a legacy project, so rollback can remove just the staged instance.
     """
     old_path, new_path = _record_path(old_id), _record_path(new_id)
     if old_path is None or new_path is None:
         raise OSError(errno.EINVAL, 'Invalid project id for the catalog', f'{old_id} -> {new_id}')
     with _LOCK:
-        record = _read(old_path)
+        if _catalog_dir_is_linked():
+            raise OSError(errno.ELOOP, 'Refusing a linked project catalog directory', str(CATALOG_DIR))
+        if keep_source and _entry_exists(new_path):
+            raise RecordExists(errno.EEXIST, 'A catalog record already exists', new_path.name)
+        if not _entry_exists(old_path):
+            if not keep_source:
+                new_path.unlink(missing_ok=True)
+            return None
+        record = _read(old_path, strict_binding=True)
         if record is None:
-            new_path.unlink(missing_ok=True)
-            return
+            raise OSError(errno.EINVAL, 'Refusing an unreadable or invalid catalog record', old_path.name)
         _write_atomic(new_path, record)
+        if keep_source:
+            return record
         old_path.unlink(missing_ok=True)
+        return None
 
 
 def restore_run_config(project: dict) -> None:

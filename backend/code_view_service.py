@@ -14,7 +14,7 @@ through chat, inline text editing, or Kiro IDE.
 from pathlib import Path
 
 from errors import InvalidRequest, NotFound
-from project_files import is_excluded, iter_project_files, resolve_project_path
+from project_files import authorized_project_root, is_excluded, iter_project_files
 from validation import validate_unlinked_project_path
 
 MAX_FILE_BYTES = 1024 * 1024
@@ -28,9 +28,10 @@ _LANGUAGES = {
 _TEXT_FILENAMES = {'.gitignore', '.env.example', 'LICENSE', 'README'}
 
 
-def _resolve_project_path(project_id, app_state) -> Path:
+def _resolve_project_path(project_id, app_state) -> Path | None:
+    """The project's authorized root, or None (see ``authorized_project_root``)."""
     project = app_state.get_project(project_id)
-    return resolve_project_path(project_id, project=project)
+    return authorized_project_root(project_id, project)
 
 
 def language_for(name: str) -> str:
@@ -115,7 +116,7 @@ def build_tree(project_path: Path) -> list[dict]:
 
 def list_project_files(project_id, app_state):
     project_path = _resolve_project_path(project_id, app_state)
-    if not project_path.exists():
+    if project_path is None:
         return None
     return {'tree': build_tree(project_path), 'dirs': list(CODE_VIEW_DIRS)}
 
@@ -139,7 +140,7 @@ def resolve_readable_file(project_path: Path, rel: str) -> Path | None:
 
 def get_project_file(project_id, rel: str, app_state):
     project_path = _resolve_project_path(project_id, app_state)
-    if not project_path.exists():
+    if project_path is None:
         return None
     target = resolve_readable_file(project_path, rel)
     if target is None:

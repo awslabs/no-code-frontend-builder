@@ -19,16 +19,21 @@ do, the marker records what it does instead, and the marker must be removed
 in the commit that fixes it.
 """
 
+import errno
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 import export_service
+import kiro_ide
 import kiro_integration
 import mock_data_service
 import process_manager
 import project_files
 import reference_image_service
+import screenshot_service
 import snapshot_service
 import version_preview_service
 from errors import ApiError
@@ -56,6 +61,41 @@ def _assert_error(response, status, message):
     assert response.get_json() == {'error': message}
 
 
+# Synthetic stand-ins for the detail a real OS or launcher failure carries:
+# the error text and an absolute path. Neither may reach the client.
+_RAW_DETAIL = 'SENTINEL-raw-os-detail'
+_RAW_PATH = '/synthetic/sentinel/private-path'
+_SYNTHETIC_LAUNCHER = '/synthetic/sentinel/kiro'
+
+
+def _assert_no_raw_detail(response, project_root: Path):
+    __tracebackhide__ = True
+    text = response.get_data(as_text=True)
+    for leaked in (_RAW_DETAIL, _RAW_PATH, _SYNTHETIC_LAUNCHER, 'Errno',
+                   str(project_root), str(project_root.resolve())):
+        assert leaked not in text, f'{leaked!r} reached the client: {text}'
+
+
+def _fail_screenshot_writes(monkeypatch, fail_count=None):
+    """Make writes of screenshot image files raise a synthetic ``OSError``.
+
+    Only ``screenshots/screenshot_*`` targets fail, at most ``fail_count``
+    times; every other write goes through. Returns the refused paths.
+    """
+    refused: list[Path] = []
+    original = Path.write_bytes
+
+    def write_bytes(self, data):
+        if (self.parent.name == 'screenshots' and self.name.startswith('screenshot_')
+                and (fail_count is None or len(refused) < fail_count)):
+            refused.append(self)
+            raise OSError(errno.ENOSPC, _RAW_DETAIL, _RAW_PATH)
+        return original(self, data)
+
+    monkeypatch.setattr(Path, 'write_bytes', write_bytes)
+    return refused
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch, fresh_app_state):
     """A registered, built project at ``tmp_path/proj`` with ``src/``."""
@@ -63,7 +103,8 @@ def project(tmp_path, monkeypatch, fresh_app_state):
     (root / 'src').mkdir(parents=True)
     (root / 'src' / 'App.tsx').write_text('export default function App() { return <div/> }\n')
     (root / 'package.json').write_text('{"name": "proj"}\n')
-    monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
+    for module in (project_files, kiro_integration, export_service, process_manager):
+        monkeypatch.setattr(module, 'PROJECTS_DIR', tmp_path)
     fresh_app_state.set_project('proj', {
         'id': 'proj', 'name': 'proj', 'path': str(root), 'status': 'built',
         'has_conversation': False,
@@ -374,6 +415,41 @@ class TestScreenshotService:
             ],
         }
 
+    _SAVE_FAILED = ('Failed to save image. Check that the project folder is writable '
+                    'and the disk has free space, then try again.')
+
+    def test_save_write_failure_returns_fixed_message(self, client, project, monkeypatch):
+        refused = _fail_screenshot_writes(monkeypatch)
+        r = client.post('/api/projects/proj/screenshot',
+                        json={'image': PNG_DATA_URL, 'source': 'manual'})
+        _assert_error(r, 500, self._SAVE_FAILED)
+        _assert_no_raw_detail(r, project)
+        assert len(refused) == 1
+        assert list((project / 'screenshots').iterdir()) == []
+
+    def test_bulk_write_failure_is_a_fixed_per_item_failure(self, client, project, monkeypatch):
+        # The first image write fails; the batch still saves and indexes the
+        # second, and the failed item carries the fixed message.
+        refused = _fail_screenshot_writes(monkeypatch, fail_count=1)
+        r = client.post('/api/projects/proj/screenshots/bulk', json={'items': [
+            {'route': '/a', 'image': PNG_DATA_URL},
+            {'route': '/b', 'image': PNG_DATA_URL},
+        ]})
+        assert r.status_code == 200, r.get_data(as_text=True)
+        body = r.get_json()
+        assert set(body) == {'status', 'saved', 'failures'}
+        assert body['status'] == 'saved'
+        assert body['failures'] == [{'route': '/a', 'error': self._SAVE_FAILED}]
+        assert len(body['saved']) == 1
+        saved = body['saved'][0]
+        assert saved['route'] == '/b'
+        assert screenshot_service._SCREENSHOT_NAME_RE.fullmatch(saved['filename'])
+        _assert_no_raw_detail(r, project)
+        assert len(refused) == 1
+        shots = project / 'screenshots'
+        assert (shots / saved['filename']).read_bytes().startswith(b'\x89PNG')
+        assert json.loads((shots / 'index.json').read_text(encoding='utf-8')) == {'/b': saved['filename']}
+
     def test_file_invalid_name(self, client, project):
         r = client.get('/api/projects/proj/screenshots/package.json')
         _assert_error(r, 400, 'Invalid screenshot name')
@@ -400,13 +476,9 @@ class TestExportService:
         r = client.get('/api/projects/proj/export-zip')
         _assert_error(r, 500, 'Failed to create ZIP: zip exploded')
 
-    def test_zip_invalid_path_at_function_level(self, tmp_path, monkeypatch, fresh_app_state):
-        root = tmp_path / 'unregistered'
-        root.mkdir()
-        monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
-        monkeypatch.setattr(export_service, 'validate_path_within_directory', lambda *a: False)
+    def test_zip_invalid_path_at_function_level(self, fresh_app_state):
         export = _tuple_form(export_service.export_project_zip)
-        assert export('unregistered', fresh_app_state) == ({'error': 'Invalid project path'}, 400)
+        assert export('not/a/project-id', fresh_app_state) == ({'error': 'Invalid project path'}, 400)
 
     def test_save_export_body_not_an_object(self, client, project):
         r = client.post('/api/projects/proj/exports', json=[1, 2])
@@ -445,11 +517,66 @@ class TestExportService:
 
     def test_open_in_kiro_not_installed_keeps_installed_flag(self, client, project, monkeypatch):
         # Not migrated: the body carries an extra key ApiError cannot render.
-        import kiro_ide
         monkeypatch.setattr(kiro_ide, 'launch_command', lambda p: None)
         r = client.post('/api/projects/proj/open-in-kiro')
         assert r.status_code == 409
         assert r.get_json() == {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}
+
+    @staticmethod
+    def _launch_spy(monkeypatch, failure=None):
+        """Replace ``Popen`` in export_service; record argv and raise ``failure``."""
+        calls = []
+
+        def popen(args, **kwargs):
+            calls.append(list(args))
+            if failure is not None:
+                raise failure
+            return object()
+
+        monkeypatch.setattr(export_service.subprocess, 'Popen', popen)
+        return calls
+
+    @pytest.mark.parametrize('failure', [
+        OSError(errno.EACCES, _RAW_DETAIL, _RAW_PATH),
+        subprocess.SubprocessError(f'{_RAW_DETAIL}: {_RAW_PATH}'),
+    ], ids=['os-error', 'subprocess-error'])
+    def test_open_in_kiro_launch_failure_returns_fixed_message(self, client, project, monkeypatch, failure):
+        monkeypatch.setattr(kiro_ide, 'launch_command', lambda p: [_SYNTHETIC_LAUNCHER, p])
+        calls = self._launch_spy(monkeypatch, failure)
+        r = client.post('/api/projects/proj/open-in-kiro')
+        _assert_error(r, 500, 'Kiro IDE could not be started. Try again, or open the project '
+                              'folder from Kiro IDE (File > Open Folder).')
+        _assert_no_raw_detail(r, project)
+        assert calls == [[_SYNTHETIC_LAUNCHER, str(project.resolve())]]
+
+    def test_open_in_kiro_missing_launcher_keeps_not_installed_409(self, client, project, monkeypatch):
+        monkeypatch.setattr(kiro_ide, 'launch_command', lambda p: [_SYNTHETIC_LAUNCHER, p])
+        calls = self._launch_spy(monkeypatch, FileNotFoundError(errno.ENOENT, _RAW_DETAIL, _RAW_PATH))
+        r = client.post('/api/projects/proj/open-in-kiro')
+        assert r.status_code == 409
+        assert r.get_json() == {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}
+        _assert_no_raw_detail(r, project)
+        assert len(calls) == 1
+
+    def test_open_in_kiro_unsupported_path_returns_fixed_409(self, client, project, monkeypatch):
+        # The fixed constant is returned, not the exception's own text.
+        def refuse(path):
+            raise kiro_ide.UnsupportedLaunchPath(f'{_RAW_DETAIL}: {path}')
+        monkeypatch.setattr(kiro_ide, 'launch_command', refuse)
+        calls = self._launch_spy(monkeypatch)
+        r = client.post('/api/projects/proj/open-in-kiro')
+        assert r.status_code == 409
+        assert r.get_json() == {'error': kiro_ide.BATCH_PATH_MESSAGE, 'installed': True}
+        _assert_no_raw_detail(r, project)
+        assert calls == []
+
+    def test_open_in_kiro_success_body_is_unchanged(self, client, project, monkeypatch):
+        monkeypatch.setattr(kiro_ide, 'launch_command', lambda p: [_SYNTHETIC_LAUNCHER, p])
+        calls = self._launch_spy(monkeypatch)
+        r = client.post('/api/projects/proj/open-in-kiro')
+        assert r.status_code == 200
+        assert r.get_json() == {'status': 'ok', 'path': str(project.resolve())}
+        assert calls == [[_SYNTHETIC_LAUNCHER, str(project.resolve())]]
 
 
 # =============================================================================

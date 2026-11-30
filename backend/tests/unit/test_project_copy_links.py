@@ -119,16 +119,32 @@ def test_linked_import_reports_nothing_skipped(env):
 def test_duplicating_a_linked_root_copies_the_folder_it_points_at(env):
     projects, outside = env
     source = _project_with_links(env[1].parent / 'external' / 'repo', outside)
-    (projects / 'linked').symlink_to(source, target_is_directory=True)
     state = AppState()
-    state.set_project('linked', {'id': 'linked', 'path': str(source), 'status': 'built'})
+    linked = project_service.import_project({'path': str(source), 'copy': False}, state)['project_id']
+    assert (projects / linked).is_symlink()
 
-    result = project_service.duplicate_project('linked', state)
+    result = project_service.duplicate_project(linked, state)
 
     target = projects / result['project_id']
     assert not target.is_symlink() and target.is_dir()
     assert set(result['skipped_links']) == EXPECTED_SKIPPED
     _assert_plain_copy(target)
+    _assert_outside_untouched(outside)
+
+
+def test_duplicating_an_unrecorded_link_copies_nothing(env):
+    """A link the app never imported is not followed, even with an entry
+    registered at the folder it points at."""
+    projects, outside = env
+    source = _project_with_links(env[1].parent / 'external' / 'repo', outside)
+    (projects / 'linked').symlink_to(source, target_is_directory=True)
+    state = AppState()
+    state.set_project('linked', {'id': 'linked', 'path': str(source), 'status': 'built'})
+    before = sorted(p.name for p in projects.iterdir())
+
+    assert project_service.duplicate_project('linked', state) is None
+
+    assert sorted(p.name for p in projects.iterdir()) == before
     _assert_outside_untouched(outside)
 
 

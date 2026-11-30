@@ -111,6 +111,39 @@ def test_a_valid_override_wins_and_a_stale_one_falls_back(desktop_env, tmp_path,
     assert platform_utils.get_kiro_bin() == str(found)
 
 
+@pytest.mark.parametrize('override', ['custom/kiro-cli', './custom/kiro-cli', 'custom/../custom/kiro-cli'])
+def test_a_relative_override_is_made_absolute_against_the_current_directory(
+        desktop_env, tmp_path, monkeypatch, override):
+    _write_exe(tmp_path / 'launch' / 'custom' / 'kiro-cli', 'exit 0\n')
+    monkeypatch.chdir(tmp_path / 'launch')
+    monkeypatch.setenv('NO_CODE_FRONTEND_BUILDER_KIRO_BIN', override)
+    assert platform_utils.get_kiro_bin() == os.path.join(os.getcwd(), 'custom', 'kiro-cli')
+
+
+@pytest.mark.parametrize('entry, location', [('.', 'kiro-cli'), ('tools', 'tools/kiro-cli'),
+                                             ('./tools', 'tools/kiro-cli')])
+def test_kiro_cli_found_through_a_relative_path_entry_is_absolute(
+        desktop_env, tmp_path, monkeypatch, entry, location):
+    _write_exe(tmp_path / 'launch' / location, 'exit 0\n')
+    monkeypatch.chdir(tmp_path / 'launch')
+    inherited = os.pathsep.join([str(desktop_env['bundled']), entry, '/usr/bin', '/bin'])
+    monkeypatch.setenv('PATH', inherited)
+    assert platform_utils.get_kiro_bin() == os.path.join(os.getcwd(), location)
+    assert os.environ['PATH'] == inherited, "the user's PATH is left as it was"
+
+
+def test_a_relative_override_still_runs_from_a_project_folder(desktop_env, tmp_path, monkeypatch):
+    _write_exe(tmp_path / 'launch' / 'custom' / 'kiro-cli', 'echo "kiro-cli ran"\n')
+    project = tmp_path / 'project'
+    project.mkdir()
+    monkeypatch.chdir(tmp_path / 'launch')
+    monkeypatch.setenv('NO_CODE_FRONTEND_BUILDER_KIRO_BIN', 'custom/kiro-cli')
+    cmd, shell = kiro_cli.build_kiro_command(['whoami'], cwd=str(project))
+    assert (cmd, shell) == ([os.path.join(os.getcwd(), 'custom', 'kiro-cli'), 'whoami'], False)
+    run = subprocess.run(cmd, cwd=project, capture_output=True, text=True, encoding='utf-8', timeout=10)
+    assert run.stdout.strip() == 'kiro-cli ran'
+
+
 def test_wsl_keeps_the_override_and_the_bare_token(monkeypatch):
     """Windows: kiro-cli lives in WSL, so no host-side lookup is made."""
     monkeypatch.setattr(platform_utils, 'USE_WSL', True)

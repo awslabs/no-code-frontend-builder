@@ -8,7 +8,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { getNodePath, getNpmPath, getPythonPath } = require('../runtime-paths.js');
+const {
+  getNodePath, getNpmPath, getPythonPath, isBundledPathDir, prependBundledPathDirs,
+} = require('../runtime-paths.js');
 
 const RES = path.join(path.sep, 'packaged', 'resources');
 const DEV = path.join(path.sep, 'checkout', 'desktop');
@@ -165,5 +167,113 @@ describe('runtime path resolution defaults and platform handling', () => {
     getNpmPath({ platform: 'darwin', packaged: false, exists });
     assert.equal(probed.length, 1);
     assert.equal(probed[0], path.join(path.resolve(desktopDir), 'node-standalone', 'bin', 'npm'));
+  });
+});
+
+describe('bundled runtime PATH entries', () => {
+  it('accepts only fully qualified POSIX directories that stay one PATH entry', () => {
+    for (const dir of ['/', '/usr/bin', '/packaged/resources/node/bin', '/a b/node/bin']) {
+      assert.equal(isBundledPathDir(dir, 'darwin'), true, dir);
+      assert.equal(isBundledPathDir(dir, 'linux'), true, dir);
+    }
+    for (const dir of ['.', '', 'bin', './bin', '../bin', 'node/bin', '~/bin', '/a:b/bin', 'C:\\node']) {
+      assert.equal(isBundledPathDir(dir, 'darwin'), false, JSON.stringify(dir));
+      assert.equal(isBundledPathDir(dir, 'linux'), false, JSON.stringify(dir));
+    }
+    for (const value of [undefined, null, 42]) {
+      assert.equal(isBundledPathDir(value, 'darwin'), false, String(value));
+    }
+  });
+
+  it('accepts only drive-qualified or UNC Windows directories without a ;', () => {
+    for (const dir of [
+      'C:\\', 'C:\\Program Files\\App\\resources\\node', 'd:/app/node',
+      '\\\\server\\share\\node', '\\\\?\\C:\\app\\node',
+    ]) {
+      assert.equal(isBundledPathDir(dir, 'win32'), true, dir);
+    }
+    for (const dir of [
+      '.', '', 'node', '.\\node', '..\\node', 'C:node', 'C:', '\\node', '/node',
+      '/packaged/resources/node', 'C:\\a;b\\node',
+    ]) {
+      assert.equal(isBundledPathDir(dir, 'win32'), false, JSON.stringify(dir));
+    }
+  });
+
+  it('prepends absolute dirs in order with the platform delimiter, inherited PATH intact', () => {
+    assert.equal(
+      prependBundledPathDirs(['/r/node/bin', '/r/python/bin'], '/usr/bin:/bin', { platform: 'darwin' }),
+      '/r/node/bin:/r/python/bin:/usr/bin:/bin');
+    assert.equal(
+      prependBundledPathDirs(['C:\\r\\node', 'C:\\r\\python'], 'C:\\Windows;C:\\Tools', { platform: 'win32' }),
+      'C:\\r\\node;C:\\r\\python;C:\\Windows;C:\\Tools');
+  });
+
+  it('adds nothing for fallback dirs and returns the inherited PATH unchanged', () => {
+    assert.equal(prependBundledPathDirs(['.', '.'], '/usr/bin:/bin', { platform: 'darwin' }), '/usr/bin:/bin');
+    assert.equal(prependBundledPathDirs(['.', '.'], 'C:\\Windows', { platform: 'win32' }), 'C:\\Windows');
+    assert.equal(prependBundledPathDirs(['', 'bin'], '/usr/bin', { platform: 'linux' }), '/usr/bin');
+    assert.equal(prependBundledPathDirs([], '/usr/bin', { platform: 'darwin' }), '/usr/bin');
+    assert.equal(prependBundledPathDirs(['.'], '', { platform: 'darwin' }), '');
+    assert.equal(prependBundledPathDirs(['.'], undefined, { platform: 'win32' }), undefined);
+  });
+
+  it('keeps the absolute dir and drops the fallback when runtimes are mixed', () => {
+    assert.equal(prependBundledPathDirs(['/r/node/bin', '.'], '/usr/bin', { platform: 'darwin' }),
+      '/r/node/bin:/usr/bin');
+    assert.equal(prependBundledPathDirs(['.', '/r/python/bin'], '/usr/bin', { platform: 'darwin' }),
+      '/r/python/bin:/usr/bin');
+    assert.equal(prependBundledPathDirs(['C:\\r\\node', '.'], 'C:\\Windows', { platform: 'win32' }),
+      'C:\\r\\node;C:\\Windows');
+    assert.equal(prependBundledPathDirs(['.', 'C:\\r\\python'], 'C:\\Windows', { platform: 'win32' }),
+      'C:\\r\\python;C:\\Windows');
+  });
+
+  it('does not add an empty entry when the inherited PATH is missing or empty', () => {
+    assert.equal(prependBundledPathDirs(['/r/node/bin'], undefined, { platform: 'darwin' }), '/r/node/bin');
+    assert.equal(prependBundledPathDirs(['/r/node/bin'], '', { platform: 'darwin' }), '/r/node/bin');
+    assert.equal(prependBundledPathDirs(['C:\\r\\node'], undefined, { platform: 'win32' }), 'C:\\r\\node');
+  });
+
+  it("passes the user's own inherited PATH entries through verbatim", () => {
+    // Only entries this app adds are filtered; the inherited value is the user's.
+    assert.equal(prependBundledPathDirs(['/r/node/bin'], '.:/usr/bin::', { platform: 'darwin' }),
+      '/r/node/bin:.:/usr/bin::');
+    assert.equal(prependBundledPathDirs(['.'], '.:/usr/bin::', { platform: 'darwin' }), '.:/usr/bin::');
+  });
+
+  it('source-run fallback resolvers contribute no PATH entry on either platform', () => {
+    // The setupEnvironment composition (node dir, then python dir) with the
+    // real resolvers when no standalone runtime exists in the checkout.
+    for (const [platform, pathMod, inherited] of [
+      ['darwin', path.posix, '/usr/bin:/bin'],
+      ['win32', path.win32, 'C:\\Windows;C:\\Tools'],
+    ]) {
+      const opts = { platform, packaged: false, devRoot: DEV, exists: () => false };
+      const dirs = [pathMod.dirname(getNodePath(opts)), pathMod.dirname(getPythonPath(opts))];
+      assert.deepEqual(dirs, ['.', '.'], `${platform} fallbacks are bare commands`);
+      assert.equal(prependBundledPathDirs(dirs, inherited, { platform }), inherited, platform);
+    }
+  });
+
+  it('source-run with standalone runtimes present keeps both dirs, node first (POSIX)', () => {
+    const node = path.posix.join(DEV, 'node-standalone', 'bin', 'node');
+    const python = path.posix.join(DEV, 'python-standalone', 'bin', 'python3');
+    const opts = { platform: 'darwin', packaged: false, devRoot: DEV, exists: (p) => p === node || p === python };
+    const dirs = [path.posix.dirname(getNodePath(opts)), path.posix.dirname(getPythonPath(opts))];
+    assert.equal(prependBundledPathDirs(dirs, '/usr/bin', { platform: 'darwin' }),
+      `${path.posix.dirname(node)}:${path.posix.dirname(python)}:/usr/bin`);
+    // npm resolves from the same bin dir as node, so node's dir first keeps
+    // the bundled npm ahead of any other npm on the inherited PATH.
+    assert.equal(path.posix.dirname(getNpmPath({ ...opts, exists: () => true })), path.posix.dirname(node));
+  });
+
+  it('source-run with only node bundled keeps node and leaves python to PATH (POSIX)', () => {
+    const node = path.posix.join(DEV, 'node-standalone', 'bin', 'node');
+    const opts = { platform: 'darwin', packaged: false, devRoot: DEV, exists: (p) => p === node };
+    const dirs = [path.posix.dirname(getNodePath(opts)), path.posix.dirname(getPythonPath(opts))];
+    assert.deepEqual(dirs, [path.posix.dirname(node), '.']);
+    assert.equal(prependBundledPathDirs(dirs, '/usr/bin', { platform: 'darwin' }),
+      `${path.posix.dirname(node)}:/usr/bin`);
   });
 });

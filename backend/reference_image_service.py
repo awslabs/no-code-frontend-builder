@@ -20,7 +20,7 @@ from pathlib import Path
 from config import logger
 from errors import InvalidRequest
 from screenshot_service import _decode_screenshot
-from project_files import APP_STATE_DIR, app_state_dir, ensure_app_state_dir, resolve_project_path
+from project_files import APP_STATE_DIR, app_state_dir, authorized_project_root, ensure_app_state_dir
 from validation import validate_unlinked_project_path
 
 MAX_REFERENCES = 10
@@ -151,9 +151,9 @@ def upload_reference_image(project_id: str, request_data: dict, app_state) -> di
     upload; returns ``None`` for a missing project.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # 404
 
     entry, message = save_reference_image_to_path(
@@ -171,9 +171,9 @@ def upload_reference_image(project_id: str, request_data: dict, app_state) -> di
 def list_reference_images(project_id: str, app_state) -> dict | tuple | None:
     """List all reference images for a project."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # 404
 
     manifest = _load_manifest(project_path)
@@ -197,9 +197,9 @@ def delete_reference_image(project_id: str, filename: str, app_state) -> dict | 
     filename; returns ``None`` for a missing project.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # 404
 
     # Validate filename: must be a bare filename, no path separators

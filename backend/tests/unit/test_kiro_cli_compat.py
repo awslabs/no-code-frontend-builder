@@ -227,9 +227,9 @@ def test_probes_go_through_build_kiro_command_on_wsl(monkeypatch):
         assert kiro_cli.kiro_agent_engine_args() == ['--agent-engine', 'v2']
     finally:
         kiro_cli._kiro_engine_support_cache.clear()
-    assert [cmd[:3] for cmd in seen] == [['wsl.exe', 'bash', '-lc']] * 2
-    assert seen[0][-1].endswith('exec kiro-cli --version')
-    assert seen[1][-1].endswith('exec kiro-cli chat --help')
+    assert [cmd[:4] for cmd in seen] == [['wsl.exe', '--exec', 'bash', '-lc']] * 2
+    assert seen[0][-2:] == ['kiro-cli', '--version']
+    assert seen[1][-3:] == ['kiro-cli', 'chat', '--help']
 
 
 # ---------------------------------------------------------------------------

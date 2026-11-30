@@ -233,6 +233,8 @@ describe('startFlask', () => {
     let resolved = 0;
     const backend = make({
       platform: 'win32',
+      nodePath: () => 'C:\\bundled\\node\\node.exe',
+      baseEnv: { PATH: 'C:\\Windows\\System32', HOME: 'C:\\Users\\u' },
       resolveKiroBin: () => { resolved += 1; return 'C:\\kiro'; },
       spawnProcess: (cmd, args, opts) => { spawned.push(opts); return fakeChild(); },
     });
@@ -246,7 +248,67 @@ describe('startFlask', () => {
     assert.equal(spawned[0].env.PYTHONUTF8, '1');
     assert.equal(spawned[0].env.PYTHONDONTWRITEBYTECODE, '1');
     assert.equal(spawned[0].detached, false, 'no POSIX process group on Windows');
-    assert.ok(spawned[0].env.PATH.includes(';'), 'Windows PATH separator');
+    assert.equal(spawned[0].env.PATH, 'C:\\bundled\\node;C:\\Windows\\System32',
+      'Windows PATH separator');
+  });
+
+  describe('backend PATH', () => {
+    function spawnedPath(overrides) {
+      const spawned = [];
+      make({
+        spawnProcess: (cmd, args, opts) => { spawned.push(opts); return fakeChild(); },
+        ...overrides,
+      }).startFlask();
+      assert.equal(spawned.length, 1);
+      return spawned[0].env.PATH;
+    }
+
+    it('POSIX source run with no bundled node passes the inherited PATH through unchanged', () => {
+      // The development fallback is the bare 'node', whose dirname is '.'.
+      assert.equal(spawnedPath({ platform: 'darwin', nodePath: () => 'node' }), '/usr/bin');
+      assert.equal(spawnedPath({ platform: 'linux', nodePath: () => 'node' }), '/usr/bin');
+    });
+
+    it('Windows source run with no bundled node passes the inherited PATH through unchanged', () => {
+      assert.equal(spawnedPath({
+        platform: 'win32', nodePath: () => 'node', baseEnv: { PATH: 'C:\\Windows;C:\\Tools' },
+      }), 'C:\\Windows;C:\\Tools');
+    });
+
+    it('a relative node path is not put on PATH', () => {
+      assert.equal(spawnedPath({ platform: 'darwin', nodePath: () => 'vendor/node/bin/node' }), '/usr/bin');
+      assert.equal(spawnedPath({
+        platform: 'win32', nodePath: () => 'vendor\\node\\node.exe', baseEnv: { PATH: 'C:\\Windows' },
+      }), 'C:\\Windows');
+      assert.equal(spawnedPath({
+        platform: 'win32', nodePath: () => 'C:node.exe', baseEnv: { PATH: 'C:\\Windows' },
+      }), 'C:\\Windows', 'drive-relative is relative');
+    });
+
+    it('a bundled absolute node dir goes first on both platforms', () => {
+      assert.equal(spawnedPath({ platform: 'darwin' }), '/bundled/node/bin:/usr/bin');
+      assert.equal(spawnedPath({
+        platform: 'win32', nodePath: () => 'C:\\res\\node\\node.exe', baseEnv: { PATH: 'C:\\Windows' },
+      }), 'C:\\res\\node;C:\\Windows');
+    });
+
+    it('keeps an inherited PATH that setupEnvironment already prefixed, in order', () => {
+      // main.js passes process.env after setupEnvironment, so the backend PATH
+      // is node dir, then the setupEnvironment prefix, then the user's PATH.
+      assert.equal(spawnedPath({
+        platform: 'darwin', baseEnv: { PATH: '/bundled/node/bin:/bundled/python/bin:/usr/bin' },
+      }), '/bundled/node/bin:/bundled/node/bin:/bundled/python/bin:/usr/bin');
+      assert.equal(spawnedPath({
+        platform: 'darwin', nodePath: () => 'node', baseEnv: { PATH: '/bundled/python/bin:/usr/bin' },
+      }), '/bundled/python/bin:/usr/bin', 'mixed: python bundled, node from PATH');
+    });
+
+    it('adds no empty entry or literal "undefined" when the inherited PATH is missing', () => {
+      assert.equal(spawnedPath({ platform: 'darwin', baseEnv: { HOME: '/home/u' } }), '/bundled/node/bin');
+      assert.equal(spawnedPath({ platform: 'darwin', baseEnv: { PATH: '' } }), '/bundled/node/bin');
+      assert.equal(spawnedPath({ platform: 'darwin', nodePath: () => 'node', baseEnv: { HOME: '/home/u' } }),
+        undefined, 'spawn drops an undefined env value');
+    });
   });
 
   it('shows the Backend Error dialog when spawn fails', () => {

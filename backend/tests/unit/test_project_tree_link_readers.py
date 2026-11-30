@@ -26,7 +26,8 @@ def project(tmp_path, monkeypatch):
     (root / 'src').mkdir(parents=True)
     (root / 'src' / 'App.tsx').write_text('export default function App() { return null }')
     (root / 'package.json').write_text('{}')
-    monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
+    for module in (project_files, export_service, kiro_integration):
+        monkeypatch.setattr(module, 'PROJECTS_DIR', tmp_path)
     return root
 
 

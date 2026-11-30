@@ -126,7 +126,12 @@ class TestEndToEndChat:
     design system context prefix."""
 
     @pytest.fixture
-    def chakra_project(self, tmp_path):
+    def chakra_project(self, tmp_path, monkeypatch):
+        import kiro_integration
+        import project_files
+        for module in (project_files, kiro_integration):
+            monkeypatch.setattr(module, 'PROJECTS_DIR', tmp_path)
+        (tmp_path / 'test-chakra').mkdir()
         return {
             'id': 'test-chakra',
             'name': 'Test Chakra',

@@ -239,8 +239,12 @@ def test_a_folder_replaced_outside_the_app_does_not_inherit_the_grant(env, resta
     record = project_catalog.get('my-app')
     assert record is not None and record['tool_trust'] == 'all_tools'
 
-    # Choosing the trust again grants it to the folder now at the path.
-    _choose_in_settings('my-app', state)
+    # Settings cannot adopt a replacement. Restoring the original directory
+    # restores its grant, without any new settings choice.
+    assert settings_service.get_project_settings('my-app', state) is None
+    assert not (folder / 'ncfb' / 'project.json').exists()
+    folder.rename(env['root'] / 'replacement-aside')
+    (env['root'] / 'moved-aside').rename(folder)
     assert _trust_after_restart('my-app') == GRANTED
 
 
@@ -312,11 +316,16 @@ def test_a_build_never_writes_into_or_deletes_a_folder_replaced_outside_the_app(
     assert env['versions'] == []
     # No dev server was started in it either.
     assert len(env['spawned']) == replaced['spawned']
-    # The build's own state and record are gone; the replacement is an
-    # unregistered folder with no record, so it gets the default trust.
+    # Legacy ordinary folders may be rediscovered, but not unregistered links.
     assert state.get_project('my-app') is None
     assert project_catalog.get('my-app') is None
-    assert _trust_after_restart('my-app') == DEFAULT
+    if kind == 'link':
+        fresh = AppState()
+        assert 'my-app' not in {p['id'] for p in project_service.list_projects(fresh)}
+        assert fresh.get_project('my-app') is None
+        assert sorted(p.name for p in replaced['dir'].iterdir()) == ['marker.txt']
+    else:
+        assert _trust_after_restart('my-app') == DEFAULT
     # The folder moved away is not the app's to delete.
     assert (aside / 'package.json').is_file()
 

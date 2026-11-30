@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from config import DATA_DIR, logger
+from project_files import authorized_project_root
 from settings_service import (
     AGENT_NAME_RE,
     COMPONENT_LIBS,
@@ -257,6 +258,8 @@ def design_system_from_project(project_id: str, payload: dict, app_state) -> dic
     project = app_state.projects.get(project_id)
     if not project:
         raise DesignSystemNotFound(project_id)
+    if authorized_project_root(project_id, project) is None:
+        raise DesignSystemNotFound(project_id)  # not an authorized project folder
     settings = effective_project_settings(project)
     if not settings.get('brand_colors'):
         raise SettingsValidationError(

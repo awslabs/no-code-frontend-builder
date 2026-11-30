@@ -28,7 +28,7 @@ from pathlib import Path
 from config import logger
 from errors import InvalidRequest, NotFound
 from platform_utils import IS_WINDOWS
-from project_files import SELF_IGNORE, is_app_internal_file, iter_project_dirs_and_files, iter_project_files, project_fingerprint, should_exclude, resolve_project_path
+from project_files import SELF_IGNORE, authorized_project_root, is_app_internal_file, iter_project_dirs_and_files, iter_project_files, project_fingerprint, should_exclude
 from settings_service import load_project_metadata, update_project_metadata
 from validation import validate_unlinked_project_path
 from sse import sse_event
@@ -529,14 +529,17 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
 # Route-level helpers (take a project id + app_state)
 # ---------------------------------------------------------------------------
 
-def _resolve_project_path(project_id, app_state) -> Path:
+def _resolve_project_path(project_id, app_state) -> Path | None:
+    """The project's authorized root, or None (see ``authorized_project_root``)."""
     project = app_state.get_project(project_id)
-    return resolve_project_path(project_id, project=project)
+    return authorized_project_root(project_id, project)
 
 
 def get_project_history(project_id, app_state):
     """List versions, newest first, with the current one flagged."""
     project_path = _resolve_project_path(project_id, app_state)
+    if project_path is None:
+        return None  # caller handles 404
     with project_version_lock(project_path):
         return _get_project_history_locked(project_path)
 
@@ -571,7 +574,7 @@ def restore_project_snapshot(project_id, timestamp, app_state):
     failures inside the stream are ``error`` events, not HTTP errors.
     """
     project_path = _resolve_project_path(project_id, app_state)
-    if not project_path.exists():
+    if project_path is None:
         return None
 
     if not _is_valid_snapshot_timestamp(timestamp):
@@ -598,8 +601,10 @@ def restore_project_snapshot(project_id, timestamp, app_state):
         from version_preview_service import _stop_version_preview_locked
 
         project = app_state.get_project(project_id)
-        project_path = _resolve_project_path(project_id, app_state)
-        if project is not requested_project or not project_path.exists():
+        # The same authorized root the request was checked against, or no
+        # rewind: a link repointed meanwhile never receives the restore.
+        current_root = _resolve_project_path(project_id, app_state)
+        if project is not requested_project or current_root != project_path:
             yield sse_event({'error': 'Project changed before rewind; reopen it and try again'})
             return
 
@@ -633,12 +638,13 @@ def delete_project_snapshot(project_id, timestamp, app_state):
     """Delete a non-current version."""
     with app_state.project_lock(project_id):
         project_path = _resolve_project_path(project_id, app_state)
+        if project_path is None:
+            return None
         with project_version_lock(project_path):
-            return _delete_project_snapshot_locked(project_id, timestamp, app_state)
+            return _delete_project_snapshot_locked(project_id, project_path, timestamp, app_state)
 
 
-def _delete_project_snapshot_locked(project_id, timestamp, app_state):
-    project_path = _resolve_project_path(project_id, app_state)
+def _delete_project_snapshot_locked(project_id, project_path, timestamp, app_state):
     if not project_path.exists():
         return None
 

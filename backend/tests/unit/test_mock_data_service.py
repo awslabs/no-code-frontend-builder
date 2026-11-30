@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import mock_data_service as mds
+import project_catalog
 import project_files
 from errors import ApiError
 from state import AppState
@@ -189,12 +190,34 @@ def test_failed_version_rolls_back_data_save(project, monkeypatch):
 
 
 def test_data_edits_accept_linked_project_root(project):
+    slot = _adopted_link(project)
+    state = AppState()
+    state.set_project('linked', {'id': 'linked', 'path': str(slot)})
+    result = mds.put_mock_data_file('linked', 'settings.json', {'data': {'theme': 'light'}}, state)
+    assert result['status'] == 'saved'
+    assert mds.get_mock_data_file('linked', 'settings.json', state)['data'] == {'theme': 'light'}
+    assert json.loads((project / 'data' / 'settings.json').read_text()) == {'theme': 'light'}
+
+
+def test_data_edits_refuse_a_link_the_app_never_adopted(project):
     alias = project.parent / 'alias'
     alias.symlink_to(project, target_is_directory=True)
+    before = (project / 'data' / 'settings.json').read_bytes()
     state = _state(alias)
-    result = mds.put_mock_data_file('proj', 'settings.json', {'data': {'theme': 'light'}}, state)
-    assert result['status'] == 'saved'
-    assert mds.get_mock_data_file('proj', 'settings.json', state)['data'] == {'theme': 'light'}
+    assert mds.put_mock_data_file('proj', 'settings.json', {'data': {'theme': 'light'}}, state) is None
+    assert mds.get_mock_data_file('proj', 'settings.json', state) is None
+    assert (project / 'data' / 'settings.json').read_bytes() == before
+
+
+def _adopted_link(project: Path, project_id: str = 'linked') -> Path:
+    """A linked import of ``project`` at its slot, with the catalog evidence
+    the import writes."""
+    slot = project.parent / project_id
+    slot.symlink_to(project, target_is_directory=True)
+    project_catalog.create(project_id, tool_trust='files_and_shell')
+    project_catalog.update(project_id, link=project_files.adopt_linked_import(
+        slot, project.resolve(), project_catalog.directory_identity(project)))
+    return slot
 
 
 @pytest.mark.parametrize('new_file', [False, True])

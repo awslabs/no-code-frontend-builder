@@ -3,12 +3,14 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 
 const main = readFileSync(new URL('../main.js', import.meta.url), 'utf8');
+const { prependBundledPathDirs } = createRequire(import.meta.url)('../runtime-paths.js');
 const noop = () => {};
 
 // Run Electron's ready callback without a real profile, process, or window.
@@ -44,7 +46,7 @@ async function startup(platform) {
     fs: new Proxy({}, { get: () => file => { files.push(file); } }),
     path: path.posix,
     url: { pathToFileURL },
-    './runtime-paths': { getNodePath: () => '/bin/node', getPythonPath: () => '/bin/python' },
+    './runtime-paths': { getNodePath: () => '/bin/node', getPythonPath: () => '/bin/python', prependBundledPathDirs },
     './backend-process': { createBackendProcess: () => backend, createQuitHandler: noop },
     './builder-theme': { readBuilderThemePreference: noop, resolveBuilderTheme: noop, backgroundColorFor: noop },
     './ipc-handlers': { registerIpcHandlers: noop },

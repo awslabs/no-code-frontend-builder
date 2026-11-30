@@ -17,7 +17,7 @@ from pathlib import Path
 from config import logger
 from sse import sse_event
 from kiro_output import is_kiro_noise, prepare_kiro_project
-from project_files import app_state_dir, ensure_app_state_dir, resolve_project_path
+from project_files import app_state_dir, authorized_project_root, ensure_app_state_dir
 from safe_write import write_text_atomic
 from validation import validate_unlinked_project_path
 
@@ -103,7 +103,9 @@ def get_last_critique(project_id, app_state):
     have been edited by hand or by an agent.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
+        return None
     path = _saved_path(project_path)
     if (not project_path.exists() or not validate_unlinked_project_path(path, project_path)
             or not path.is_file()):

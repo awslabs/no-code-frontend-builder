@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import export_service
+import project_catalog
 import project_files
 import screenshot_service as ss
 from errors import ApiError
@@ -192,11 +193,25 @@ def test_export_collision_suffix_link_is_rejected(project):
 
 
 def test_exports_accept_linked_project_root(project):
+    slot = project.parent / 'linked'
+    slot.symlink_to(project, target_is_directory=True)
+    # The catalog evidence a linked import writes.
+    project_catalog.create('linked', tool_trust='files_and_shell')
+    project_catalog.update('linked', link=project_files.adopt_linked_import(
+        slot, project.resolve(), project_catalog.directory_identity(project)))
+    state = AppState()
+    state.set_project('linked', {'id': 'linked', 'path': str(slot)})
+    result = export_service.save_export('linked', {'filename': 'deck.pptx', 'data': _pptx_b64()}, state)
+    assert result['status'] == 'saved'
+    assert (project / 'exports' / 'deck.pptx').read_bytes().startswith(b'PK')
+
+
+def test_exports_refuse_a_link_the_app_never_adopted(project):
     alias = project.parent / 'alias'
     alias.symlink_to(project, target_is_directory=True)
     result = export_service.save_export('proj', {'filename': 'deck.pptx', 'data': _pptx_b64()}, _state(alias))
-    assert result['status'] == 'saved'
-    assert (project / 'exports' / 'deck.pptx').read_bytes().startswith(b'PK')
+    assert result is None
+    assert not (project / 'exports').exists()
 
 
 def test_get_screenshot_file_validates_name(project):

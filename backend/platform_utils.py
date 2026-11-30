@@ -90,8 +90,20 @@ def setup_path():
 
 
 def _executable(candidate: str) -> str | None:
-    """``candidate`` (a path or a command name) as an executable file, or None."""
-    return shutil.which(candidate)
+    """``candidate`` (a path or a command name) as an absolute path to an
+    executable file, or None.
+
+    shutil.which answers in relative form for a relative path, and for a
+    command name found through a relative PATH entry ('.', 'bin'). That
+    answer is made absolute here, against the current directory it was just
+    checked in: kiro-cli is started with a project folder as its working
+    directory, where the relative form would name a different file. An
+    absolute answer is returned as it is.
+    """
+    found = shutil.which(candidate)
+    if found is None or os.path.isabs(found):
+        return found
+    return os.path.abspath(found)
 
 
 def get_kiro_bin() -> str:
@@ -110,6 +122,10 @@ def get_kiro_bin() -> str:
       4. The bare 'kiro-cli' token, relying on PATH (last resort). On Windows
          the WSL login shell resolves it from the user's own PATH.
 
+    Outside WSL, whatever steps 1-3 find is returned as an absolute path
+    (see ``_executable``), so a relative override or PATH entry is not
+    reinterpreted in the project folder kiro-cli runs in.
+
     The result is meant to be substituted for the 'kiro-cli' token in commands.
     """
     override = os.environ.get('NO_CODE_FRONTEND_BUILDER_KIRO_BIN')
@@ -121,9 +137,10 @@ def get_kiro_bin() -> str:
     # it. Just fall back to the bare token and let the WSL login shell resolve it.
     if not USE_WSL:
         if override:
-            if _executable(override):
-                logger.info(f"[KIRO] Using NO_CODE_FRONTEND_BUILDER_KIRO_BIN: {override}")
-                return override
+            chosen = _executable(override)
+            if chosen:
+                logger.info(f"[KIRO] Using NO_CODE_FRONTEND_BUILDER_KIRO_BIN: {chosen}")
+                return chosen
             logger.warning(f"[KIRO] NO_CODE_FRONTEND_BUILDER_KIRO_BIN is not executable: {override}")
         resolved = _executable('kiro-cli')
         if resolved:

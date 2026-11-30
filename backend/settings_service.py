@@ -21,6 +21,12 @@ as data. A settings save writes the record only when it chooses one of them,
 and binds the choice to the directory whose settings the user was shown
 (see ``update_project_settings``).
 
+Project settings are read and written only in the project's authorized root
+(``project_files.authorized_project_root``): a linked import whose link was
+repointed, removed or replaced is neither read nor initialized, and its
+settings routes answer "Project not found" until it is removed and imported
+again.
+
 Every field maps to a ``kiro-cli chat`` flag or to existing generation
 inputs. Nothing here touches ``~/.kiro`` settings: the user's own kiro-cli
 configuration is never read or written, only overridden per invocation via
@@ -36,7 +42,7 @@ from typing import Any
 
 from config import DATA_DIR, logger
 from errors import Conflict, InternalError, InvalidRequest
-from project_files import app_state_dir, ensure_app_state_dir, resolve_project_path
+from project_files import app_state_dir, authorized_project_root, ensure_app_state_dir, resolve_project_path
 from safe_write import write_text_atomic
 from validation import validate_unlinked_project_path
 import project_catalog
@@ -406,11 +412,19 @@ def catalog_trust(project_id, project_path=None) -> tuple[str, str]:
     return tool_trust, agent
 
 
-def _with_catalog_trust(project: dict, settings: dict) -> dict:
-    tool_trust, agent = catalog_trust(project.get('id'), project.get('path') or None)
+def _with_catalog_trust(project: dict, settings: dict, project_path: Path | None = None) -> dict:
+    tool_trust, agent = catalog_trust(project.get('id'), project_path or project.get('path') or None)
     if settings.get('tool_trust') == tool_trust and settings.get('agent') == agent:
         return settings
     return {**settings, 'tool_trust': tool_trust, 'agent': agent}
+
+
+def _settings_root(project: dict) -> Path | None:
+    project_id = project.get('id')
+    if isinstance(project_id, str) and project_id:
+        return authorized_project_root(project_id, project)
+    path = Path(project['path'])
+    return None if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()) else path
 
 
 def effective_project_settings(project: dict) -> dict:
@@ -421,16 +435,22 @@ def effective_project_settings(project: dict) -> dict:
     and finally to the app defaults. ``tool_trust`` and ``agent`` always come
     from the catalog (see ``catalog_trust``), never from the file. The result
     is cached on the entry.
+
+    An entry whose path is not the project's authorized root (a stale or
+    unrecorded link) gets the app defaults with the restricted trust: no
+    file there is read or written, and nothing is cached on the entry.
     """
+    project_path = _settings_root(project) if project.get('path') else None
+    if project.get('path') and project_path is None:
+        return {**get_app_settings(), 'tool_trust': TOOL_TRUST_FILES_AND_SHELL, 'agent': ''}
     cached = project.get('settings')
     if isinstance(cached, dict) and cached.get('schema_version') == SETTINGS_VERSION:
-        settings = _with_catalog_trust(project, cached)
+        settings = _with_catalog_trust(project, cached, project_path)
         if settings is not cached:
             apply_settings_to_project(project, settings)
         return settings
 
     stored = None
-    project_path = Path(project['path']) if project.get('path') else None
     if project_path:
         stored = load_project_settings(project_path)
 
@@ -450,14 +470,14 @@ def effective_project_settings(project: dict) -> dict:
             stored = validate_settings(legacy, base=get_app_settings())
         except SettingsValidationError:
             stored = get_app_settings()
-        stored = _with_catalog_trust(project, stored)
+        stored = _with_catalog_trust(project, stored, project_path)
         if project_path and project_path.exists():
             try:
                 _write_project_settings(project_path, stored)
             except OSError as e:
                 logger.warning(f"[SETTINGS] Could not persist settings for {project.get('id')}: {e}")
     else:
-        stored = _with_catalog_trust(project, stored)
+        stored = _with_catalog_trust(project, stored, project_path)
 
     apply_settings_to_project(project, stored)
     return stored
@@ -533,19 +553,23 @@ def update_project_settings(project_id: str, payload: dict, app_state):
     and the record is left as it was.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
+    chooses_trust = isinstance(payload, dict) and any(k in payload for k in TRUST_FIELDS)
+    if project_path is None:
+        if chooses_trust and payload.get('directory_token') and project_catalog.get(project_id):
+            raise Conflict(FOLDER_NOT_CONFIRMED)
+        return None
     # Before anything is read or written: the directory this request is about.
     identity = project_catalog.directory_identity(project_path)
     if not project_path.exists():
         return None
-    chooses_trust = isinstance(payload, dict) and any(k in payload for k in TRUST_FIELDS)
     if chooses_trust:
         token = payload.get('directory_token')
         if identity is None or not isinstance(token, str) or token != directory_token(identity):
             raise Conflict(FOLDER_NOT_CONFIRMED)
     if not project:
         app_state.set_project(project_id, {'id': project_id, 'name': project_id,
-                                           'path': str(project_path), 'status': 'built'})
+                                           'path': str(resolve_project_path(project_id)), 'status': 'built'})
         project = app_state.get_project(project_id)
 
     current = effective_project_settings(project)
@@ -575,13 +599,15 @@ def get_project_settings(project_id: str, app_state):
     they were read from (taken first, so a folder replaced while they are
     read gets a token that no longer matches)."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
+        return None
     identity = project_catalog.directory_identity(project_path)
     if not project_path.exists():
         return None
     if not project:
         app_state.set_project(project_id, {'id': project_id, 'name': project_id,
-                                           'path': str(project_path), 'status': 'built'})
+                                           'path': str(resolve_project_path(project_id)), 'status': 'built'})
         project = app_state.get_project(project_id)
     return {'settings': effective_project_settings(project), 'directory_token': directory_token(identity)}
 

@@ -142,11 +142,20 @@ def test_instructions_include_all_facets(ds):
     assert 'Editorial, generous margins.' in text
 
 
-def test_save_from_project(ds, monkeypatch, tmp_path):
+@pytest.fixture
+def project_directory(tmp_path, monkeypatch):
+    import project_files
+    folder = tmp_path / 'p1'
+    folder.mkdir()
+    monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
+    return folder
+
+
+def test_save_from_project(ds, monkeypatch, project_directory):
     class FakeState:
         projects = {
             'p1': {
-                'id': 'p1', 'name': 'Dashboard', 'path': str(tmp_path),
+                'id': 'p1', 'name': 'Dashboard', 'path': str(project_directory),
                 'settings': {
                     'component_lib': 'mui', 'theme_mode': 'light',
                     'brand_colors': {'primary': '#123456', 'secondary': '#234567', 'accent': '#345678'},
@@ -161,12 +170,31 @@ def test_save_from_project(ds, monkeypatch, tmp_path):
     assert system['brand_colors']['primary'] == '#123456'
 
 
-def test_save_from_project_without_colors_raises(ds, monkeypatch):
+def test_save_from_project_without_colors_raises(ds, monkeypatch, project_directory):
     class FakeState:
-        projects = {'p1': {'id': 'p1', 'name': 'X', 'settings': {'component_lib': 'mui', 'theme_mode': 'dark', 'brand_colors': None}}}
+        projects = {'p1': {'id': 'p1', 'name': 'X', 'path': str(project_directory),
+                           'settings': {'component_lib': 'mui', 'theme_mode': 'dark', 'brand_colors': None}}}
     monkeypatch.setattr(ds, 'effective_project_settings', lambda p: p['settings'])
     with pytest.raises(ds.SettingsValidationError):
         ds.design_system_from_project('p1', {}, FakeState())
+
+
+def test_save_from_a_project_without_an_authorized_folder_is_not_found(ds, monkeypatch, tmp_path):
+    """A project whose folder is not its authorized root (here: a link the
+    app never adopted) is not a source for a design system."""
+    folder = tmp_path / 'folder'
+    folder.mkdir()
+    alias = tmp_path / 'alias'
+    alias.symlink_to(folder, target_is_directory=True)
+    settings = {'component_lib': 'mui', 'theme_mode': 'dark',
+                'brand_colors': {'primary': '#111111', 'secondary': '#222222', 'accent': '#333333'}}
+
+    class FakeState:
+        projects = {'p1': {'id': 'p1', 'name': 'X', 'path': str(alias), 'settings': settings}}
+    monkeypatch.setattr(ds, 'effective_project_settings', lambda p: p['settings'])
+    with pytest.raises(ds.DesignSystemNotFound):
+        ds.design_system_from_project('p1', {}, FakeState())
+    assert not ds.DESIGN_SYSTEMS_DIR.exists() or list(ds.DESIGN_SYSTEMS_DIR.iterdir()) == []
 
 
 def test_options_shape(ds):

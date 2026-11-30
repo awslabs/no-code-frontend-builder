@@ -39,6 +39,7 @@ from types import SimpleNamespace
 import pytest
 
 import process_manager
+import project_catalog
 import project_files
 import snapshot_service
 import version_preview_service as vps
@@ -50,6 +51,20 @@ _LSOF_PATHS = ('/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof')
 _LSOF = next((p for p in _LSOF_PATHS if os.access(p, os.X_OK)), '')
 real_processes = pytest.mark.skipif(sys.platform == 'win32' or not _LSOF,
                                     reason='POSIX process groups, a stub npm and lsof')
+
+
+@pytest.mark.parametrize('find_port', [process_manager._find_free_port, vps._find_free_port])
+def test_ephemeral_port_probe_uses_only_loopback(find_port, monkeypatch):
+    bound = []
+    class RecordingSocket(socket.socket):
+        def bind(self, address):
+            bound.append(address)
+            assert address == ('127.0.0.1', 0)
+            return super().bind(address)
+
+    monkeypatch.setattr(socket, 'socket', RecordingSocket)
+    assert find_port() > 0
+    assert bound == [('127.0.0.1', 0)]
 
 
 def _ipv6_loopback() -> bool:
@@ -301,9 +316,11 @@ def history(tmp_path, monkeypatch):
 
 def _record_preview(history, process, port):
     ts = history.v0['timestamp']
+    snapshot = history.root / '.history' / ts / 'project'
     history.state.get_project('proj')[vps.PREVIEW_KEY] = {
         'timestamp': ts, 'version': history.v0['version'], 'port': port, 'process': process,
-        'snapshot_project': str(history.root / '.history' / ts / 'project'),
+        'snapshot_project': str(snapshot), 'project_identity': project_catalog.directory_identity(history.root),
+        'snapshot_identity': project_catalog.directory_identity(snapshot),
     }
 
 

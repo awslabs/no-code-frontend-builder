@@ -12,7 +12,7 @@ from kiro_integration import (
     run_kiro_stream
 )
 from sse import sse_event
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from settings_service import effective_project_settings
 from snapshot_service import fold_into_latest_version
 from validation import validate_unlinked_project_path
@@ -25,6 +25,33 @@ from validation import validate_unlinked_project_path
 # never references either.
 DOC_FILENAME = 'DOCUMENTATION.md'
 LEGACY_DOC_FILENAME = 'ARCHITECTURE.md'
+
+
+# Emoji and pictographs removed from the generated document (the prompt asks
+# for none). Supplementary pictograph blocks, the BMP symbol blocks emoji live
+# in, the few emoji elsewhere in the BMP, and the joiner and variation
+# selector that build emoji sequences. Text in other scripts (CJK, Hangul,
+# Cyrillic, ...), box drawing and ordinary arrows and math symbols is kept:
+# an earlier range, U+24C2 to U+1F251, also deleted most of the BMP.
+_EMOJI_RE = re.compile(
+    '['
+    '\u200d'               # zero-width joiner
+    '\u231a\u23cf\u23e9'    # watch, eject, fast-forward
+    '\u24c2'               # circled M
+    '\u25aa\u25ab\u25b6\u25c0\u25fb-\u25fe'  # emoji geometric shapes
+    '\u2600-\u26ff\u2700-\u27bf'  # misc symbols and dingbats; not the Braille block
+    '\u2934\u2935\u2b05-\u2b07\u2b1b\u2b1c\u2b50\u2b55'
+    '\u3030\u3297\u3299'    # wavy dash, circled ideographs
+    '\ufe0f'               # emoji presentation selector
+    '\U0001f1e6-\U0001f1ff'  # regional flags
+    '\U0001f300-\U0001f64f\U0001f680-\U0001f6ff'  # pictographs, emoticons and transport
+    '\U0001f900-\U0001f9ff\U0001fa70-\U0001faff'  # supplemental and extended pictographs
+    ']+'
+)
+
+
+def strip_emojis(text: str) -> str:
+    return _EMOJI_RE.sub('', text)
 
 
 def existing_doc_file(project_path: Path) -> Path | None:
@@ -41,9 +68,9 @@ def existing_doc_file(project_path: Path) -> Path | None:
 def get_architecture(project_id, app_state):
     """Return the project's documentation markdown, or None if there is none."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     doc_file = existing_doc_file(project_path)
@@ -82,9 +109,9 @@ def generate_architecture(project_id, request_data, app_state):
     """
 
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     settings = effective_project_settings(project or {'id': project_id, 'path': str(project_path)})
@@ -96,30 +123,6 @@ def generate_architecture(project_id, request_data, app_state):
 
     def strip_ansi(text):
         return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', text)
-
-    def strip_emojis(text):
-        emoji_pattern = re.compile(
-            "["
-            "\U0001F600-\U0001F64F"
-            "\U0001F300-\U0001F5FF"
-            "\U0001F680-\U0001F6FF"
-            "\U0001F1E0-\U0001F1FF"
-            "\U00002702-\U000027B0"
-            "\U000024C2-\U0001F251"
-            "\U0001f926-\U0001f937"
-            "\U00010000-\U0010ffff"
-            "\u2640-\u2642"
-            "\u2600-\u2B55"
-            "\u200d"
-            "\u23cf"
-            "\u23e9"
-            "\u231a"
-            "\ufe0f"
-            "\u3030"
-            "]+",
-            flags=re.UNICODE
-        )
-        return emoji_pattern.sub('', text)
 
     def clean_text(text):
         return strip_emojis(strip_ansi(text))

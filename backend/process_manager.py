@@ -21,6 +21,7 @@ import local_server
 from config import PROJECTS_DIR, logger
 from errors import InternalError, NotFound
 from project_catalog import restore_run_config
+from project_files import authorized_project_root
 from platform_utils import find_npm_executable, IS_WINDOWS
 from sse import sse_event
 from validation import (
@@ -724,15 +725,11 @@ def start_project_dev_server_v2(project_id, app_state):
 
 
 def _start_project_dev_server_v2_locked(project_id, app_state):
-    project_path = PROJECTS_DIR / project_id
-
-    # Handle symlinks - resolve to actual path
-    if project_path.is_symlink():
-        actual_path = project_path.resolve()
-    else:
-        actual_path = project_path
-
-    if not actual_path.exists():
+    # The project's authorized root: its own folder, or the folder a linked
+    # import was adopted for. A stale or unrecorded link is never followed.
+    actual_path = authorized_project_root(project_id, app_state.get_project(project_id),
+                                          projects_dir=PROJECTS_DIR)
+    if actual_path is None:
         raise NotFound('Project directory not found')
 
     # Touch the project directory to update mtime for recency tracking.
@@ -748,7 +745,7 @@ def _start_project_dev_server_v2_locked(project_id, app_state):
             'id': project_id,
             'name': project_id,
             'safe_name': project_id,
-            'path': str(actual_path),
+            'path': str(PROJECTS_DIR / project_id),
             'status': 'built',
             'port': None,
             'dev_process': None,
@@ -855,7 +852,7 @@ def _find_free_port() -> int:
     launched server's own process group.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('', 0))
+        s.bind(('127.0.0.1', 0))
         return s.getsockname()[1]
 
 

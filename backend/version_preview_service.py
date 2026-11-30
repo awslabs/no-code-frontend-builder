@@ -16,9 +16,11 @@ import os
 import socket
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 import local_server
+import project_catalog
 from config import logger
 from errors import Conflict, InternalError, InvalidRequest, NotFound
 from platform_utils import IS_WINDOWS, find_npm_executable
@@ -34,7 +36,7 @@ READY_TIMEOUT_S = 15
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('', 0))
+        s.bind((PREVIEW_HOST, 0))
         return s.getsockname()[1]
 
 
@@ -173,6 +175,29 @@ def stop_version_preview(project_id, app_state, *, timestamp: str | None = None)
         return _stop_version_preview_locked(project_id, app_state, timestamp=timestamp)
 
 
+def _owned_snapshot(project_path: Path | None, preview: dict) -> Path | None:
+    """Reconstruct the preview directory under the currently authorized root."""
+    timestamp = preview.get('timestamp')
+    if project_path is None or not isinstance(timestamp, str) or not _is_valid_snapshot_timestamp(timestamp):
+        return None
+    snapshot = project_path / '.history' / timestamp / 'project'
+    if (str(snapshot) != preview.get('snapshot_project')
+            or not project_catalog.same_directory(preview.get('project_identity'), project_path)):
+        return None
+    try:
+        _require_safe_path(snapshot, project_path)
+    except OSError:
+        return None
+    return snapshot if project_catalog.same_directory(preview.get('snapshot_identity'), snapshot) else None
+
+
+def _clean_preview_markers(project_id, app_state, preview):
+    snapshot = _owned_snapshot(_resolve_project_path(project_id, app_state), preview)
+    if snapshot is not None:
+        unlink_ignore_boundary(snapshot)
+        unlink_node_modules(snapshot)
+
+
 def _stop_version_preview_locked(project_id, app_state, *, timestamp: str | None = None):
     """Stop a preview while the caller holds ``project_lock(project_id)``.
 
@@ -192,9 +217,8 @@ def _stop_version_preview_locked(project_id, app_state, *, timestamp: str | None
     # tests monkeypatch process_manager.kill_process_tree.
     from process_manager import kill_process_tree
     kill_process_tree(current['process'])
-    unlink_ignore_boundary(Path(current['snapshot_project']))
-    unlink_node_modules(Path(current['snapshot_project']))
     project.pop(PREVIEW_KEY, None)
+    _clean_preview_markers(project_id, app_state, current)
     logger.info('[PREVIEW] Stopped v%s preview for %s', current['version'], project_id)
     return {'status': 'stopped'}
 
@@ -202,11 +226,12 @@ def _stop_version_preview_locked(project_id, app_state, *, timestamp: str | None
 def start_version_preview(project_id, timestamp, app_state):
     """Start (or reuse) a read-only dev server for one version."""
     with app_state.project_lock(project_id):
-        with project_version_lock(_resolve_project_path(project_id, app_state)):
-            return _start_version_preview_locked(project_id, timestamp, app_state)
+        project_path = _resolve_project_path(project_id, app_state)
+        with project_version_lock(project_path) if project_path is not None else nullcontext():
+            return _start_version_preview_locked(project_id, project_path, timestamp, app_state)
 
 
-def _start_version_preview_locked(project_id, timestamp, app_state):
+def _start_version_preview_locked(project_id, project_path, timestamp, app_state):
     """Start with lifecycle and version locks held through publication.
 
     Failures raise ``ApiError`` subclasses; the locks are released as the
@@ -215,9 +240,13 @@ def _start_version_preview_locked(project_id, timestamp, app_state):
     if not _is_valid_snapshot_timestamp(timestamp):
         raise InvalidRequest('Invalid snapshot timestamp')
     project = app_state.get_project(project_id)
-    if not project:
+    current = project.get(PREVIEW_KEY) if project else None
+    if current and current['timestamp'] == timestamp and _owned_snapshot(project_path, current) is None:
+        # The port belongs to the old snapshot, even if the server still answers.
+        _stop_version_preview_locked(project_id, app_state)
+        raise NotFound('Project not found' if project_path is None else 'Version not found')
+    if not project or project_path is None:
         raise NotFound('Project not found')
-    project_path = _resolve_project_path(project_id, app_state)
     snapshot_dir = project_path / '.history' / timestamp
     snapshot_project = snapshot_dir / 'project'
     # A link at either path would redirect everything below — the
@@ -231,16 +260,26 @@ def _start_version_preview_locked(project_id, timestamp, app_state):
     except OSError as exc:
         raise NotFound('Version not found') from exc
     meta = _read_metadata(snapshot_dir)
-    if meta is None or not snapshot_project.is_dir():
+    if meta is None:
         raise NotFound('Version not found')
+    project_identity = project_catalog.directory_identity(project_path)
+    snapshot_identity = project_catalog.directory_identity(snapshot_project)
+    if snapshot_identity is None or project_identity is None:
+        raise NotFound('Version not found')
+    preview = {
+        'timestamp': timestamp, 'snapshot_project': str(snapshot_project),
+        'project_identity': project_identity, 'snapshot_identity': snapshot_identity,
+    }
 
-    current = project.get(PREVIEW_KEY)
     if current:
         # Reuse only while the recorded server is alive and still the one
         # serving its port at the URL's address; otherwise stop it and
         # launch afresh.
         if (current['timestamp'] == timestamp and current['process'].poll() is None
                 and _serves(current['process'], current['port'])):
+            if _owned_snapshot(_resolve_project_path(project_id, app_state), current) is None:
+                _stop_version_preview_locked(project_id, app_state)
+                raise NotFound('Version not found')
             return {'port': current['port'], 'url': f"http://{PREVIEW_HOST}:{current['port']}",
                     'version': current['version'], 'timestamp': timestamp}
         _stop_version_preview_locked(project_id, app_state)
@@ -248,6 +287,9 @@ def _start_version_preview_locked(project_id, timestamp, app_state):
     npm_path = find_npm_executable()
     if not npm_path:
         raise InternalError('npm was not found. Install Node.js to preview versions.')
+    # Stopping an earlier preview may have taken time; keep the original pins.
+    if _owned_snapshot(_resolve_project_path(project_id, app_state), preview) is None:
+        raise NotFound('Version not found')
     try:
         if not link_node_modules(snapshot_project, project_path):
             raise Conflict('The project has no installed dependencies yet; open the current version first.')
@@ -263,13 +305,11 @@ def _start_version_preview_locked(project_id, timestamp, app_state):
 
         process, port = _launch(snapshot_project, npm_path)
     except (RuntimeError, OSError) as exc:
-        unlink_ignore_boundary(snapshot_project)
-        unlink_node_modules(snapshot_project)
+        _clean_preview_markers(project_id, app_state, preview)
         raise InternalError(str(exc)) from exc
 
     project[PREVIEW_KEY] = {
-        'timestamp': timestamp, 'version': meta['version'], 'port': port,
-        'process': process, 'snapshot_project': str(snapshot_project),
+        **preview, 'version': meta['version'], 'port': port, 'process': process,
     }
     logger.info('[PREVIEW] v%s of %s on port %s', meta['version'], project_id, port)
     return {'port': port, 'url': f'http://{PREVIEW_HOST}:{port}', 'version': meta['version'], 'timestamp': timestamp}

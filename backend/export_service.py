@@ -8,33 +8,33 @@ import io
 import re as _re
 import zipfile
 import subprocess
-from pathlib import Path
 
 from config import PROJECTS_DIR, logger
 from errors import InternalError, InvalidRequest, PayloadTooLarge
-from validation import validate_path_within_directory, validate_unlinked_project_path
+from validation import validate_project_id, validate_unlinked_project_path
 from platform_utils import get_subprocess_kwargs
-from project_files import iter_project_files, resolve_project_path
+from project_files import authorized_project_root, iter_project_files
 import kiro_ide
+
+
+LAUNCH_FAILED_MESSAGE = (
+    'Kiro IDE could not be started. Try again, or open the project folder '
+    'from Kiro IDE (File > Open Folder).'
+)
 
 
 def export_project_zip(project_id, app_state):
     """Export the entire project as a ZIP file — returns (zip_buffer, filename) or raises ApiError."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-
-    if not project_path.exists():
+    # An id that is not a plain folder name is refused before any lookup
+    # (defence in depth behind the route guard).
+    if not project and not validate_project_id(project_id):
+        raise InvalidRequest('Invalid project path')
+    # The project's authorized root: a linked import's adopted folder, never
+    # whatever a stale link points at now.
+    actual_path = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if actual_path is None:
         return None  # caller handles 404
-
-    if project_path.is_symlink():
-        actual_path = project_path.resolve()
-    else:
-        actual_path = project_path
-        # Containment applies only when the path was derived from the URL id.
-        # Registered paths (linked imports live outside PROJECTS_DIR) are
-        # trusted — they were validated at import time.
-        if not project and not validate_path_within_directory(project_path, PROJECTS_DIR):
-            raise InvalidRequest('Invalid project path')
 
     try:
         zip_buffer = io.BytesIO()
@@ -57,7 +57,11 @@ def open_in_kiro(project_id, app_state):
     """Open the project in Kiro IDE using the launcher detected at startup.
 
     Uses the project's registered path (linked imports live outside
-    PROJECTS_DIR), falling back to PROJECTS_DIR / id for legacy projects.
+    PROJECTS_DIR), falling back to the matching folder listed directly under
+    PROJECTS_DIR for legacy projects; anything else is a 404 (see
+    ``project_files.authorized_project_root``). The launcher is a fixed,
+    detected program and the resolved, absolute project path is its only
+    argument (see ``kiro_ide.launch_command``).
 
     Still returns error tuples: the 409 body carries an ``installed`` flag
     alongside ``error``, which ``ApiError`` cannot render, and the renderer
@@ -66,13 +70,19 @@ def open_in_kiro(project_id, app_state):
     """
 
     project = app_state.get_project(project_id)
-    project_path = Path(project['path']) if project and project.get('path') else PROJECTS_DIR / project_id
-
-    if not project_path.exists():
+    # This module's PROJECTS_DIR, so a patched value applies here too.
+    project_path = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if project_path is None:
         return None  # caller handles 404
 
     abs_path = str(project_path.resolve())
-    cmd = kiro_ide.launch_command(abs_path)
+    try:
+        cmd = kiro_ide.launch_command(abs_path)
+    except kiro_ide.UnsupportedLaunchPath:
+        # Kiro IDE is installed; only this folder's path cannot be handed to
+        # its batch-file launcher. Nothing has been started. The fixed
+        # message is returned, not the exception text.
+        return {'error': kiro_ide.BATCH_PATH_MESSAGE, 'installed': True}, 409
     if cmd is None:
         return {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}, 409
 
@@ -81,8 +91,10 @@ def open_in_kiro(project_id, app_state):
         return {'status': 'ok', 'path': abs_path}
     except FileNotFoundError:
         return {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}, 409
-    except (OSError, subprocess.SubprocessError) as e:
-        return {'error': str(e)}, 500
+    except (OSError, subprocess.SubprocessError):
+        # The exception text names the launcher and project paths and OS
+        # detail; the client gets a fixed, actionable message instead.
+        return {'error': LAUNCH_FAILED_MESSAGE}, 500
 
 
 # ---------------------------------------------------------------------------
@@ -105,8 +117,8 @@ def save_export(project_id, request_data, app_state):
     raise ``ApiError`` subclasses; a missing project returns ``None``.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
     if not isinstance(request_data, dict):
         raise InvalidRequest('Invalid body')
