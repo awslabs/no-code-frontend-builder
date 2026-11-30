@@ -11,29 +11,24 @@ import subprocess
 
 from config import PROJECTS_DIR, logger
 from errors import InternalError, InvalidRequest, PayloadTooLarge
-from validation import validate_path_within_directory, validate_unlinked_project_path
+from validation import validate_project_id, validate_unlinked_project_path
 from platform_utils import get_subprocess_kwargs
-from project_files import authorized_project_root, iter_project_files, resolve_project_path
+from project_files import authorized_project_root, iter_project_files
 import kiro_ide
 
 
 def export_project_zip(project_id, app_state):
     """Export the entire project as a ZIP file — returns (zip_buffer, filename) or raises ApiError."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-
-    if not project_path.exists():
+    # An id that is not a plain folder name is refused before any lookup
+    # (defence in depth behind the route guard).
+    if not project and not validate_project_id(project_id):
+        raise InvalidRequest('Invalid project path')
+    # The project's authorized root: a linked import's adopted folder, never
+    # whatever a stale link points at now.
+    actual_path = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if actual_path is None:
         return None  # caller handles 404
-
-    if project_path.is_symlink():
-        actual_path = project_path.resolve()
-    else:
-        actual_path = project_path
-        # Containment applies only when the path was derived from the URL id.
-        # Registered paths (linked imports live outside PROJECTS_DIR) are
-        # trusted — they were validated at import time.
-        if not project and not validate_path_within_directory(project_path, PROJECTS_DIR):
-            raise InvalidRequest('Invalid project path')
 
     try:
         zip_buffer = io.BytesIO()
@@ -113,8 +108,8 @@ def save_export(project_id, request_data, app_state):
     raise ``ApiError`` subclasses; a missing project returns ``None``.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
     if not isinstance(request_data, dict):
         raise InvalidRequest('Invalid body')

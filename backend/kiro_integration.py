@@ -129,11 +129,13 @@ def _format_brand_colors(brand_colors: dict | None, component_lib: str) -> str:
     return common
 
 
-def _get_chat_context_prefix(project: dict) -> str:
+def _get_chat_context_prefix(project: dict, project_path: Path | None = None) -> str:
     """Build a design system context prefix for chat messages.
 
     Args:
         project: Project metadata dict from app_state.
+        project_path: The project's authorized root, when the caller holds
+            it; reference images are read from there, not from the entry.
 
     Returns:
         A context string to prepend to chat messages containing the library name,
@@ -170,7 +172,8 @@ def _get_chat_context_prefix(project: dict) -> str:
         prefix += _format_brand_colors(brand_colors, component_lib) + "\n"
 
     # Append reference images if available
-    project_path = Path(project.get('path', PROJECTS_DIR / project.get('id', '')))
+    if project_path is None:
+        project_path = Path(project.get('path', PROJECTS_DIR / project.get('id', '')))
     if project_path.exists():
         ref_ctx = reference_image_service.get_reference_image_context(project_path)
         if ref_ctx:
@@ -204,7 +207,7 @@ def _conversation_project(project_id, app_state):
     if root is None:
         return None
     if not project:
-        app_state.set_project(project_id, {'id': project_id, 'path': str(root), 'status': 'built',
+        app_state.set_project(project_id, {'id': project_id, 'path': str(PROJECTS_DIR / project_id), 'status': 'built',
                                            'has_conversation': False})
         project = app_state.get_project(project_id)
     return project, root
@@ -241,7 +244,7 @@ def chat_with_project(project_id, request_data, app_state):
         raise InvalidRequest('Message is required')
 
     settings = effective_project_settings(project)
-    context_prefix = _get_chat_context_prefix(project)
+    context_prefix = _get_chat_context_prefix(project, project_path)
 
     # If a screenshot is referenced, add context to the message for Kiro
     if screenshot:
@@ -440,7 +443,7 @@ def ask_project(project_id, request_data, app_state):
         raise InvalidRequest('Question is too long (4,000 characters max)')
 
     settings = effective_project_settings(project)
-    prompt = _get_chat_context_prefix(project) + ASK_PROMPT_PREFIX + question
+    prompt = _get_chat_context_prefix(project, project_path) + ASK_PROMPT_PREFIX + question
     # Continue the project's conversation so the answer knows what was built.
     # With none recorded the question runs in a conversation of its own, which
     # is never recorded: Ask must not become the edit thread.

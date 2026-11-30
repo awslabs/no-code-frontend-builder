@@ -11,10 +11,11 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
+import project_catalog
 import project_files
 import snapshot_service
 import version_preview_service as vps
@@ -119,6 +120,103 @@ def test_switching_versions_stops_the_previous_preview(project):
     assert result['port'] == 5002 and result['version'] == 1
     assert killed == [procs[0]]
     assert not (project / '.history' / v0['timestamp'] / 'project' / 'node_modules').exists()
+
+
+@pytest.mark.parametrize('operation', ['stop', 'reuse', 'failed-start'])
+@pytest.mark.parametrize('denial', ['root', 'snapshot-path', 'root-identity', 'snapshot-identity'])
+def test_marker_cleanup_requires_original_preview_directories(project, monkeypatch, operation, denial):
+    state = _state(project)
+    timestamp = snapshot_service.create_version(project, 'first', 'build')['timestamp']
+    snap = project / '.history' / timestamp / 'project'
+    proc = FakeProc()
+    killed = Mock()
+    monkeypatch.setattr('process_manager.kill_process_tree', killed)
+    monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
+    monkeypatch.setattr(vps, '_serves', lambda *_: pytest.fail('unowned preview considered for reuse'))
+    for helper in ('unlink_ignore_boundary', 'unlink_node_modules'):
+        monkeypatch.setattr(vps, helper, lambda *_: pytest.fail('unowned snapshot cleanup'))
+
+    def deny():
+        if denial == 'root':
+            monkeypatch.setattr(vps, '_resolve_project_path', lambda *_: None)
+        elif denial == 'snapshot-path':
+            def refuse(path, root):
+                assert path == snap and root == project
+                raise OSError('snapshot path refused')
+            monkeypatch.setattr(vps, '_require_safe_path', refuse)
+        else:
+            changed = snap if denial == 'snapshot-identity' else project
+            identity = project_catalog.directory_identity
+            dev, ino = changed.stat().st_dev, changed.stat().st_ino
+            monkeypatch.setattr(project_catalog, 'directory_identity',
+                                lambda path: [dev, ino + 1] if path == changed else identity(path))
+
+    def launch(*_):
+        if operation == 'failed-start':
+            deny()
+            raise RuntimeError('preview failed to start')
+        return proc, 5555
+
+    launcher = Mock(side_effect=launch)
+    monkeypatch.setattr(vps, '_launch', launcher)
+    if operation == 'failed-start':
+        assert _start('proj', timestamp, state) == ({'error': 'preview failed to start'}, 500)
+        killed.assert_not_called()  # the fake launch never returned a running process
+    else:
+        assert vps.start_version_preview('proj', timestamp, state)['port'] == 5555
+        deny()
+        if operation == 'reuse':
+            assert _start('proj', timestamp, state)[1] == 404
+        else:
+            assert vps.stop_version_preview('proj', state) == {'status': 'stopped'}
+        killed.assert_called_once_with(proc)
+    assert launcher.call_count == 1
+    entry = state.get_project('proj')
+    assert entry is not None and vps.PREVIEW_KEY not in entry
+    assert (snap / '.git').is_dir() and (snap / 'node_modules').is_dir()
+
+
+def test_preview_without_recorded_identity_is_stopped_not_reused(project, monkeypatch):
+    state = _state(project)
+    timestamp = snapshot_service.create_version(project, 'first', 'build')['timestamp']
+    proc = FakeProc()
+    killed = Mock()
+    launcher = Mock(return_value=(proc, 5555))
+    monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
+    monkeypatch.setattr(vps, '_launch', launcher)
+    monkeypatch.setattr(vps, '_serves', lambda *_: True)
+    monkeypatch.setattr('process_manager.kill_process_tree', killed)
+    first = vps.start_version_preview('proj', timestamp, state)
+    assert vps.start_version_preview('proj', timestamp, state) == first
+    killed.assert_not_called()
+    state.get_project('proj')[vps.PREVIEW_KEY].pop('snapshot_identity')
+    assert _start('proj', timestamp, state)[1] == 404
+    killed.assert_called_once_with(proc)
+    assert launcher.call_count == 1
+    snap = project / '.history' / timestamp / 'project'
+    assert (snap / '.git').is_dir() and (snap / 'node_modules').is_dir()
+
+
+def test_reuse_rechecks_authorization_after_listener_check(project, monkeypatch):
+    state = _state(project)
+    timestamp = snapshot_service.create_version(project, 'first', 'build')['timestamp']
+    proc = FakeProc()
+    launcher = Mock(return_value=(proc, 5555))
+    killed = Mock()
+    monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
+    monkeypatch.setattr(vps, '_launch', launcher)
+    monkeypatch.setattr('process_manager.kill_process_tree', killed)
+    assert vps.start_version_preview('proj', timestamp, state)['port'] == 5555
+
+    def serves(*_):
+        monkeypatch.setattr(vps, '_resolve_project_path', lambda *_: None)
+        return True
+    monkeypatch.setattr(vps, '_serves', serves)
+    assert _start('proj', timestamp, state)[1] == 404
+    assert launcher.call_count == 1
+    killed.assert_called_once_with(proc)
+    snap = project / '.history' / timestamp / 'project'
+    assert (snap / '.git').is_dir() and (snap / 'node_modules').is_dir()
 
 
 def test_history_size_ignores_linked_node_modules(project):
@@ -302,9 +400,12 @@ def test_a_launch_is_advertised_once_its_own_server_serves(project, dev_servers)
 
 
 def _running_preview(st, project, version, process, port):
+    snapshot = project / '.history' / version['timestamp'] / 'project'
     st.get_project('proj')[vps.PREVIEW_KEY] = {
         'timestamp': version['timestamp'], 'version': version['version'], 'port': port,
-        'process': process, 'snapshot_project': str(project / '.history' / version['timestamp'] / 'project'),
+        'process': process, 'snapshot_project': str(snapshot),
+        'project_identity': project_catalog.directory_identity(project),
+        'snapshot_identity': project_catalog.directory_identity(snapshot),
     }
 
 

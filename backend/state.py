@@ -21,6 +21,14 @@ class AppState:
         return self.projects.get(project_id)
 
     def set_project(self, project_id: str, data: dict):
+        # Direct in-process registrations can point at an ordinary directory
+        # outside the managed catalog. Remember its identity, not just its name.
+        from project_files import registered_directory_witness
+        witness = registered_directory_witness(project_id, data)
+        if witness is not None:
+            data['_registered_directory'] = witness
+        else:
+            data.pop('_registered_directory', None)
         self.projects[project_id] = data
 
     def remove_project(self, project_id: str):

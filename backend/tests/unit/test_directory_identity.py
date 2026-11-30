@@ -239,8 +239,12 @@ def test_a_folder_replaced_outside_the_app_does_not_inherit_the_grant(env, resta
     record = project_catalog.get('my-app')
     assert record is not None and record['tool_trust'] == 'all_tools'
 
-    # Choosing the trust again grants it to the folder now at the path.
-    _choose_in_settings('my-app', state)
+    # Settings cannot adopt a replacement. Restoring the original directory
+    # restores its grant, without any new settings choice.
+    assert settings_service.get_project_settings('my-app', state) is None
+    assert not (folder / 'ncfb' / 'project.json').exists()
+    folder.rename(env['root'] / 'replacement-aside')
+    (env['root'] / 'moved-aside').rename(folder)
     assert _trust_after_restart('my-app') == GRANTED
 
 

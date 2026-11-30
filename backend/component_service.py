@@ -6,7 +6,7 @@
 import re
 from pathlib import Path
 
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from validation import validate_unlinked_project_path
 
 # Match exported React components: PascalCase function/const exports
@@ -88,9 +88,9 @@ def _extract_components(path: Path) -> list[dict]:
 def get_project_components(project_id: str, app_state) -> dict | None:
     """Return all discovered React components for a project."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None
 
     src_dir = project_path / 'src'

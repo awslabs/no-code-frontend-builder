@@ -63,7 +63,8 @@ def project(tmp_path, monkeypatch, fresh_app_state):
     (root / 'src').mkdir(parents=True)
     (root / 'src' / 'App.tsx').write_text('export default function App() { return <div/> }\n')
     (root / 'package.json').write_text('{"name": "proj"}\n')
-    monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
+    for module in (project_files, kiro_integration, export_service, process_manager):
+        monkeypatch.setattr(module, 'PROJECTS_DIR', tmp_path)
     fresh_app_state.set_project('proj', {
         'id': 'proj', 'name': 'proj', 'path': str(root), 'status': 'built',
         'has_conversation': False,
@@ -400,13 +401,9 @@ class TestExportService:
         r = client.get('/api/projects/proj/export-zip')
         _assert_error(r, 500, 'Failed to create ZIP: zip exploded')
 
-    def test_zip_invalid_path_at_function_level(self, tmp_path, monkeypatch, fresh_app_state):
-        root = tmp_path / 'unregistered'
-        root.mkdir()
-        monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path)
-        monkeypatch.setattr(export_service, 'validate_path_within_directory', lambda *a: False)
+    def test_zip_invalid_path_at_function_level(self, fresh_app_state):
         export = _tuple_form(export_service.export_project_zip)
-        assert export('unregistered', fresh_app_state) == ({'error': 'Invalid project path'}, 400)
+        assert export('not/a/project-id', fresh_app_state) == ({'error': 'Invalid project path'}, 400)
 
     def test_save_export_body_not_an_object(self, client, project):
         r = client.post('/api/projects/proj/exports', json=[1, 2])

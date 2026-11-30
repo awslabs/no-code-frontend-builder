@@ -25,7 +25,7 @@ from pathlib import Path
 
 from config import logger
 from errors import Conflict, InvalidRequest, NotFound, PayloadTooLarge, Unavailable
-from project_files import is_excluded, resolve_project_path
+from project_files import authorized_project_root, is_excluded
 import snapshot_service
 from trusted_source_parser import InvalidSource, ParserUnavailable, parse_source
 from validation import validate_unlinked_project_path
@@ -38,9 +38,10 @@ _FORBIDDEN_CHILDREN = set('{}<>')
 _WS_RE = re.compile(r'\s+')
 
 
-def _resolve_project_path(project_id, app_state) -> Path:
+def _resolve_project_path(project_id, app_state) -> Path | None:
+    """The project's authorized root, or None (see ``authorized_project_root``)."""
     project = app_state.get_project(project_id)
-    return resolve_project_path(project_id, project=project)
+    return authorized_project_root(project_id, project)
 
 
 def resolve_source_file(project_path: Path, rel: str) -> Path | None:
@@ -77,6 +78,8 @@ def parse_loc(loc: str) -> tuple[str, int, int] | None:
 def get_source_context(project_id, file: str, line: int, app_state, radius: int = 1):
     """Return ``{file, line, excerpt: [{line, text}]}`` around a source line."""
     project_path = _resolve_project_path(project_id, app_state)
+    if project_path is None:
+        return None
     with snapshot_service.project_version_lock(project_path):
         return _get_source_context_locked(project_path, file, line, radius)
 
@@ -143,6 +146,8 @@ def edit_source_text(project_id, body: dict, app_state):
 
     file, line, col = parsed
     project_path = _resolve_project_path(project_id, app_state)
+    if project_path is None:
+        return None
     with snapshot_service.project_version_lock(project_path):
         return _edit_source_text_locked(project_path, file, line, col, kind, old, new)
 

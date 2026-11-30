@@ -6,6 +6,7 @@
 import os
 import json
 import stat
+import errno
 import time
 import shutil
 from contextlib import ExitStack
@@ -18,7 +19,7 @@ from validation import (
     validate_path_within_directory, validate_project_config, validate_unlinked_project_path,
 )
 from process_manager import _stop_project_dev_server_locked
-from project_files import authorized_project_root
+from project_files import adopt_linked_import, authorized_project_root
 from settings_service import (
     TOOL_TRUST_FILES_AND_SHELL, effective_project_settings, load_project_metadata, update_project_metadata,
 )
@@ -37,6 +38,21 @@ BUILDING_CONFLICT = 'This project is still building. Wait for the build to finis
 
 def _is_link(path: Path) -> bool:
     return path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction())
+
+
+def _remove_link_entry(path: Path) -> None:
+    """Remove the symlink or junction at ``path`` itself, never its target.
+
+    ``os.unlink`` removes a symlink on every platform and a directory
+    junction on Windows; ``os.rmdir`` is the fallback for a junction, and
+    removes only the junction even when the folder it points at has files.
+    """
+    try:
+        os.unlink(path)
+    except OSError:
+        if not (hasattr(path, 'is_junction') and path.is_junction()):
+            raise
+        os.rmdir(path)
 
 
 def _copy_project_tree(source: Path, target: Path, log_tag: str) -> list[str]:
@@ -140,21 +156,21 @@ def list_projects(app_state):
             with app_state.project_lock(project_id):
                 # Recheck under the lifecycle lock: deletion/rename may have
                 # removed this directory since iterdir yielded it.
-                if not project_path.is_dir():
-                    continue
-                load_settings = True
-                if _is_link(project_path):
+                linked = _is_link(project_path)
+                if linked:
+                    # A link the app never recorded is not a project. A
+                    # recorded one stays listed even when it is dangling or
+                    # points elsewhere, so it can be removed or imported
+                    # again; it is not followed until it is authorized.
                     if project_catalog.get(project_id) is None:
                         continue
-                    # Keep a previously registered link visible for recovery.
-                    # Listing it must not initialize files in a new target.
-                    load_settings = authorized_project_root(
-                        project_id, {'path': str(project_path)}, projects_dir=PROJECTS_DIR) is not None
+                elif not project_path.is_dir():
+                    continue
                 if not app_state.get_project(project_id):
                     # An empty folder without a catalog record is not a
                     # project (a build refused at reservation leaves one):
                     # registering it would also write settings into it.
-                    if project_catalog.get(project_id) is None and _is_empty_dir(project_path):
+                    if not linked and project_catalog.get(project_id) is None and _is_empty_dir(project_path):
                         continue
                     entry = {
                         'id': project_id,
@@ -167,10 +183,14 @@ def list_projects(app_state):
                     project_catalog.restore_run_config(entry)
                     app_state.set_project(project_id, entry)
                 project = app_state.get_project(project_id)
+                # Listing never initializes files in a folder that is not the
+                # project's authorized root.
+                load_settings = authorized_project_root(
+                    project_id, project, projects_dir=PROJECTS_DIR) is not None
                 if load_settings:
                     effective_project_settings(project)
                 project_data = {k: v for k, v in project.items()
-                               if k not in ('dev_process', 'lambda_process', '_version_preview')}
+                               if k not in ('dev_process', 'lambda_process', '_version_preview', '_registered_directory')}
                 try:
                     project_data['mtime'] = project_path.stat(follow_symlinks=load_settings).st_mtime
                 except OSError:
@@ -186,11 +206,12 @@ def get_project(project_id, app_state):
         project = app_state.get_project(project_id)
         if not project:
             return None  # caller handles 404
-        root = Path(project['path']) if project.get('path') else PROJECTS_DIR / project_id
-        if not _is_link(root) or authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR) is not None:
+        # A stale linked import stays readable as an entry (for recovery);
+        # only an authorized root has its settings loaded.
+        if authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR) is not None:
             effective_project_settings(project)
         project_data = {k: v for k, v in project.items()
-                       if k not in ('dev_process', 'lambda_process', '_version_preview')}
+                       if k not in ('dev_process', 'lambda_process', '_version_preview', '_registered_directory')}
         return project_data
 
 
@@ -227,7 +248,7 @@ def delete_project(project_id, app_state):
     # project_version_lock both allocate and retain a lock per key, so a
     # bulk-delete of junk ids used to leak two lock objects and pay the
     # dev-server settle sleep per id.
-    if app_state.get_project(project_id) is None and not (PROJECTS_DIR / project_id).exists():
+    if app_state.get_project(project_id) is None and not os.path.lexists(PROJECTS_DIR / project_id):
         raise NotFound('Project not found')
     with app_state.project_lock(project_id):
         with project_version_lock(PROJECTS_DIR / project_id):
@@ -243,6 +264,10 @@ def _delete_project_locked(project_id, app_state):
         # A first build still owns the folder: its Kiro run and finalize
         # steps would keep writing there (and recreate it) after a delete.
         raise Conflict(BUILDING_CONFLICT)
+    project_path = PROJECTS_DIR / project_id
+    if os.path.lexists(project_path) and not _is_link(project_path):
+        if authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR) is None:
+            raise Conflict('The project folder has changed. Restore the original folder before deleting.')
     had_running_server = bool(project and (project.get('port') or project.get('dev_process')))
     _stop_project_dev_server_locked(project_id, app_state)
 
@@ -251,19 +276,18 @@ def _delete_project_locked(project_id, app_state):
         # rmtree below; nothing to wait for when no server was running.
         time.sleep(0.5)
 
-    app_state.remove_project(project_id)
-    _forget_catalog_record(project_id)
-
-    project_path = PROJECTS_DIR / project_id
-    if project_path.is_symlink():
-        # Linked import: remove only the link. Never chmod, walk, or delete
-        # the user's external source tree it points at.
+    if _is_link(project_path):
+        # Linked import (or a stale, dangling or unrecorded link, or a
+        # Windows junction): remove only the entry. Never chmod, walk, or
+        # delete the folder it points at, whatever that folder is now.
         try:
-            project_path.unlink()
+            _remove_link_entry(project_path)
         except OSError as e:
             logger.warning(f"[DELETE] {project_id}: could not remove link: {e}")
             return {'status': 'partial', 'warning': 'Could not remove the project link'}, 207
         logger.info(f"[DELETE] {project_id}: removed link to external project (external files untouched)")
+        app_state.remove_project(project_id)
+        _forget_catalog_record(project_id)
         return {'status': 'deleted'}
     if project_path.exists():
         try:
@@ -312,6 +336,8 @@ def _delete_project_locked(project_id, app_state):
             logger.error(f"[DELETE] {project_id}: FAILED - folder still exists after all attempts")
             return {'status': 'partial', 'warning': 'Some files could not be deleted'}, 207
 
+    app_state.remove_project(project_id)
+    _forget_catalog_record(project_id)
     logger.info(f"[DELETE] {project_id}: fully deleted")
     return {'status': 'deleted'}
 
@@ -357,12 +383,18 @@ def _rename_project_locked(project_id, new_id, app_state, new_name=None):
     project = app_state.get_project(project_id)
     if project and project.get('status') == 'building':
         raise Conflict(BUILDING_CONFLICT)
+    # Renaming writes the new name into the project, so it needs the
+    # project's authorized root: a stale link is removed and imported
+    # again instead.
+    root = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if root is None:
+        return None
 
     if new_id == project_id:
         # Same folder (e.g. only the capitalisation changed): still record the
         # name as typed.
         if new_name:
-            _record_project_name(project_path, new_name)
+            _record_project_name(root, new_name)
         return {'status': 'ok', 'project_id': project_id, 'renamed': False}
 
     target = PROJECTS_DIR / new_id
@@ -372,26 +404,30 @@ def _rename_project_locked(project_id, new_id, app_state, new_name=None):
     if not validate_path_within_directory(target, PROJECTS_DIR):
         raise InvalidRequest('Invalid project name')
 
-    linked_import = project_path.is_symlink()
+    linked_import = _is_link(project_path)
     if project:
         # The folder path changes, so any running dev server must be stopped
         _stop_project_dev_server_locked(project_id, app_state)
         time.sleep(0.3)
 
+    # Establish the destination binding first. A failed catalog write leaves
+    # the original folder and record intact, rather than making it a legacy folder.
+    try:
+        project_catalog.move(project_id, new_id, keep_source=True)
+    except OSError as e:
+        raise InternalError('Could not record the renamed project') from e
     try:
         project_path.rename(target)
     except OSError as e:
-        logger.error(f"[RENAME] {project_id} -> {new_id} failed: {e}")
-        raise InternalError(f'Failed to rename project: {e}') from e
-    try:
-        project_catalog.move(project_id, new_id)
-    except OSError as e:
-        # The renamed project then reads as one without a record: the
-        # restricted defaults, never a stale record's grant.
-        logger.warning(f"[RENAME] {project_id} -> {new_id}: could not move the catalog record: {e}")
         _forget_catalog_record(new_id)
-        _forget_catalog_record(project_id)
-    _record_project_name(target, new_name or new_id)
+        raise InternalError('Could not rename the project folder') from e
+    _forget_catalog_record(project_id)
+    # The moved slot is checked again before anything is written through it.
+    renamed_root = authorized_project_root(new_id, None, projects_dir=PROJECTS_DIR)
+    if renamed_root is not None:
+        _record_project_name(renamed_root, new_name or new_id)
+    else:
+        logger.warning(f"[RENAME] {project_id} -> {new_id}: the renamed folder is not authorized; name not recorded")
 
     app_state.remove_project(project_id)
     new_project = dict(project) if project else {}
@@ -403,9 +439,10 @@ def _rename_project_locked(project_id, new_id, app_state, new_name=None):
         'dev_process': None,
         'lambda_process': None,
     })
-    # Symlinked imports keep pointing at their external source; everything else lives at the new path
+    # Linked imports keep pointing at their adopted folder (never at what
+    # the moved link resolves to now); everything else lives at the new path.
     if linked_import:
-        new_project['path'] = str(target.resolve())
+        new_project['path'] = str(renamed_root or target)
         new_project['is_symlink'] = True
     else:
         new_project['path'] = str(target)
@@ -462,6 +499,11 @@ def _duplicate_project_locked(project_id, source, target, app_state, new_name, b
     source_entry = app_state.get_project(project_id)
     if source_entry and source_entry.get('status') == 'building':
         raise Conflict(BUILDING_CONFLICT)
+    # Copied from the project's authorized root only: a stale link is not
+    # followed into whatever it points at now.
+    source_root = authorized_project_root(project_id, source_entry, projects_dir=PROJECTS_DIR)
+    if source_root is None:
+        return None
 
     if not validate_path_within_directory(target, PROJECTS_DIR):
         raise InvalidRequest('Invalid project name')
@@ -483,11 +525,15 @@ def _duplicate_project_locked(project_id, source, target, app_state, new_name, b
         logger.error(f"[DUPLICATE] {project_id}: could not create the catalog record: {e}")
         raise InternalError('Failed to duplicate project: could not record the new project') from e
 
-    # A linked import is duplicated from the folder it points at, producing
-    # a standalone copy inside PROJECTS_DIR (same semantics as importing in
-    # copy mode). Links inside the tree are skipped and reported.
+    # A linked import is duplicated from the folder it was adopted for,
+    # producing a standalone copy inside PROJECTS_DIR (same semantics as
+    # importing in copy mode). Links inside the tree are skipped and reported.
     try:
-        skipped_links = _copy_project_tree(source, target, 'DUPLICATE')
+        skipped_links = _copy_project_tree(source_root, target, 'DUPLICATE')
+        identity = project_catalog.directory_identity(target)
+        if identity is None:
+            raise OSError(errno.ESTALE, 'Could not identify the duplicated project directory')
+        project_catalog.update(new_id, dir_identity=identity)
     except Exception as e:
         logger.error(f"[DUPLICATE] {project_id} failed: {e}")
         if target.exists() and not target.is_symlink():
@@ -612,6 +658,11 @@ def import_project(request_data, app_state):
     if not source.exists():
         raise NotFound('Source path does not exist')
     _reject_app_folder(source)
+    # The identity of the folder as selected: a linked import adopts this
+    # directory and no other.
+    selected_identity = project_catalog.directory_identity(source)
+    if not copy_mode and selected_identity is None:
+        raise InvalidRequest(LINK_IDENTITY_MESSAGE)
 
     base_name = project_name or source.name
 
@@ -633,10 +684,15 @@ def import_project(request_data, app_state):
             if target.exists() or target.is_symlink():
                 continue  # taken while the lock was acquired; pick again
             return _import_project_locked(source, target, safe_name, project_name,
-                                          copy_mode, config, app_state)
+                                          copy_mode, config, app_state, selected_identity)
 
 
-def _import_project_locked(source, target, safe_name, project_name, copy_mode, config, app_state):
+LINK_IDENTITY_MESSAGE = ('This folder cannot be linked because its identity cannot be read on this '
+                         'drive. Import a copy instead.')
+
+
+def _import_project_locked(source, target, safe_name, project_name, copy_mode, config, app_state,
+                           selected_identity=None):
     if not validate_path_within_directory(target, PROJECTS_DIR):
         raise InvalidRequest('Invalid project path')
 
@@ -661,14 +717,24 @@ def _import_project_locked(source, target, safe_name, project_name, copy_mode, c
             # copy its own name, as duplicate does. A linked import is the
             # source folder itself, so it is left as it is.
             _record_project_name(target, project_name if project_name and final_name == safe_name else final_name)
-        else:
-            target.symlink_to(source)
-
-        # Bind the catalog record to the directory adopted at consent, not a
-        # later replacement at the same path. This does not widen tool trust.
-        identity = project_catalog.directory_identity(target)
-        if identity is not None:
+            # Bind the catalog record to the directory adopted at consent,
+            # not a later replacement at the same path. This does not widen
+            # tool trust.
+            identity = project_catalog.directory_identity(target)
+            if identity is None:
+                raise OSError(errno.ESTALE, 'Could not identify the copied project directory')
             project_catalog.update(final_name, dir_identity=identity)
+        else:
+            if selected_identity is None:
+                raise OSError(errno.EINVAL, LINK_IDENTITY_MESSAGE, str(source))
+            target.symlink_to(source)
+            # The evidence that makes the link followable: this link, to
+            # exactly the folder selected, with the identity it had then.
+            # Written after the link exists, so a link without it (an
+            # interrupted import) is never followed. The same identity also
+            # binds the record, without widening tool trust.
+            evidence = adopt_linked_import(target, source, selected_identity)
+            project_catalog.update(final_name, dir_identity=evidence['identity'], link=evidence)
         app_state.set_project(final_name, {
             'id': final_name,
             'name': project_name or source.name,

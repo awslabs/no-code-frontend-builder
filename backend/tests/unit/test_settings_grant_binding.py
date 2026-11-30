@@ -246,15 +246,14 @@ def test_a_choice_made_for_a_folder_replaced_since_the_dialog_loaded_is_refused(
     assert project_catalog.get(project_id) == before
     assert _trust_after_restart(project_id) == DEFAULT
 
-    # Reloading shows the folder now at the path; choosing again grants it.
-    fresh_token = _token(project_id, state)
-    assert fresh_token and fresh_token != token
-    _save(project_id, state, GRANT, fresh_token)
-    assert _trust_after_restart(project_id) == GRANTED
-    record = project_catalog.get(project_id)
-    assert record is not None and record['dir_identity'] == project_catalog.directory_identity(folder)
+    # Reopening settings cannot adopt the replacement or issue it a token.
+    assert settings_service.get_project_settings(project_id, state) is None
+    assert project_catalog.get(project_id) == before
+    assert not (folder / 'ncfb' / 'project.json').exists()
     swap.restore()
-    assert _trust_after_restart(project_id) == DEFAULT
+    assert _token(project_id, state) == token
+    _save(project_id, state, GRANT, token)
+    assert _trust_after_restart(project_id) == GRANTED
 
 
 @pytest.mark.parametrize('payload', [GRANT, {'tool_trust': 'all_tools'}, {'agent': 'builder'},

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from errors import InvalidRequest, NotFound
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from validation import validate_unlinked_project_path
 
 
@@ -29,6 +29,26 @@ _IMAGE_SIGNATURES = {
 _SCREENSHOT_PATTERNS = ('*.png', '*.jpg', '*.jpeg')
 # Only names this service generates: no separators, no traversal.
 _SCREENSHOT_NAME_RE = re.compile(r'^screenshot_(?:manual|auto)_\d{8}_\d{6}_\d{6}(?:_\d+)?(?:-annotated(?:_\d+)?)?\.(?:png|jpe?g)$')
+_LINKED_SCREENSHOTS_DIR = 'Screenshots directory is a link'
+
+
+def _screenshots_dir(project_path):
+    """The project's screenshot collection directory, checked against the root.
+
+    ``_screenshot_files`` only validates each file relative to this directory,
+    so a link or junction at ``screenshots`` itself would pass that check and
+    point list, ZIP export and clear at a directory outside the project. Call
+    this before probing existence, globbing, or touching any file in it. A
+    missing directory passes, so callers keep their missing-collection
+    behaviour; a linked project root (a linked import) is allowed.
+
+    Raises ``InvalidRequest`` when the path leaves the project root or crosses
+    a link below it.
+    """
+    screenshots_dir = project_path / 'screenshots'
+    if not validate_unlinked_project_path(screenshots_dir, project_path):
+        raise InvalidRequest(_LINKED_SCREENSHOTS_DIR)
+    return screenshots_dir
 
 
 def _decode_screenshot(image_data):
@@ -90,9 +110,9 @@ def save_screenshot(project_id, request_data, app_state):
     without aborting the batch, so these sites must not raise.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     image_data = request_data.get('image', '')
@@ -105,11 +125,13 @@ def save_screenshot(project_id, request_data, app_state):
     if error:
         return error
 
-    screenshots_dir = project_path / 'screenshots'
     # The read path (get_screenshot_file) already refuses links; the write
     # path must too, or a planted `screenshots` link redirects every capture.
-    if not validate_unlinked_project_path(screenshots_dir, project_path):
-        return {'error': 'Screenshots directory is a link'}, 400
+    # Returned rather than raised: save_screenshots_bulk records it per item.
+    try:
+        screenshots_dir = _screenshots_dir(project_path)
+    except InvalidRequest as error:
+        return error.to_response()
     screenshots_dir.mkdir(exist_ok=True)
 
     source = request_data.get('source', 'auto')
@@ -159,12 +181,12 @@ def save_screenshot(project_id, request_data, app_state):
 def list_screenshots(project_id, app_state):
     """List all screenshots for a project"""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
-    screenshots_dir = project_path / 'screenshots'
+    screenshots_dir = _screenshots_dir(project_path)
     screenshots = []
 
     if screenshots_dir.exists():
@@ -193,12 +215,12 @@ def list_screenshots(project_id, app_state):
 def delete_screenshots(project_id, app_state):
     """Delete all screenshots for a project."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
-    screenshots_dir = project_path / 'screenshots'
+    screenshots_dir = _screenshots_dir(project_path)
     deleted = 0
     failed = []
 
@@ -231,12 +253,12 @@ def delete_screenshots(project_id, app_state):
 def export_screenshots_zip(project_id, app_state):
     """Export all screenshots as a ZIP file — returns (zip_buffer, filename) or raises NotFound."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
-    screenshots_dir = project_path / 'screenshots'
+    screenshots_dir = _screenshots_dir(project_path)
 
     if not screenshots_dir.exists():
         raise NotFound('No screenshots found')
@@ -264,9 +286,9 @@ _ROUTE_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/-]{0,199}$")
 INDEX_FILE = 'index.json'
 
 
-def _read_route_index(screenshots_dir: Path) -> dict:
-    index_file = screenshots_dir / INDEX_FILE
-    if index_file.is_symlink() or screenshots_dir.is_symlink():
+def _read_route_index(project_path: Path) -> dict:
+    index_file = project_path / 'screenshots' / INDEX_FILE
+    if not validate_unlinked_project_path(index_file, project_path):
         return {}
     try:
         data = json.loads(index_file.read_text(encoding='utf-8'))
@@ -278,10 +300,12 @@ def _read_route_index(screenshots_dir: Path) -> dict:
 def route_thumbnails(project_path: Path) -> dict:
     """``{route: filename}`` for the latest bulk capture, dropping stale entries."""
     screenshots_dir = project_path / 'screenshots'
-    index = _read_route_index(screenshots_dir)
+    index = _read_route_index(project_path)
     return {
         route: name for route, name in index.items()
-        if isinstance(name, str) and _SCREENSHOT_NAME_RE.fullmatch(name) and (screenshots_dir / name).is_file()
+        if isinstance(name, str) and _SCREENSHOT_NAME_RE.fullmatch(name)
+        and validate_unlinked_project_path(screenshots_dir / name, project_path)
+        and (screenshots_dir / name).is_file()
     }
 
 
@@ -294,8 +318,8 @@ def save_screenshots_bulk(project_id, request_data, app_state):
     the flow map and deck export use to find thumbnails.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
 
     items = request_data.get('items') if isinstance(request_data, dict) else None
@@ -319,7 +343,7 @@ def save_screenshots_bulk(project_id, request_data, app_state):
         if result is None:
             return None
         if index is None:
-            index = _read_route_index(project_path / 'screenshots')
+            index = _read_route_index(project_path)
         index[route] = result['screenshot']['filename']
         saved.append({'route': route, 'filename': result['screenshot']['filename']})
 
@@ -333,8 +357,8 @@ def save_screenshots_bulk(project_id, request_data, app_state):
 def get_screenshot_file(project_id, filename: str, app_state):
     """Absolute path of one screenshot for ``send_file`` — server-generated names only."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
     if not isinstance(filename, str) or not _SCREENSHOT_NAME_RE.fullmatch(filename):
         raise InvalidRequest('Invalid screenshot name')

@@ -10,6 +10,8 @@ import pytest
 
 import app
 import process_manager
+import project_catalog
+import project_files
 import version_preview_service as vps
 from errors import InternalError
 from state import AppState
@@ -34,6 +36,7 @@ def runtime(tmp_path, monkeypatch, shutdown_state):
     projects = tmp_path / 'projects'
     projects.mkdir()
     monkeypatch.setattr(process_manager, 'PROJECTS_DIR', projects)
+    monkeypatch.setattr(project_files, 'PROJECTS_DIR', projects)
 
     def create(project_id):
         root = projects / project_id
@@ -71,6 +74,8 @@ def runtime(tmp_path, monkeypatch, shutdown_state):
                 'port': 3001,
                 'process': preview,
                 'snapshot_project': str(snapshot),
+                'project_identity': project_catalog.directory_identity(root),
+                'snapshot_identity': project_catalog.directory_identity(snapshot),
             },
         }
         shutdown_state.set_project(project_id, project)

@@ -39,6 +39,7 @@ from types import SimpleNamespace
 import pytest
 
 import process_manager
+import project_catalog
 import project_files
 import snapshot_service
 import version_preview_service as vps
@@ -315,9 +316,11 @@ def history(tmp_path, monkeypatch):
 
 def _record_preview(history, process, port):
     ts = history.v0['timestamp']
+    snapshot = history.root / '.history' / ts / 'project'
     history.state.get_project('proj')[vps.PREVIEW_KEY] = {
         'timestamp': ts, 'version': history.v0['version'], 'port': port, 'process': process,
-        'snapshot_project': str(history.root / '.history' / ts / 'project'),
+        'snapshot_project': str(snapshot), 'project_identity': project_catalog.directory_identity(history.root),
+        'snapshot_identity': project_catalog.directory_identity(snapshot),
     }
 
 

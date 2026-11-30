@@ -14,6 +14,7 @@ from threading import Barrier
 import pytest
 
 import project_files
+import project_catalog
 import snapshot_service
 import source_edit_service as ses
 from errors import ApiError
@@ -488,13 +489,31 @@ def test_source_descendant_symlink_rejected_even_inside_project(project):
 
 
 def test_linked_project_root_still_supports_literal_edit(project):
+    slot = project.parent / 'linked-project'
+    slot.symlink_to(project, target_is_directory=True)
+    # The catalog evidence a linked import writes.
+    project_catalog.create('linked-project', tool_trust='files_and_shell')
+    project_catalog.update('linked-project', link=project_files.adopt_linked_import(
+        slot, project.resolve(), project_catalog.directory_identity(project)))
+    state = AppState()
+    state.set_project('linked-project', {'id': 'linked-project', 'path': str(slot)})
+    result = _edit('linked-project', {
+        'loc': 'src/App.tsx:7:6', 'kind': 'children',
+        'old': 'Start building your experience', 'new': 'Updated',
+    }, state)
+    assert result['status'] == 'ok'
+
+
+def test_a_link_the_app_never_adopted_is_not_edited(project):
     alias = project.parent / 'linked-project'
     alias.symlink_to(project, target_is_directory=True)
+    before = (project / 'src' / 'App.tsx').read_bytes()
     result = _edit('proj', {
         'loc': 'src/App.tsx:7:6', 'kind': 'children',
         'old': 'Start building your experience', 'new': 'Updated',
     }, _state(alias))
-    assert result['status'] == 'ok'
+    assert result is None
+    assert (project / 'src' / 'App.tsx').read_bytes() == before
 
 
 @pytest.mark.parametrize('coalesce', [False, True])

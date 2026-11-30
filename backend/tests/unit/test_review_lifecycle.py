@@ -15,6 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 import process_manager
+import project_catalog
 import project_files
 import project_service
 from errors import ApiError, Conflict
@@ -263,6 +264,11 @@ def test_crud_cleans_all_servers_and_preserves_linked_source(preview, tmp_path, 
     if linked:
         preview.root.rename(external)
         preview.root.symlink_to(external, target_is_directory=True)
+        # The catalog evidence a linked import writes: without it the link
+        # is never followed.
+        project_catalog.create('proj', tool_trust='files_and_shell')
+        project_catalog.update('proj', link=project_files.adopt_linked_import(
+            preview.root, external.resolve(), project_catalog.directory_identity(external)))
         # A discovered link need not have import flags in its cached state.
         preview.state.get_project('proj')['path'] = str(external)
     source_file = preview.root / 'src' / 'App.tsx'

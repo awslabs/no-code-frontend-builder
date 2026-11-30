@@ -16,7 +16,7 @@ from config import logger
 from errors import InvalidRequest, NotFound, PayloadTooLarge, UnprocessableContent
 from validation import validate_unlinked_project_path
 from snapshot_service import create_version, project_version_lock
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 
 DATA_DIR_NAME = 'data'
 MAX_BYTES = 2 * 1024 * 1024  # 2 MB
@@ -25,9 +25,10 @@ MAX_TABLE_ROWS = 2000
 _PRIMITIVES = (str, int, float, bool, type(None))
 
 
-def _resolve_project_path(project_id, app_state) -> Path:
+def _resolve_project_path(project_id, app_state) -> Path | None:
+    """The project's authorized root, or None (see ``authorized_project_root``)."""
     project = app_state.get_project(project_id)
-    return resolve_project_path(project_id, project=project)
+    return authorized_project_root(project_id, project)
 
 
 def infer_shape(data) -> str:
@@ -59,9 +60,12 @@ def _resolve_data_file(project_path: Path, rel: str) -> Path | None:
 
 def list_mock_data(project_id, app_state) -> dict | None:
     project_path = _resolve_project_path(project_id, app_state)
-    if not project_path.exists():
+    if project_path is None:
         return None
+    return _list_mock_data_at(project_path)
 
+
+def _list_mock_data_at(project_path: Path) -> dict:
     data_dir = project_path / DATA_DIR_NAME
     files = []
     if validate_unlinked_project_path(data_dir, project_path) and data_dir.is_dir():
@@ -99,7 +103,7 @@ def list_mock_data(project_id, app_state) -> dict | None:
 
 def get_mock_data_file(project_id, rel: str, app_state):
     project_path = _resolve_project_path(project_id, app_state)
-    if not project_path.exists():
+    if project_path is None:
         return None
     target = _resolve_data_file(project_path, rel)
     if target is None:
@@ -117,6 +121,8 @@ def get_mock_data_file(project_id, rel: str, app_state):
 
 def put_mock_data_file(project_id, rel: str, body: dict, app_state):
     project_path = _resolve_project_path(project_id, app_state)
+    if project_path is None:
+        return None
     with project_version_lock(project_path):
         return _put_mock_data_file_locked(project_id, project_path, rel, body)
 
@@ -193,13 +199,14 @@ def find_mock_data_text(project_id, text: str, app_state):
     needle = ' '.join((text or '').split())
     if not needle or len(needle) > 500:
         raise InvalidRequest('text is required (max 500 chars)')
-    listing = list_mock_data(project_id, app_state)
-    if listing is None:
+    # One root for the listing and every file read below.
+    project_path = _resolve_project_path(project_id, app_state)
+    if project_path is None:
         return None
+    listing = _list_mock_data_at(project_path)
     for entry in listing.get('files', []):
         if not entry.get('editable'):
             continue
-        project_path = _resolve_project_path(project_id, app_state)
         target = _resolve_data_file(project_path, entry['path'])
         if target is None or not target.is_file():
             continue

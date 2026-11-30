@@ -12,7 +12,7 @@ from kiro_integration import (
     run_kiro_stream
 )
 from sse import sse_event
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from settings_service import effective_project_settings
 from snapshot_service import fold_into_latest_version
 from validation import validate_unlinked_project_path
@@ -68,9 +68,9 @@ def existing_doc_file(project_path: Path) -> Path | None:
 def get_architecture(project_id, app_state):
     """Return the project's documentation markdown, or None if there is none."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     doc_file = existing_doc_file(project_path)
@@ -109,9 +109,9 @@ def generate_architecture(project_id, request_data, app_state):
     """
 
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
+    project_path = authorized_project_root(project_id, project)
 
-    if not project_path.exists():
+    if project_path is None:
         return None  # caller handles 404
 
     settings = effective_project_settings(project or {'id': project_id, 'path': str(project_path)})

@@ -99,7 +99,65 @@ def test_wrongly_typed_fields_are_normalised(dir_identity):
     }), encoding='utf-8')
 
     assert project_catalog.get('shop') == {
-        'instance_id': 'a' * 32, 'tool_trust': '', 'agent': '', 'run_config': None, 'dir_identity': None}
+        'instance_id': 'a' * 32, 'tool_trust': '', 'agent': '', 'run_config': None, 'dir_identity': None,
+        'link': None}
+
+
+WORK = os.path.abspath(os.sep + 'work')
+SHOP = os.path.join(WORK, 'shop')
+
+
+@pytest.mark.parametrize('link', [
+    'linked_import',
+    {'target': SHOP, 'identity': [1, 2]},                                          # no type
+    {'type': 'copy', 'target': SHOP, 'identity': [1, 2]},                          # wrong type
+    {'type': 'linked_import', 'identity': [1, 2]},                                 # no target
+    {'type': 'linked_import', 'target': os.path.join('work', 'shop'), 'identity': [1, 2]},  # relative
+    {'type': 'linked_import', 'target': WORK + os.sep + '..' + os.sep + 'shop',
+     'identity': [1, 2]},                                                          # not canonical
+    {'type': 'linked_import', 'target': SHOP, 'identity': None},                   # no identity
+    {'type': 'linked_import', 'target': SHOP, 'identity': [1, 0]},                 # unknown identity
+], ids=['string', 'no-type', 'wrong-type', 'no-target', 'relative', 'not-canonical', 'no-identity',
+        'unknown-identity'])
+def test_incomplete_linked_import_evidence_reads_as_none(link):
+    """Following a link needs the type, the canonical target and the
+    identity together; anything less is no evidence at all."""
+    project_catalog.CATALOG_DIR.mkdir(parents=True)
+    (project_catalog.CATALOG_DIR / 'shop.json').write_text(json.dumps({
+        'instance_id': 'a' * 32, 'tool_trust': 'files_and_shell', 'link': link,
+    }), encoding='utf-8')
+
+    record = project_catalog.get('shop')
+    assert record is not None and record['link'] is None
+    assert project_catalog.update('shop', link=link)['link'] is None
+
+
+@pytest.mark.parametrize(('target', 'identity'), [
+    (os.path.join('work', 'shop'), [1, 2]),
+    (WORK + os.sep + '..' + os.sep + 'shop', [1, 2]),
+    (SHOP, None),
+    (SHOP, [1, 0]),
+], ids=['relative', 'not-canonical', 'no-identity', 'unknown-identity'])
+def test_linked_import_evidence_needs_a_canonical_target_and_a_known_identity(target, identity):
+    with pytest.raises(ValueError):
+        project_catalog.linked_import_evidence(target, identity)
+
+
+def test_linked_import_evidence_survives_trust_updates_and_moves():
+    """A settings grant writes ``dir_identity`` only; the adoption evidence
+    is never overwritten by it, and a rename carries it unchanged."""
+    evidence = project_catalog.linked_import_evidence(SHOP, [7, 9])
+    assert evidence == {'type': 'linked_import', 'target': SHOP, 'identity': [7, 9]}
+    project_catalog.create('shop', tool_trust='files_and_shell')
+    project_catalog.update('shop', link=evidence, dir_identity=[7, 9])
+
+    project_catalog.update('shop', tool_trust='all_tools', agent='builder', dir_identity=[7, 10])
+    record = project_catalog.get('shop')
+    assert record is not None and record['link'] == evidence and record['dir_identity'] == [7, 10]
+
+    project_catalog.move('shop', 'renamed')
+    moved = project_catalog.get('renamed')
+    assert moved is not None and moved['link'] == evidence
 
 
 @pytest.mark.parametrize('bad_id', ['', '..', '../escape', 'a/b', 'C:', '.hidden', None, 7])

@@ -65,7 +65,7 @@ class TestRename:
 
         monkeypatch.setattr(Path, 'rename', fail)
         r = client.post('/api/projects/proj/rename', json={'name': 'renamed'})
-        _assert_error(r, 500, 'Failed to rename project: disk says no')
+        _assert_error(r, 500, 'Could not rename the project folder')
 
     def test_missing_project_still_404(self, client, projects_dir):
         r = client.post('/api/projects/absent/rename', json={'name': 'renamed'})

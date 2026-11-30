@@ -21,7 +21,7 @@ from pathlib import Path
 import chat_log
 from config import logger
 from snapshot_service import _iter_versions, fold_into_latest_version
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from validation import require_unlinked_project_path, validate_unlinked_project_path
 
 TRANSCRIPT_FILENAME = 'TRANSCRIPT.md'
@@ -185,8 +185,8 @@ def refresh_project_transcript(project_path: Path, project_name: str | None = No
 def get_project_transcript(project_id: str, app_state) -> dict | None:
     """Route helper: ``{markdown}`` for the project, or None if it does not exist."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
     name = (project or {}).get('name') or project_id
     return {'markdown': render_transcript(project_path, name)}
