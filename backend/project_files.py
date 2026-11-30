@@ -18,6 +18,7 @@ import os
 import stat
 from pathlib import Path
 
+import project_catalog
 from config import PROJECTS_DIR, logger
 from project_agent import is_generated_agent_file
 from validation import validate_unlinked_project_path
@@ -43,6 +44,91 @@ def resolve_project_path(project_id: str, app_state=None, project=None) -> Path:
     if not project:
         return PROJECTS_DIR / project_id
     return Path(project.get('path', PROJECTS_DIR / project_id))
+
+
+def authorized_project_root(project_id: str, project: dict | None = None, *,
+                            projects_dir: Path | None = None) -> Path | None:
+    """The root of an existing project that a program may be started in, or None.
+
+    For the routes that hand a project folder to Kiro IDE or kiro-cli (open
+    in Kiro, handoff, design critique). Unlike :func:`resolve_project_path`
+    this validates what it returns, and the path never comes from the URL
+    id itself:
+
+    - A registered entry (``project``, from ``app_state``) supplies its own
+      ``path``; nothing is enumerated. It must be a directory. A link at
+      that path is accepted only as the cold-registered form of a linked
+      import (see :func:`_authorized_link_root`).
+    - With no registered path, the id must name an actual entry directly
+      under ``projects_dir``; the path used is the one the OS listing
+      returns. An ordinary directory there is a legacy project; a link
+      there must be registered in the catalog.
+
+    Missing paths, non-directories, dangling links and unregistered or
+    substituted links give None. Nothing is created, registered or written.
+    ``projects_dir`` defaults to this module's ``PROJECTS_DIR``, read at
+    call time so a patched value applies.
+    """
+    managed_root = PROJECTS_DIR if projects_dir is None else projects_dir
+    registered = (project or {}).get('path')
+    if registered:
+        root = Path(registered)
+        if _is_link(root):
+            return _authorized_link_root(project_id, root, project, managed_root)
+        return root if root.is_dir() else None
+
+    entry = _managed_dir_entry(managed_root, project_id)
+    if entry is None:
+        return None
+    root = Path(entry.path)
+    if _is_link(root):
+        return _authorized_link_root(project_id, root, None, managed_root)
+    return root if entry.is_dir(follow_symlinks=False) else None
+
+
+def _managed_dir_entry(managed_root: Path, project_id: str):
+    """The ``os.DirEntry`` directly under ``managed_root`` named exactly
+    ``project_id``, or None. The id is compared, never joined to a path."""
+    if not isinstance(project_id, str) or not project_id:
+        return None
+    try:
+        with os.scandir(managed_root) as entries:
+            for entry in entries:
+                if entry.name == project_id:
+                    return entry
+    except OSError:
+        return None
+    return None
+
+
+def _authorized_link_root(project_id: str, root: Path, project: dict | None,
+                          managed_root: Path) -> Path | None:
+    """Accept a linked project root only in the form the app creates.
+
+    A linked import is a link at ``managed_root / <id>`` with a catalog
+    record (the import writes the record before the link). A warm entry
+    stores the link's resolved target, so the only registered entry whose
+    path is a link is a cold one, registered at that same slot. Refused:
+    a link anywhere else, one without a record, a dangling one, one on an
+    entry that records it is not a linked import (``is_symlink: False``,
+    a copied import), and one whose target is not the directory the
+    record's ``dir_identity`` names (a build's folder, or a linked import's
+    target once its trust was chosen, replaced by a link elsewhere).
+    """
+    if root.name != project_id or (project or {}).get('is_symlink') is False:
+        return None
+    try:
+        if not os.path.samefile(root.parent, managed_root):
+            return None
+    except OSError:
+        return None
+    record = project_catalog.get(project_id)
+    if record is None:
+        return None
+    if record['dir_identity'] is not None and not project_catalog.same_directory(
+            record['dir_identity'], root):
+        return None
+    return root if root.is_dir() else None
 
 
 # Directory/file names (or ``*.ext`` suffix patterns) that are never part of

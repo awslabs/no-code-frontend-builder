@@ -52,6 +52,20 @@ real_processes = pytest.mark.skipif(sys.platform == 'win32' or not _LSOF,
                                     reason='POSIX process groups, a stub npm and lsof')
 
 
+@pytest.mark.parametrize('find_port', [process_manager._find_free_port, vps._find_free_port])
+def test_ephemeral_port_probe_uses_only_loopback(find_port, monkeypatch):
+    bound = []
+    class RecordingSocket(socket.socket):
+        def bind(self, address):
+            bound.append(address)
+            assert address == ('127.0.0.1', 0)
+            return super().bind(address)
+
+    monkeypatch.setattr(socket, 'socket', RecordingSocket)
+    assert find_port() > 0
+    assert bound == [('127.0.0.1', 0)]
+
+
 def _ipv6_loopback() -> bool:
     try:
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:

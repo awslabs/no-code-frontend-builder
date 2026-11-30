@@ -142,8 +142,12 @@ class TestImport:
         _assert_error(r, 500, 'cannot link')
 
     def test_other_html_entry_does_not_bypass_direct_import(self, client, projects_dir, tmp_path):
-        (tmp_path / 'about.html').write_text('<h1>About</h1>', encoding='utf-8')
-        response = client.post('/api/projects/import', json={'path': str(tmp_path), 'copy': True})
+        # A sibling of the projects folder: a folder containing it is refused
+        # earlier, for a different reason (see test_launch_and_import_api).
+        site = tmp_path / 'site'
+        site.mkdir()
+        (site / 'about.html').write_text('<h1>About</h1>', encoding='utf-8')
+        response = client.post('/api/projects/import', json={'path': str(site), 'copy': True})
         assert response.status_code == 400 and 'package.json' in response.get_json()['error']
         assert not list(projects_dir.iterdir())
 

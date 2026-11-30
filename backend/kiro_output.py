@@ -21,7 +21,7 @@ Other consumers filter differently on purpose and do NOT use this module:
   ``skip_patterns`` list tied to its markdown-detection state machine.
 """
 
-from project_files import resolve_project_path
+from project_files import authorized_project_root
 from settings_service import effective_project_settings
 
 
@@ -74,18 +74,19 @@ def run_kiro_collect(prompt: str, cwd: str, app_state=None,
 def prepare_kiro_project(project_id: str, app_state):
     """Resolve a project entry, its directory, and effective Kiro settings.
 
-    Returns ``(project, project_path, settings)`` or ``None`` when the
-    project directory does not exist. ``project`` is the registered state
-    entry (or ``None`` for unregistered projects, which fall back to
-    ``PROJECTS_DIR / project_id``).
+    Returns ``(project, project_path, settings)`` or ``None`` when there is
+    no authorized project directory to run kiro-cli in (see
+    ``project_files.authorized_project_root``). ``project`` is the
+    registered state entry, or ``None`` for an unregistered legacy folder
+    found directly under ``PROJECTS_DIR``.
 
     ``effective_project_settings()`` takes the PROJECT ENTRY dict — never
     ``(project_id, app_state)``; passing the wrong arguments has repeatedly
     broken Kiro-backed services with a TypeError at request time.
     """
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None
     settings = effective_project_settings(
         project or {"id": project_id, "path": str(project_path)})

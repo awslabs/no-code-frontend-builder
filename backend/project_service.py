@@ -12,12 +12,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from config import PROJECTS_DIR, logger
+from config import DATA_DIR, PROJECTS_DIR, logger
 from validation import (
     ProjectConfigError, validate_project_name, sanitize_project_name,
     validate_path_within_directory, validate_project_config, validate_unlinked_project_path,
 )
 from process_manager import _stop_project_dev_server_locked
+from project_files import authorized_project_root
 from settings_service import (
     TOOL_TRUST_FILES_AND_SHELL, effective_project_settings, load_project_metadata, update_project_metadata,
 )
@@ -141,6 +142,14 @@ def list_projects(app_state):
                 # removed this directory since iterdir yielded it.
                 if not project_path.is_dir():
                     continue
+                load_settings = True
+                if _is_link(project_path):
+                    if project_catalog.get(project_id) is None:
+                        continue
+                    # Keep a previously registered link visible for recovery.
+                    # Listing it must not initialize files in a new target.
+                    load_settings = authorized_project_root(
+                        project_id, {'path': str(project_path)}, projects_dir=PROJECTS_DIR) is not None
                 if not app_state.get_project(project_id):
                     # An empty folder without a catalog record is not a
                     # project (a build refused at reservation leaves one):
@@ -158,11 +167,12 @@ def list_projects(app_state):
                     project_catalog.restore_run_config(entry)
                     app_state.set_project(project_id, entry)
                 project = app_state.get_project(project_id)
-                effective_project_settings(project)
+                if load_settings:
+                    effective_project_settings(project)
                 project_data = {k: v for k, v in project.items()
                                if k not in ('dev_process', 'lambda_process', '_version_preview')}
                 try:
-                    project_data['mtime'] = project_path.stat().st_mtime
+                    project_data['mtime'] = project_path.stat(follow_symlinks=load_settings).st_mtime
                 except OSError:
                     project_data['mtime'] = 0
                 project_list.append(project_data)
@@ -176,7 +186,9 @@ def get_project(project_id, app_state):
         project = app_state.get_project(project_id)
         if not project:
             return None  # caller handles 404
-        effective_project_settings(project)
+        root = Path(project['path']) if project.get('path') else PROJECTS_DIR / project_id
+        if not _is_link(root) or authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR) is not None:
+            effective_project_settings(project)
         project_data = {k: v for k, v in project.items()
                        if k not in ('dev_process', 'lambda_process', '_version_preview')}
         return project_data
@@ -536,11 +548,53 @@ def _reject_html_only_source(source: Path) -> None:
         raise InvalidRequest('HTML-only projects are not supported. Choose a frontend project with a package.json.')
 
 
+APP_FOLDER_MESSAGE = ("This folder holds No-Code Frontend Builder's own projects or app data, "
+                      "so it cannot be imported. Choose the project's own folder instead.")
+
+
+def _reject_app_folder(source: Path) -> None:
+    """Refuse a folder that is, or contains, the app's projects or data folder.
+
+    ``source`` is already resolved. Importing such a folder would make the
+    app's own records (the project catalog that holds each project's tool
+    trust, the app settings, every other project) part of one project, and
+    so reachable by that project's Kiro agent; a copy import would also copy
+    the projects folder into itself. A folder inside the projects folder is
+    still accepted, as before.
+    """
+    for root in (PROJECTS_DIR, DATA_DIR):
+        try:
+            managed = Path(root).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if managed.is_relative_to(source):
+            raise InvalidRequest(APP_FOLDER_MESSAGE)
+
+
+def _text_field(request_data: dict, key: str, label: str) -> str:
+    """A stripped string field of the request body ('' when absent or null)."""
+    value = request_data.get(key)
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        raise InvalidRequest(f'{label} must be a string')
+    return value.strip()
+
+
+def _request_body(request_data) -> dict:
+    if not isinstance(request_data, dict):
+        raise InvalidRequest('Request body must be a JSON object')
+    return request_data
+
+
 def import_project(request_data, app_state):
     """Import an external project into No-Code Frontend Builder."""
-    source_path = request_data.get('path', '').strip()
-    project_name = request_data.get('name', '').strip()
+    request_data = _request_body(request_data)
+    source_path = _text_field(request_data, 'path', 'Source path')
+    project_name = _text_field(request_data, 'name', 'Project name')
     copy_mode = request_data.get('copy', False)
+    if not isinstance(copy_mode, bool):
+        raise InvalidRequest('copy must be true or false')
 
     # The run config is executed verbatim on start (dev_command, install
     # commands, cwd). Validate it here, where it is stored, so a hostile
@@ -557,6 +611,7 @@ def import_project(request_data, app_state):
 
     if not source.exists():
         raise NotFound('Source path does not exist')
+    _reject_app_folder(source)
 
     base_name = project_name or source.name
 
@@ -609,6 +664,11 @@ def _import_project_locked(source, target, safe_name, project_name, copy_mode, c
         else:
             target.symlink_to(source)
 
+        # Bind the catalog record to the directory adopted at consent, not a
+        # later replacement at the same path. This does not widen tool trust.
+        identity = project_catalog.directory_identity(target)
+        if identity is not None:
+            project_catalog.update(final_name, dir_identity=identity)
         app_state.set_project(final_name, {
             'id': final_name,
             'name': project_name or source.name,
@@ -671,7 +731,7 @@ def _analyze_import_config(project_path: Path, app_state):
 def analyze_project(request_data, app_state):
     """Analyze an external project using Kiro to determine how to run it — returns a generator."""
 
-    source_path = request_data.get('path', '').strip()
+    source_path = _text_field(_request_body(request_data), 'path', 'Path')
 
     if not source_path:
         raise InvalidRequest('Path is required')
@@ -683,6 +743,7 @@ def analyze_project(request_data, app_state):
 
     if not project_path.is_dir():
         raise InvalidRequest('Path is not a directory')
+    _reject_app_folder(project_path)
 
     has_package_json = (project_path / 'package.json').exists()
     has_requirements = (project_path / 'requirements.txt').exists()

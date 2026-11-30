@@ -121,8 +121,57 @@ function getNpmPath(options) {
   return resolveRuntimePath(RUNTIME_SPECS.npm, options);
 }
 
+/**
+ * Whether `dir` may be added to PATH as a bundled runtime directory: a fully
+ * qualified path that stays a single PATH entry. A bare fallback command
+ * ('node', 'python3') has dirname '.', which as a PATH entry means "the
+ * current directory"; that, an empty entry, any other relative path, a
+ * drive-relative or rooted-without-drive Windows path, and a directory whose
+ * name contains the PATH delimiter (which would split into extra entries) are
+ * all refused.
+ *
+ * @param {string} dir candidate directory
+ * @param {string} [platform] process.platform value
+ * @returns {boolean}
+ */
+function isBundledPathDir(dir, platform = process.platform) {
+  if (typeof dir !== 'string' || dir === '') return false;
+  if (platform === 'win32') {
+    // C:\... or a UNC / extended-length path (\\server\share\..., \\?\C:\...).
+    return !dir.includes(';') && /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(dir);
+  }
+  return !dir.includes(':') && path.posix.isAbsolute(dir);
+}
+
+/**
+ * PATH with the bundled runtime directories in `dirs` placed first, in order,
+ * ahead of `inheritedPath`, which is kept exactly as it was. Directories that
+ * fail isBundledPathDir are left out, so a runtime that is not bundled is
+ * found through the inherited PATH alone. With nothing to add, `inheritedPath`
+ * comes back unchanged (including undefined); a missing or empty inherited
+ * PATH gains no trailing separator, which would be an empty entry.
+ *
+ * @param {string[]} dirs runtime directories, highest precedence first
+ * @param {string|undefined} inheritedPath current PATH value
+ * @param {object} [options]
+ * @param {string} [options.platform] process.platform value; selects ';' or ':'
+ * @returns {string|undefined}
+ */
+function prependBundledPathDirs(dirs, inheritedPath, options = {}) {
+  const { platform = process.platform } = options;
+  const delimiter = platform === 'win32' ? ';' : ':';
+  const bundled = dirs.filter((dir) => isBundledPathDir(dir, platform));
+  if (bundled.length === 0) return inheritedPath;
+  if (inheritedPath === undefined || inheritedPath === null || inheritedPath === '') {
+    return bundled.join(delimiter);
+  }
+  return [...bundled, inheritedPath].join(delimiter);
+}
+
 module.exports = {
   getNodePath,
   getNpmPath,
   getPythonPath,
+  isBundledPathDir,
+  prependBundledPathDirs,
 };

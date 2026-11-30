@@ -14,7 +14,7 @@ from typing import Any
 
 import local_server
 from config import APP_VERSION, PROMPT_DIR, PROJECTS_DIR, logger
-from project_files import project_fingerprint, resolve_project_path
+from project_files import authorized_project_root, project_fingerprint
 from sse import sse_event
 from transcript_service import refresh_project_transcript
 from errors import InvalidRequest
@@ -198,6 +198,18 @@ def _exit_error(exit_code, exit_info: dict, consequence: str) -> str:
     detail = f': {tail[-1]}' if tail else ''
     return f'Kiro exited with code {exit_code}{detail} — {consequence}'
 
+def _conversation_project(project_id, app_state):
+    project = app_state.get_project(project_id)
+    root = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if root is None:
+        return None
+    if not project:
+        app_state.set_project(project_id, {'id': project_id, 'path': str(root), 'status': 'built',
+                                           'has_conversation': False})
+        project = app_state.get_project(project_id)
+    return project, root
+
+
 def chat_with_project(project_id, request_data, app_state):
     """Chat with Kiro to modify the project — returns a generator for SSE streaming.
 
@@ -215,13 +227,10 @@ def chat_with_project(project_id, request_data, app_state):
     from snapshot_service import create_version
     from code_validator import ModifiedFileTracker, run_reflection_loop
 
-    project = app_state.get_project(project_id)
-    if not project:
-        project_path = PROJECTS_DIR / project_id
-        if not project_path.exists():
-            return None  # caller handles 404
-        app_state.set_project(project_id, {'id': project_id, 'path': str(project_path), 'status': 'built', 'has_conversation': False})
-        project = app_state.get_project(project_id)
+    prepared = _conversation_project(project_id, app_state)
+    if prepared is None:
+        return None
+    project, project_path = prepared
 
     message = request_data.get('message', '')
     user_prompt = message  # raw prompt, before context is prepended; used as the version label
@@ -231,7 +240,6 @@ def chat_with_project(project_id, request_data, app_state):
     if not message:
         raise InvalidRequest('Message is required')
 
-    project_path = Path(project['path'])
     settings = effective_project_settings(project)
     context_prefix = _get_chat_context_prefix(project)
 
@@ -420,13 +428,10 @@ def ask_project(project_id, request_data, app_state):
     from snapshot_service import create_version
     from code_validator import ModifiedFileTracker
 
-    project = app_state.get_project(project_id)
-    if not project:
-        project_path = PROJECTS_DIR / project_id
-        if not project_path.exists():
-            return None  # caller handles 404
-        app_state.set_project(project_id, {'id': project_id, 'path': str(project_path), 'status': 'built', 'has_conversation': False})
-        project = app_state.get_project(project_id)
+    prepared = _conversation_project(project_id, app_state)
+    if prepared is None:
+        return None
+    project, project_path = prepared
 
     question = (request_data.get('message') or '').strip()
     if not question:
@@ -434,7 +439,6 @@ def ask_project(project_id, request_data, app_state):
     if len(question) > 4000:
         raise InvalidRequest('Question is too long (4,000 characters max)')
 
-    project_path = Path(project['path'])
     settings = effective_project_settings(project)
     prompt = _get_chat_context_prefix(project) + ASK_PROMPT_PREFIX + question
     # Continue the project's conversation so the answer knows what was built.
@@ -524,9 +528,8 @@ def ask_project(project_id, request_data, app_state):
 def generate_spec(project_id, request_data, app_state):
     """Generate a spec document using Kiro — returns a generator for SSE streaming."""
     project = app_state.get_project(project_id)
-    project_path = resolve_project_path(project_id, project=project)
-
-    if not project_path.exists():
+    project_path = authorized_project_root(project_id, project)
+    if project_path is None:
         return None  # caller handles 404
 
     # Gather source code

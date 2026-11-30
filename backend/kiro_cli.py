@@ -20,7 +20,6 @@ import re
 import json
 import subprocess
 import tempfile
-import shlex
 import time
 from pathlib import Path
 from typing import Any
@@ -47,6 +46,17 @@ _kiro_models_cache: dict[str, Any] = {'result': None, 'at': 0.0}
 # .bashrc don't break resolution inside WSL
 _KIRO_PATH_EXPORT = 'export PATH="$HOME/.local/bin:$HOME/.kiro/bin:$PATH"'
 
+# The WSL recipe's bash scripts. They are constants: the working directory,
+# the kiro-cli path and every kiro-cli argument reach bash as positional
+# parameters ("$1", "$@"), never as script text. `wsl.exe --exec` starts bash
+# directly; without it wsl.exe hands its whole command line to the user's
+# default Linux shell, which would parse (and expand `$`, backticks, ...) the
+# script and its arguments once more before bash saw them.
+_WSL_KIRO_SCRIPT = f'{_KIRO_PATH_EXPORT}; exec "$@"'
+_WSL_KIRO_SCRIPT_IN_DIR = f'{_KIRO_PATH_EXPORT}; cd -- "$1" || exit; shift; exec "$@"'
+# $0 for the bash -c script (shown in bash's own error messages).
+_WSL_SCRIPT_NAME = 'ncfb-kiro'
+
 
 def build_kiro_command(kiro_args: list[str], cwd: str | None = None):
     """Build the (cmd, shell) pair for invoking kiro-cli uniformly on all platforms.
@@ -54,20 +64,20 @@ def build_kiro_command(kiro_args: list[str], cwd: str | None = None):
     This is the single place that knows the platform recipe: on Windows the
     command runs inside WSL via a login shell (so ~/.bashrc PATH applies) with
     common install dirs prepended and the working directory converted to a WSL
-    path; elsewhere it is an argument array. Callers pass prompts through stdin
-    rather than constructing a shell pipe.
+    path; elsewhere it is an argument array. Either way the executable and
+    the script are fixed and everything else is a separate argument. Callers
+    pass prompts through stdin rather than constructing a shell pipe.
 
     Returns (cmd, shell) for subprocess.Popen/run. Callers still pass cwd= to
     subprocess themselves.
     """
     kiro_bin = get_kiro_bin()
     if USE_WSL:
-        cmd_str = shlex.join([kiro_bin, *kiro_args])
+        prefix = ['wsl.exe', '--exec', 'bash', '-lc']
         if cwd:
-            cmd_str = f'cd {shlex.quote(windows_to_wsl_path(cwd))} && exec {cmd_str}'
-        else:
-            cmd_str = f'exec {cmd_str}'
-        return ['wsl.exe', 'bash', '-lc', f'{_KIRO_PATH_EXPORT}; {cmd_str}'], False
+            return [*prefix, _WSL_KIRO_SCRIPT_IN_DIR, _WSL_SCRIPT_NAME,
+                    windows_to_wsl_path(cwd), kiro_bin, *kiro_args], False
+        return [*prefix, _WSL_KIRO_SCRIPT, _WSL_SCRIPT_NAME, kiro_bin, *kiro_args], False
 
     return [kiro_bin, *kiro_args], False
 
@@ -441,11 +451,11 @@ def _kiro_default_effort_for_model(model_id: str) -> str:
 
 
 def validate_model_choice(model: str) -> str:
-    """Return the model name if it's a known, shell-safe model; else ''.
+    """Return the model name if it's a known, well-formed model; else ''.
 
-    The name is interpolated into a shell command, so this is a security
-    gate, not just UX: unknown or unsafe values silently fall back to ''
-    (kiro-cli's configured default).
+    The name becomes a kiro-cli argument value, so this is a security gate,
+    not just UX: a value that could be read as a flag, or an unknown one,
+    silently falls back to '' (kiro-cli's configured default).
     """
     model = (model or '').strip()
     if not model or not _MODEL_NAME_RE.match(model):
@@ -559,7 +569,7 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
     kiro_args = kiro_chat_args(settings, resume_id=resume_id, read_only=read_only, agent_override=agent_override)
     cmd, _ = build_kiro_command(kiro_args, cwd=cwd)
     if USE_WSL:
-        logger.info(f"[KIRO] Running via WSL: {cmd[-1][:100]}...")
+        logger.info(f"[KIRO] Running via WSL: kiro-cli {' '.join(kiro_args)[:100]}...")
 
     prompt_file = _write_prompt_tempfile(prompt)
     process = None

@@ -8,13 +8,12 @@ import io
 import re as _re
 import zipfile
 import subprocess
-from pathlib import Path
 
 from config import PROJECTS_DIR, logger
 from errors import InternalError, InvalidRequest, PayloadTooLarge
 from validation import validate_path_within_directory, validate_unlinked_project_path
 from platform_utils import get_subprocess_kwargs
-from project_files import iter_project_files, resolve_project_path
+from project_files import authorized_project_root, iter_project_files, resolve_project_path
 import kiro_ide
 
 
@@ -57,7 +56,11 @@ def open_in_kiro(project_id, app_state):
     """Open the project in Kiro IDE using the launcher detected at startup.
 
     Uses the project's registered path (linked imports live outside
-    PROJECTS_DIR), falling back to PROJECTS_DIR / id for legacy projects.
+    PROJECTS_DIR), falling back to the matching folder listed directly under
+    PROJECTS_DIR for legacy projects; anything else is a 404 (see
+    ``project_files.authorized_project_root``). The launcher is a fixed,
+    detected program and the resolved, absolute project path is its only
+    argument (see ``kiro_ide.launch_command``).
 
     Still returns error tuples: the 409 body carries an ``installed`` flag
     alongside ``error``, which ``ApiError`` cannot render, and the renderer
@@ -66,13 +69,18 @@ def open_in_kiro(project_id, app_state):
     """
 
     project = app_state.get_project(project_id)
-    project_path = Path(project['path']) if project and project.get('path') else PROJECTS_DIR / project_id
-
-    if not project_path.exists():
+    # This module's PROJECTS_DIR, so a patched value applies here too.
+    project_path = authorized_project_root(project_id, project, projects_dir=PROJECTS_DIR)
+    if project_path is None:
         return None  # caller handles 404
 
     abs_path = str(project_path.resolve())
-    cmd = kiro_ide.launch_command(abs_path)
+    try:
+        cmd = kiro_ide.launch_command(abs_path)
+    except kiro_ide.UnsupportedLaunchPath as e:
+        # Kiro IDE is installed; only this folder's path cannot be handed to
+        # its batch-file launcher. Nothing has been started.
+        return {'error': str(e), 'installed': True}, 409
     if cmd is None:
         return {'error': kiro_ide.NOT_INSTALLED_MESSAGE, 'installed': False}, 409
 

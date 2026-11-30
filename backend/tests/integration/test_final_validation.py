@@ -127,6 +127,7 @@ class TestEndToEndChat:
 
     @pytest.fixture
     def chakra_project(self, tmp_path):
+        (tmp_path / 'test-chakra').mkdir()
         return {
             'id': 'test-chakra',
             'name': 'Test Chakra',

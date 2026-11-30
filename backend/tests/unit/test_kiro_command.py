@@ -26,9 +26,12 @@ def test_wsl_kiro_command_uses_stdin_without_a_shell_pipe(monkeypatch):
 
     command, shell = kiro_cli.build_kiro_command(['chat', '--no-interactive'], cwd='C:\\project')
 
-    assert command[:3] == ['wsl.exe', 'bash', '-lc']
-    assert 'exec /home/user/.local/bin/kiro-cli chat --no-interactive' in command[-1]
-    assert 'cat ' not in command[-1]
+    # bash is started by wsl.exe itself, with a fixed script; the folder, the
+    # executable and its arguments follow as separate argv elements.
+    assert command[:4] == ['wsl.exe', '--exec', 'bash', '-lc']
+    assert command[5:] == [kiro_cli._WSL_SCRIPT_NAME, '/mnt/c/project',
+                           '/home/user/.local/bin/kiro-cli', 'chat', '--no-interactive']
+    assert 'cat ' not in command[4]
     assert shell is False
 
 

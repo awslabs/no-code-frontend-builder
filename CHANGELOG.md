@@ -87,6 +87,9 @@ Initial public release.
 - The shadcn/ui components copied into the web app carry the upstream MIT
   copyright and license, and `THIRD_PARTY_LICENSES.md` includes the full MIT
   text. They were previously labelled as Apache-2.0 only.
+- Generated project documentation keeps text in Chinese, Japanese, Korean
+  and other scripts, and box-drawing characters. The emoji filter previously
+  removed most characters outside Latin, Greek and Cyrillic.
 
 ### Security
 
@@ -141,6 +144,19 @@ Initial public release.
   does not report folder identities.
 - In credential-free browser development, the backend accepts only the local
   Vite renderer's origin and the loopback API host.
+- On Windows, Kiro CLI is started with `wsl.exe --exec`, so the Linux default
+  shell no longer parses the command first, and the project folder and every
+  Kiro CLI argument reach the fixed `bash` script as separate arguments.
+  Previously a folder name containing `$` or a backtick could be expanded
+  before Kiro CLI started. Open in Kiro IDE gives a folder whose path holds a
+  character that `cmd.exe` interprets (such as `&`, `%` or a parenthesis) to
+  `Kiro.exe` instead of the `kiro.cmd` launcher, and shows a message when
+  `Kiro.exe` is not found.
+- Import refuses a folder that is, or contains, the app's projects or data
+  folder, before anything is written. Such a folder would have put the app's
+  own records within the project's reach, and a copy import would have
+  copied the projects folder into itself. Import and analysis requests with
+  a malformed body now return a 400 error that names the field.
 - The preview of an imported Next.js project is started with
   `-H 127.0.0.1`, so `next dev` listens on 127.0.0.1 only. Previously it
   listened on every network interface. A custom server that ignores `-H` is

@@ -198,3 +198,33 @@ def test_generate_still_finishes_when_recording_the_document_fails(project, monk
     events = _drain(svc.generate_architecture('proj', {}, _state(project)))
     assert any(e.get('done') for e in events)
     assert (project / svc.DOC_FILENAME).exists()
+
+
+# --- emoji filter ------------------------------------------------------------
+
+def test_emoji_filter_removes_emoji_and_sequences():
+    assert svc.strip_emojis('Ready 🚀 ✅ ⭐ ▶️ 👩‍💻 ⚠️') == 'Ready      '
+
+
+@pytest.mark.parametrize('text', [
+    '# 概要\n東京のショップ',             # CJK and kana
+    '## 데이터 흐름',                    # Hangul
+    '┌─────┐\n│ API │\n└─────┘',        # box drawing
+    'Flow → café Ω ≤ 5 ▸ step',         # arrows, Latin-1, Greek, math, small triangle
+    'Доставка и оплата',                # Cyrillic
+])
+def test_emoji_filter_keeps_text_in_other_scripts(text):
+    assert svc.strip_emojis(text) == text
+
+
+def test_emoji_filter_keeps_supplementary_ideographs_and_musical_notation():
+    text = 'Name: \U00020000; clef: \U0001d11e; Braille: \u2803'
+    assert svc.strip_emojis(text) == text
+
+
+def test_generated_document_keeps_non_latin_text(project, monkeypatch):
+    _fake_stream(monkeypatch, text='# 概要 🚀\n\n東京のショップの構成。\n')
+    _drain(svc.generate_architecture('proj', {}, _state(project)))
+    written = (project / svc.DOC_FILENAME).read_text(encoding='utf-8')
+    assert '概要' in written and '東京のショップの構成。' in written
+    assert '🚀' not in written

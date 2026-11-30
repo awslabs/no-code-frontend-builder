@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { getNodePath, getPythonPath } = require('./runtime-paths');
+const { getNodePath, getPythonPath, prependBundledPathDirs } = require('./runtime-paths');
 const { createLogger } = require('./logger');
 const { shouldAttachBackendAuth } = require('./security-utils');
 
@@ -365,9 +365,12 @@ function createBackendProcess(options = {}) {
     const basePath = baseDir();
     const appVersionValue = appVersion();
 
-    // Set up environment with bundled Node.js path
-    const nodeBinPath = path.dirname(nodePath());
-    const pathSep = isWindows ? ';' : ':';
+    // Set up environment with bundled Node.js path. The platform's own path
+    // rules apply (path.win32 on Windows, path.posix elsewhere), as with the
+    // host `path` module in production. Without a bundled Node, nodePath() is
+    // the bare 'node' (dirname '.'), which is not put on PATH: the inherited
+    // PATH is passed through as it is.
+    const nodeBinPath = (isWindows ? path.win32 : path.posix).dirname(nodePath());
 
     // Resolve kiro-cli once and propagate the absolute path to the Python backend.
     // Env vars propagate parent->child, which sidesteps the GUI-PATH problem
@@ -409,7 +412,7 @@ function createBackendProcess(options = {}) {
       // there, which breaks a signed bundle's code signature. Costs about
       // 0.6 s of backend startup per launch (measured on 3.0.0 test builds).
       PYTHONDONTWRITEBYTECODE: '1',
-      PATH: `${nodeBinPath}${pathSep}${baseEnv.PATH}`
+      PATH: prependBundledPathDirs([nodeBinPath], baseEnv.PATH, { platform }),
     };
 
     // Resolved configuration stays at info: it is the first thing to check
