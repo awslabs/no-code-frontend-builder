@@ -116,8 +116,7 @@ export function SettingsPanel({
 
   const isApp = scope === 'app'
   const useV3 = isApp && draft.generation_engine === 'v3'
-  const compatible = draft.agent === '' && draft.tool_trust === 'files_and_shell'
-  const canEnableV3 = capability?.v3 === true && compatible
+  const canEnableV3 = capability?.v3 === true
   const handleSave = async () => {
     if (useV3 && !canEnableV3) return
     setSaving(true)
@@ -185,7 +184,7 @@ export function SettingsPanel({
           </Field>
 
           {isApp && (
-            <Field icon={Cpu} label="Generation engine" hint="New projects only. V2 is the default.">
+            <Field icon={Cpu} label="Generation engine" hint="First build only. Defaults to V2.">
               <label className="flex items-center gap-2 py-2 text-[13px] text-fg-85">
                 <input type="checkbox" className="accent-violet-500" checked={useV3}
                   disabled={!useV3 && !canEnableV3} aria-describedby="generation-engine-status"
@@ -199,16 +198,15 @@ export function SettingsPanel({
                 {capability === null ? 'Checking Kiro CLI support…'
                   : !capability.v3 ? <>V3 is unavailable{capability.version ? ` in Kiro CLI ${capability.version}` : ''}.
                     {capability.reason && ` ${capability.reason}`}{useV3 && ' Uncheck to use V2.'}</>
-                  : !compatible ? 'Choose Default agent and Files and shell only to enable V3.'
-                  : 'V3 uses a files-only profile for generation. Shell, MCP and web tools are off.'}
+                  : 'V3 uses a dedicated files-only agent. Kiro applies your global hook settings.'}
               </p>
             </Field>
           )}
-          <Field icon={Bot} label="Agent" hint={useV3 ? 'V3 uses its files-only profile.' : 'A kiro-cli agent profile from ~/.kiro/agents.'}>
-            <Select disabled={useV3} value={draft.agent || 'default'} onValueChange={v => patch({ agent: v === 'default' ? '' : v })}>
+          <Field icon={Bot} label="Agent" hint="Agent profile for V2 operations.">
+            <Select value={draft.agent || 'default'} onValueChange={v => patch({ agent: v === 'default' ? '' : v })}>
               <SelectTrigger aria-label="Agent" className={SELECT_TRIGGER}><SelectValue /></SelectTrigger>
               <SelectContent position="popper" className={SELECT_CONTENT}>
-                <SelectItem value="default">{useV3 ? 'Files-only generation profile' : 'Default agent'}</SelectItem>
+                <SelectItem value="default">Default agent</SelectItem>
                 {agents.map(a => (
                   <SelectItem key={a.name} value={a.name}>
                     {a.name}{a.default ? ' · kiro default' : ''}{a.scope === 'Workspace' ? ' · workspace' : ''}
@@ -218,14 +216,13 @@ export function SettingsPanel({
             </Select>
           </Field>
 
-          <Field icon={ShieldCheck} label="Tool trust" hint="Which tools Kiro may run without confirmation.">
+          <Field icon={ShieldCheck} label="Tool trust" hint="Tools V2 may use without asking.">
             <div className="space-y-1.5">
               {options.tool_trust_presets.map(p => (
                 <label key={p.id} className={`flex items-start gap-2.5 rounded-lg border px-3 py-2 cursor-pointer transition-colors ${draft.tool_trust === p.id ? 'border-violet-400/40 bg-violet-500/10' : 'border-line-2 hover:border-line-3'}`}>
                   <input
                     type="radio"
                     name="tool_trust"
-                    disabled={useV3}
                     className="mt-1 accent-violet-500"
                     checked={draft.tool_trust === p.id}
                     onChange={() => {
@@ -234,8 +231,8 @@ export function SettingsPanel({
                     }}
                   />
                   <span>
-                    <span className="block text-[13px] text-fg-90">{useV3 && p.id === 'files_and_shell' ? 'Files only during generation' : p.label}</span>
-                    <span className="block text-[11px] text-fg-45">{useV3 && p.id === 'files_and_shell' ? 'Shell commands are not enabled for V3 generation.' : p.description}</span>
+                    <span className="block text-[13px] text-fg-90">{p.label}</span>
+                    <span className="block text-[11px] text-fg-45">{p.description}</span>
                   </span>
                 </label>
               ))}

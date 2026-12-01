@@ -72,147 +72,93 @@ def test_preserves_other_agents_and_only_rewrites_on_change(roots, monkeypatch):
     assert all(path.read_text(encoding='utf-8') == '{}\n' for path in other_files)
 
 
-@pytest.mark.parametrize(('settings', 'default_name'), [
-    ({'agent': 'custom'}, None), ({'tool_trust': 'all_tools'}, ''),
-    ({'tool_trust': 'unknown'}, ''), ({}, 'custom-default'), ({}, 'kiro_default'),
-    ({'model': '--flag'}, ''), ({'model': ['model-a']}, ''),
-])
-def test_incompatible_settings_do_not_prepare_a_profile(roots, settings, default_name, monkeypatch):
+@pytest.mark.parametrize('model', ['--flag', ['model-a']])
+def test_invalid_model_does_not_prepare_a_profile(roots, model):
     project, _ = roots
-    monkeypatch.setattr(pa, 'load_global_agent', lambda *_: pytest.fail('must not load a base agent'))
-    assert pa.ensure_v3_generation_agent(project, settings, default_agent_name=default_name) is None
+    assert pa.ensure_v3_generation_agent(project, {'model': model}) is None
     assert not (project / '.kiro').exists()
 
 
-@pytest.mark.parametrize('fields', [
-    {},
-    {'description': 'Example', 'prompt': '', 'excludedTools': [], 'permissions': {'rules': []},
-     'toolsSettings': {'shell': {'deniedCommands': ['sample'], 'allowedCommands': ['example']}}},
-])
-def test_compatible_implicit_default_is_verified_not_inherited(roots, fields, monkeypatch):
+@pytest.mark.parametrize('alternate_home', [False, True])
+def test_v3_ignores_global_default_hooks_and_v2_preferences(roots, monkeypatch, alternate_home):
     project, agents = roots
-    source = agents / 'plain.json'
-    original = json.dumps({'name': 'plain', 'tools': ['*'], **fields}).encode()
-    source.write_bytes(original)
-    other = agents / 'different.json'
-    other.write_text('{"tools":["read"]}', encoding='utf-8')
-    reads: list[Path] = []
-    read_text = Path.read_text
-
-    def record_read(path, *args, **kwargs):
-        if path.parent == agents:
-            reads.append(path)
-        return read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, 'read_text', record_read)
-    monkeypatch.setattr(pa, 'load_global_agent', lambda _: pytest.fail('no second scan'))
-    assert pa.v3_default_agent_compatible('plain')
-    assert sorted(reads) == sorted([source, other])
-    name = pa.ensure_v3_generation_agent(project, {'model': 'model-a'}, default_agent_name='plain')
+    home = project.parent / 'alternate' if alternate_home else agents.parent
+    if alternate_home:
+        monkeypatch.setenv('KIRO_HOME', str(home))
+    files = {
+        home / 'settings' / 'cli.json': b'{"chat.defaultAgent":"reviewer"}',
+        home / 'agents' / 'reviewer.json': b'{"name":"reviewer","tools":["read"],"prompt":"Review notes."}',
+        home / 'hooks' / 'note.json': b'{"name":"note","enabled":false}',
+    }
+    name = pa.ensure_v3_generation_agent(project, {'model': 'model-a'})
     assert name == 'ncfb-demo-ui-v3-generated'
-    rendered = json.loads((project / pa.AGENT_DIR / f'{name}.json').read_text(encoding='utf-8'))
-    assert rendered['model'] == 'model-a' and '*' not in rendered['tools']
-    assert 'toolsSettings' not in rendered and 'prompt' not in rendered
-    assert pa.ensure_v3_generation_agent(project, {'agent': 'plain'}, default_agent_name='plain') is None
-    assert sorted(reads) == sorted([source, other] * 2) and source.read_bytes() == original
+    target = project / pa.AGENT_DIR / f'{name}.json'
+    expected = target.read_bytes()
+    target.unlink()
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    with monkeypatch.context() as patch:
+        def local_only(method):
+            def guarded(path, *args, **kwargs):
+                assert not path.is_relative_to(home), 'V3 must not scan global configuration'
+                return method(path, *args, **kwargs)
+            return guarded
+        patch.setattr(pa, 'load_global_agent', lambda *_: pytest.fail('V3 must not load a base agent'))
+        patch.setattr(Path, 'iterdir', local_only(Path.iterdir))
+        patch.setattr(Path, 'read_text', local_only(Path.read_text))
+        assert pa.ensure_v3_generation_agent(project, {
+            'agent': 'reviewer', 'tool_trust': 'all_tools', 'model': 'model-a',
+        }) == name
+    assert target.read_bytes() == expected
+    assert all(path.read_bytes() == content for path, content in files.items())
 
 
-@pytest.mark.parametrize('change', [
-    {'tools': []}, {'tools': ['read']}, {'tools': ['*', 'shell']}, {'excludedTools': ['fs_write']},
-    {'permissions': {'rules': [{'capability': 'fs_read', 'effect': 'ask'}]}},
-    {'permissions': {'policies': []}}, {'policies': ['read-workspace']},
-    {'toolsSettings': {'write': {'allowedPaths': ['./src/**']}}},
-    {'toolsSettings': {'read': {'deniedPaths': ['notes']}}}, {'toolsSettings': {'fs_write': {}}},
-    {'toolsSettings': {'shell': {'unknownPolicy': False}}}, {'toolsSettings': {'shell': {'deniedCommands': 1}}},
-    {'allowedTools': ['read']}, {'includePowers': True}, {'mcpServers': {'example': {}}},
-    {'prompt': 'Keep the documentation unchanged.'}, {'resources': ['file://notes.md']},
-    {'hooks': [{'name': 'review'}]}, {'futurePermissions': {}}, {'model': 'specific-model'},
-])
-def test_uncertain_or_constrained_default_is_not_substituted(roots, change):
-    project, agents = roots
-    source = agents / 'plain.json'
-    original = json.dumps({'tools': ['*'], **change}).encode()
-    source.write_bytes(original)
-    assert not pa.v3_default_agent_compatible('plain')
-    assert pa.ensure_v3_generation_agent(project, {}, default_agent_name='plain') is None
-    assert not (project / '.kiro').exists() and source.read_bytes() == original
-
-
-@pytest.mark.parametrize(('other', 'content'), [
-    ('plain.json', 'invalid json'), ('plain.json', '{"tools":["read"],"tools":["*"]}'),
-    ('other.json', '{"name":"plain","tools":["read"]}'), ('plain.md', 'Example'),
-])
-def test_unreadable_or_ambiguous_identity_refused(roots, other, content):
-    _, agents = roots
-    (agents / 'plain.json').write_text('{"tools":["*"]}', encoding='utf-8')
-    (agents / other).write_text(content, encoding='utf-8')
-    assert not pa.v3_default_agent_compatible('plain')
-
-
-def test_global_preflight_refuses_hooks_unknown_environment_or_read_error(roots, monkeypatch):
-    _, agents = roots
-    (agents / 'plain.json').write_text('{"tools":["*"]}', encoding='utf-8')
-    assert pa.v3_default_agent_compatible('') and not pa.v3_default_agent_compatible('absent')
-    hooks = agents.parent / 'hooks'
-    hooks.mkdir()
-    marker = hooks / 'example.json'
-    marker.write_text('{}', encoding='utf-8')
-    assert not pa.v3_default_agent_compatible('') and not pa.v3_default_agent_compatible('plain')
-    marker.unlink()
-    monkeypatch.setenv('KIRO_AGENT_CONFIG_DIR', str(agents.parent / 'other'))
-    assert not pa.v3_default_agent_compatible('plain')
-    monkeypatch.delenv('KIRO_AGENT_CONFIG_DIR')
-
-    def unavailable(*args, **kwargs):
-        raise PermissionError('unavailable')
-
-    monkeypatch.setattr(Path, 'read_text', unavailable)
-    assert not pa.v3_default_agent_compatible('plain')
-    monkeypatch.setattr(pa, 'USE_WSL', True)
-    assert not pa.v3_default_agent_compatible('')
-
-
-@pytest.mark.skipif(os.name == 'nt', reason='symlink creation needs privileges on Windows')
-def test_linked_or_special_global_profile_refused_before_loader(roots, monkeypatch):
-    project, agents = roots
-    marker = project / 'example.json'
-    marker.write_text('{"tools":["*"]}', encoding='utf-8')
-    profile = agents / 'plain.json'
-    profile.symlink_to(marker)
-    monkeypatch.setattr(pa, 'load_global_agent', lambda _: pytest.fail('unsafe global scan'))
-    assert not pa.v3_default_agent_compatible('plain')
-    profile.unlink()
-    os.mkfifo(profile)
-    assert not pa.v3_default_agent_compatible('plain')
-
-
-def test_render_rechecks_implicit_default_after_preflight(roots):
-    project, agents = roots
-    source = agents / 'plain.json'
-    source.write_text('{"tools":["*"]}', encoding='utf-8')
-    assert pa.v3_default_agent_compatible('plain')
-    source.write_text('{"tools":["read_file"]}', encoding='utf-8')
-    assert pa.ensure_v3_generation_agent(project, {}, default_agent_name='plain') is None
-    assert not (project / '.kiro').exists()
-
-
-@pytest.mark.parametrize('scope', ['global', 'workspace'])
-def test_standalone_hooks_refuse_before_profile_write(roots, scope):
-    project, global_agents = roots
-    hooks = (global_agents.parent if scope == 'global' else project / '.kiro') / 'hooks'
+def test_workspace_hooks_refuse_before_profile_write(roots):
+    project, _ = roots
+    hooks = project / '.kiro' / 'hooks'
     hooks.mkdir(parents=True)
     (hooks / 'example.json').write_text('{}', encoding='utf-8')
     assert pa.ensure_v3_generation_agent(project, {}) is None
     assert not (project / pa.AGENT_DIR).exists()
 
 
-def test_refuses_missing_root_global_destination_or_ambiguous_home(roots, monkeypatch):
+def test_refuses_missing_root_and_global_destination(roots):
     project, global_agents = roots
     missing = project / 'absent'
     assert pa.ensure_v3_generation_agent(missing, {}) is None and not missing.exists()
     assert pa.ensure_v3_generation_agent(global_agents.parent.parent, {}) is None
     assert list(global_agents.iterdir()) == []
-    monkeypatch.setenv('KIRO_HOME', str(project / 'another-home'))
+    assert pa.ensure_v3_generation_agent(global_agents, {}) is None
+    assert list(global_agents.iterdir()) == []
+
+
+def test_effective_global_agent_directory_must_not_overlap_the_project(roots, monkeypatch):
+    project, _ = roots
+    monkeypatch.setenv('KIRO_HOME', str(project / '.kiro'))
+    assert pa.ensure_v3_generation_agent(project, {}) is None
+    assert not (project / '.kiro').exists()
+    nested = project.parent / 'alternate' / 'agents' / 'nested'
+    nested.mkdir(parents=True)
+    monkeypatch.setenv('KIRO_HOME', str(nested.parent.parent))
+    assert pa.ensure_v3_generation_agent(nested, {}) is None
+    assert not (nested / '.kiro').exists()
+
+
+def test_global_destination_is_refused_under_an_alternate_spelling(roots):
+    _, agents = roots
+    home = agents.parent.parent
+    alias = home.with_name(home.name.upper())
+    if not alias.exists() or not alias.samefile(home):
+        pytest.skip('requires a case-insensitive filesystem')
+    assert pa.ensure_v3_generation_agent(alias, {}) is None
+    assert list(agents.iterdir()) == []
+
+
+def test_wsl_remains_unsupported_without_global_lookup(roots, monkeypatch):
+    project, _ = roots
+    monkeypatch.setattr(pa, 'USE_WSL', True)
+    monkeypatch.setattr(pa, 'global_agent_directory', lambda: pytest.fail('must not start WSL'))
     assert pa.ensure_v3_generation_agent(project, {}) is None
     assert not (project / '.kiro').exists()
 

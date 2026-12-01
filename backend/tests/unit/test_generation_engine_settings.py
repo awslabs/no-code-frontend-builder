@@ -22,6 +22,7 @@ def client(tmp_path, monkeypatch, flask_app):
     monkeypatch.setattr(project_files, 'PROJECTS_DIR', tmp_path / 'projects')
     monkeypatch.setattr(app, 'app_state', AppState())
     monkeypatch.setattr(kiro_cli, 'list_kiro_agents', lambda: {'agents': [{'name': 'builder'}]})
+    monkeypatch.setattr(kiro_cli, 'list_kiro_models', lambda: {'models': [{'model_name': 'fixture-model'}]})
     monkeypatch.setattr(app, 'API_ALLOW_UNAUTHENTICATED', False)
     monkeypatch.setattr(app, 'API_TOKEN', 'test-launch-token')
     return flask_app.test_client()
@@ -63,35 +64,48 @@ def test_unknown_engine_rejects_whole_update(client, value):
     assert settings.APP_SETTINGS_FILE.read_bytes() == before
 
 
-@pytest.mark.parametrize('field, choice, neutral', [('agent', 'builder', ''), ('tool_trust', 'all_tools', 'files_and_shell')])
-def test_v3_conflict_checked_on_merged_preferences(client, field, choice, neutral):
-    settings.update_app_settings({field: choice})
-    before = settings.APP_SETTINGS_FILE.read_bytes()
-    assert client.put('/api/settings', headers=headers(), json={'generation_engine': 'v3'}).status_code == 400
-    assert settings.APP_SETTINGS_FILE.read_bytes() == before
-    assert client.put('/api/settings', headers=headers(), json={'generation_engine': 'v3', field: neutral}).status_code == 200
-    before = settings.APP_SETTINGS_FILE.read_bytes()
-    assert client.put('/api/settings', headers=headers(), json={field: choice}).status_code == 400
-    assert settings.APP_SETTINGS_FILE.read_bytes() == before
-    assert client.put('/api/settings', headers=headers(), json={'generation_engine': 'v2', field: choice}).status_code == 200
+@pytest.mark.parametrize('trust', ['files_and_shell', 'all_tools'])
+def test_engine_switch_preserves_other_preferences(client, trust):
+    original = settings.update_app_settings({'model': 'fixture-model', 'effort': 'high',
+                                             'agent': 'builder', 'tool_trust': trust})
+    for engine in ('v3', 'v2'):
+        expected = {**original, 'generation_engine': engine}
+        saved = client.put('/api/settings', headers=headers(), json={'generation_engine': engine})
+        assert saved.status_code == 200 and saved.get_json()['settings'] == expected
+        assert settings.get_app_settings() == expected == json.loads(settings.APP_SETTINGS_FILE.read_text(encoding='utf-8'))
 
 
-@pytest.mark.parametrize('data', [
-    {'generation_engine': 'future'}, {'generation_engine': []}, {'generation_engine': None},
-    {'generation_engine': 'v3', 'agent': 'builder'}, {'generation_engine': 'v3', 'agent': 'missing'},
-    {'generation_engine': 'v3', 'tool_trust': 'all_tools'}, {'generation_engine': 'v3', 'tool_trust': 'bad'},
-])
-def test_malformed_or_conflicting_stored_engine_falls_back_without_rewriting(client, data):
+def test_selections_remain_editable_and_validated_with_v3(client):
+    original = settings.update_app_settings({'generation_engine': 'v3'})
+    assert original['tool_trust'] == 'files_and_shell' and original['agent'] == ''
+    selections = {'agent': 'builder', 'tool_trust': 'all_tools', 'model': 'fixture-model', 'effort': 'high'}
+    saved = client.put('/api/settings', headers=headers(), json=selections)
+    assert saved.status_code == 200 and saved.get_json()['settings'] == {**original, **selections}
+    before = settings.APP_SETTINGS_FILE.read_bytes()
+    for invalid in ({'agent': 'missing'}, {'tool_trust': 'bad'}):
+        assert client.put('/api/settings', headers=headers(), json=invalid).status_code == 400
+        assert settings.APP_SETTINGS_FILE.read_bytes() == before
+
+
+@pytest.mark.parametrize('value', ['future', [], None])
+def test_malformed_stored_engine_falls_back_without_rewriting(client, value):
     path = settings.APP_SETTINGS_FILE
-    raw = json.dumps({**data, 'theme_mode': 'light'})
+    raw = json.dumps({'generation_engine': value, 'agent': 'builder', 'tool_trust': 'all_tools', 'theme_mode': 'light'})
     path.write_text(raw, encoding='utf-8')
     loaded = settings.get_app_settings()
     assert loaded['generation_engine'] == 'v2'
     assert loaded['theme_mode'] == 'light'
-    if data.get('agent') == 'builder':
-        assert loaded['agent'] == 'builder'
-    if data.get('tool_trust') == 'all_tools':
-        assert loaded['tool_trust'] == 'all_tools'
+    assert loaded['agent'] == 'builder' and loaded['tool_trust'] == 'all_tools'
+    assert path.read_text(encoding='utf-8') == raw
+
+
+def test_malformed_stored_v2_preferences_do_not_change_engine_or_grant_trust(client):
+    path = settings.APP_SETTINGS_FILE
+    raw = '{"generation_engine": "v3", "agent": "missing", "tool_trust": "bad"}'
+    path.write_text(raw, encoding='utf-8')
+    loaded = settings.get_app_settings()
+    assert loaded['generation_engine'] == 'v3'
+    assert loaded['agent'] == '' and loaded['tool_trust'] == 'files_and_shell'
     assert path.read_text(encoding='utf-8') == raw
 
 

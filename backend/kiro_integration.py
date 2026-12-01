@@ -1331,7 +1331,7 @@ def build_project_stream(request_data, app_state):
                 return
             if v3_generation:
                 from kiro_cli import require_v3_generation
-                require_v3_generation(settings)
+                require_v3_generation()
 
             logger.info(f"[BUILD] Setting up project at {project_path}")
             yield sse_event({'type': 'step', 'status': 'setup', 'message': 'Setting up project...'})

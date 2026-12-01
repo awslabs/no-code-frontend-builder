@@ -30,8 +30,10 @@ test('generation engine is lazy, app-only and can always return to V2', async t 
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } })
   page.setDefaultTimeout(10_000)
   await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
-  let stored = { ...DEFAULT_SETTINGS, generation_engine: 'v2', agent: 'builder', tool_trust: 'all_tools' as const }
-  const saves: string[] = []
+  const original = { ...DEFAULT_SETTINGS, generation_engine: 'v2', model: 'fixture-model', effort: 'high',
+    agent: 'builder', tool_trust: 'all_tools' as const }
+  let stored = original
+  const saves: (typeof original)[] = []
   const probes: Route[] = []
   await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
     const path = new URL(route.request().url()).pathname
@@ -42,11 +44,12 @@ test('generation engine is lazy, app-only and can always return to V2', async t 
     if (path.endsWith('/engine-capabilities')) { probes.push(route); return }
     if (path === '/api/settings' && route.request().method() === 'PUT') {
       stored = { ...stored, ...route.request().postDataJSON() }
-      saves.push(stored.generation_engine)
+      saves.push(stored)
       return json({ settings: stored })
     }
     if (path === '/api/settings') return json({ settings: stored, options: DEFAULT_SETTINGS_OPTIONS })
     if (path.endsWith('/agents')) return json({ agents: [{ name: 'builder', scope: 'Global' }] })
+    if (path.endsWith('/models')) return json({ models: [{ model_name: 'fixture-model', rate_multiplier: 1 }] })
     if (path === '/api/projects') return json([{ id: 'shop', name: 'shop' }])
     if (path.endsWith('/start')) return json({ url: 'http://localhost:3300/shop' })
     if (path.endsWith('/history')) return json({ versions: [], current_version: null })
@@ -85,25 +88,39 @@ test('generation engine is lazy, app-only and can always return to V2', async t 
   await cancel()
 
   await open()
-  const reason = 'The default agent uses restrictions that V3 does not support.'
+  const reason = 'The installed CLI does not offer V3.'
   await probes[2].fulfill({ json: { v3: true, version: '3.0', reason }, headers: cors })
-  await dialog.getByText('Choose Default agent and Files and shell only to enable V3.').waitFor()
+  await dialog.getByText(/V3 uses a dedicated files-only agent/).waitFor()
   assert.equal(await dialog.getByText(reason, { exact: false }).count(), 0)
-  assert.equal(await toggle.isDisabled(), true)
-  await dialog.getByRole('combobox', { name: 'Agent', exact: true }).click()
-  await page.getByRole('option', { name: 'Default agent' }).click()
-  assert.equal(await toggle.isDisabled(), true, 'All tools still conflicts')
-  await dialog.getByRole('radio', { name: /Files and shell only/ }).check()
+  assert.equal(await toggle.isEnabled(), true)
   await toggle.focus()
   await toggle.press('Space')
   assert.equal(await toggle.isChecked(), true)
-  assert.equal(await dialog.getByRole('combobox', { name: 'Agent', exact: true }).isDisabled(), true)
-  assert.equal(await dialog.getByRole('radio', { name: /All tools/ }).isDisabled(), true)
+  const agent = dialog.getByRole('combobox', { name: 'Agent', exact: true })
+  const allTools = dialog.getByRole('radio', { name: /All tools/ })
+  assert.equal(await agent.isEnabled(), true)
+  assert.equal(await agent.innerText(), 'builder')
+  assert.equal(await allTools.isEnabled(), true)
+  assert.equal(await allTools.isChecked(), true)
   await dialog.getByRole('button', { name: 'Save' }).click()
   await dialog.waitFor({ state: 'detached' })
 
   await open()
-  await probes[3].fulfill({ json: { v3: false, version: null, reason }, headers: cors })
+  await probes[3].fulfill({ json: { v3: true, version: '3.0' }, headers: cors })
+  await dialog.getByText(/V3 uses a dedicated files-only agent/).waitFor()
+  await agent.click()
+  await page.getByRole('option', { name: 'Default agent' }).click()
+  const restricted = dialog.getByRole('radio', { name: /Files and shell only/ })
+  await restricted.check()
+  await allTools.click()
+  const confirmation = page.getByRole('dialog', { name: 'Turn on All tools (experimental)?' })
+  await confirmation.getByRole('button', { name: 'Cancel' }).click()
+  assert.equal(await restricted.isChecked(), true, 'V3 must not bypass the existing trust confirmation')
+  assert.equal(await toggle.isChecked(), true)
+  await cancel()
+
+  await open()
+  await probes[4].fulfill({ json: { v3: false, version: null, reason }, headers: cors })
   await dialog.getByText(`V3 is unavailable. ${reason} Uncheck to use V2.`, { exact: true }).waitFor()
   assert.equal(await toggle.isChecked(), true)
   assert.equal(await dialog.getByRole('button', { name: 'Save' }).isDisabled(), true)
@@ -111,7 +128,7 @@ test('generation engine is lazy, app-only and can always return to V2', async t 
   assert.equal(await dialog.getByRole('combobox', { name: 'Agent', exact: true }).isEnabled(), true)
   await dialog.getByRole('button', { name: 'Save' }).click()
   await dialog.waitFor({ state: 'detached' })
-  assert.deepEqual(saves, ['v3', 'v2'])
+  assert.deepEqual(saves, [{ ...original, generation_engine: 'v3' }, original])
 
   await page.getByRole('button', { name: /^Projects/ }).click()
   await page.getByRole('button', { name: 'shop', exact: true }).click()
@@ -119,7 +136,7 @@ test('generation engine is lazy, app-only and can always return to V2', async t 
   const project = page.getByRole('dialog', { name: /^Project settings/ })
   await project.waitFor()
   assert.equal(await project.getByRole('checkbox', { name: /Use V3/ }).count(), 0)
-  assert.equal(probes.length, 4)
+  assert.equal(probes.length, 5)
 })
 
 test('screen-flow export keeps the return arrow and its label inside the captured image', async t => {

@@ -53,9 +53,12 @@ The optional V3 generation setting applies only to the first pass of new
 builds and is stored in the builder's application settings, not in an
 imported project. The builder requests a separate V3 profile with workspace
 file access and no shell, MCP, or web tools. It does not pass a CLI tool-trust
-or workspace-trust flag. V3 generation is not compatible with a custom
-agent selected in the builder or the All tools preset. The option is
-unavailable in WSL or when the builder cannot preserve a configured CLI
-default agent's restrictions. Follow-up operations start or continue a V2
+or workspace-trust flag. Opting in selects this profile instead of the
+configured default agent for initial generation. The builder's agent and
+trust selections are retained for V2 operations, not copied to V3.
+The builder does not disable your global Kiro hooks: any hooks Kiro runs
+are separate from the model's file-tool permissions. The V3 option is
+available when the native CLI advertises it; WSL stays on V2.
+Follow-up operations start or continue a V2
 conversation; they never resume the V3 session. The builder's own npm,
 preview, and validation processes still run with your account's permissions.

@@ -272,36 +272,22 @@ def kiro_agent_engine_args() -> list[str]:
 
 
 def generation_engine_capabilities() -> dict:
-    """Probe on demand, not at startup. Follow-up operations still need V2."""
+    """Report whether the native CLI advertises V3, not which agent the user prefers."""
     if USE_WSL:
         return {'version': None, 'v3': False, 'reason': 'V3 generation is not available in WSL.'}
     version = parse_kiro_version(_run_kiro_probe(['--version']) or '')
-    help_text = (_run_kiro_probe(['chat', '--help']) or '') if version and version[0] == 3 else ''
-    result: dict[str, Any] = {
+    help_text = _run_kiro_probe(['chat', '--help']) or ''
+    return {
         'version': '.'.join(map(str, version)) if version else None,
-        'v3': bool(help_text and help_offers_agent_engine(help_text, 'v2')
-                   and help_offers_agent_engine(help_text, 'v3')),
+        'v3': help_offers_agent_engine(help_text, 'v3'),
     }
-    if result['v3']:
-        from project_agent import v3_default_agent_compatible
-        try:
-            compatible = v3_default_agent_compatible(_kiro_default_agent_name(strict=True))
-        except KiroCliIncompatible as exc:
-            return {**result, 'v3': False, 'reason': str(exc)}
-        if not compatible:
-            return {**result, 'v3': False, 'reason': 'V3 generation cannot preserve the current '
-                    'Kiro CLI configuration. Use V2 for this setup.'}
-    return result
 
 
-def require_v3_generation(settings: dict) -> None:
-    if settings.get('agent') or settings.get('tool_trust', 'files_and_shell') != 'files_and_shell':
-        raise KiroCliIncompatible('V3 generation uses the files-only builder agent. Select the '
-                                  'default agent and default tool trust, or switch generation to V2.')
+def require_v3_generation() -> None:
     capability = generation_engine_capabilities()
     if not capability['v3']:
-        raise KiroCliIncompatible(capability.get('reason') or 'V3 generation requires Kiro CLI 3.x '
-                                  'with both engines. Switch generation back to V2 in Default settings.')
+        raise KiroCliIncompatible(capability.get('reason') or 'The installed Kiro CLI does not advertise '
+                                  'the V3 engine. Switch generation back to V2 in Default settings.')
 
 
 def list_kiro_models() -> dict:
@@ -432,30 +418,18 @@ def list_kiro_agents() -> dict:
     return listing
 
 
-def _kiro_default_agent_name(*, strict: bool = False, cwd: str | None = None) -> str:
-    """V2 accepts a best-effort name; V3 needs proven absence or a global profile."""
+def _kiro_default_agent_name() -> str:
+    """Best-effort lookup for operations that inherit the CLI's default agent."""
     try:
-        cmd, _ = build_kiro_command(['settings', 'chat.defaultAgent'], cwd=cwd)
-        result = subprocess.run(cmd, cwd=cwd, shell=False, capture_output=True, text=True,
+        cmd, _ = build_kiro_command(['settings', 'chat.defaultAgent'])
+        result = subprocess.run(cmd, shell=False, capture_output=True, text=True,
                                 timeout=10, encoding='utf-8', errors='replace')
         if result.returncode == 0:
             value = _ANSI_RE.sub('', (result.stdout or '')).strip().strip('"')
             # kiro-cli may append a scope, e.g. "ankit (global)"
-            if strict:
-                match = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9._-]*)\s+\(global\)', value, re.IGNORECASE)
-                if not match:
-                    raise KiroCliIncompatible('Cannot verify a global Kiro CLI default agent. '
-                                              'Use V2 for a workspace-specific or unrecognized agent setting.')
-                return match[1]
             return re.sub(r'\s*\((?:global|workspace)\)\s*$', '', value, flags=re.IGNORECASE).strip()
-        if result.returncode == 1 and _ANSI_RE.sub('', result.stderr or '').strip() == (
-                'error: No value associated with chat.defaultAgent'):
-            return ''
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         pass
-    if strict:
-        raise KiroCliIncompatible('Could not check the Kiro CLI default agent. V3 generation was '
-                                  'not started. Check your Kiro CLI installation or use V2.')
     return ''
 
 
@@ -608,13 +582,12 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
         from project_agent import ensure_v3_generation_agent
         if read_only or resume_id:
             raise KiroCliIncompatible('V3 generation can only start a new build.')
-        require_v3_generation(settings)
-        agent_override = ensure_v3_generation_agent(
-            Path(cwd), settings, default_agent_name=_kiro_default_agent_name(strict=True, cwd=cwd))
+        require_v3_generation()
+        agent_override = ensure_v3_generation_agent(Path(cwd), settings)
         if not agent_override:
-            raise KiroCliIncompatible('Could not prepare the V3 files-only agent. V3 generation '
-                                      'requires an ordinary writable agent directory and no standalone '
-                                      'Kiro hooks. Switch generation back to V2 to use your configuration.')
+            raise KiroCliIncompatible('Could not prepare the V3 build agent in this new project. '
+                                      'Check that its .kiro/agents folder is writable, is not a link, '
+                                      'and is used for agent discovery, and that the project has no workspace hooks.')
     else:
         default_agent = '' if (settings.get('agent') or '').strip() else _kiro_default_agent_name()
         agent_override = ensure_project_agent(Path(cwd), settings, default_agent_name=default_agent,

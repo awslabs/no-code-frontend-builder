@@ -236,22 +236,17 @@ def validate_project_settings(payload: dict, base: dict | None = None) -> dict:
     }
 
 
-def _validate_generation_engine(engine: object, settings: dict) -> str:
+def _validate_generation_engine(engine: object) -> str:
     if not isinstance(engine, str) or engine not in ('v2', 'v3'):
         raise SettingsValidationError('generation_engine must be v2 or v3')
-    if engine == 'v3':
-        if settings.get('agent') not in ('', None):
-            raise SettingsValidationError('V3 generation cannot use a selected agent')
-        if settings.get('tool_trust', TOOL_TRUST_FILES_AND_SHELL) != TOOL_TRUST_FILES_AND_SHELL:
-            raise SettingsValidationError('V3 generation requires files_and_shell tool trust')
     return engine
 
 
 def validate_settings(payload: dict, base: dict | None = None) -> dict:
-    """Validate a complete app preference update, including cross-field constraints."""
+    """Validate app preferences without mixing first-generation engine choice with V2 settings."""
     settings = validate_project_settings(payload, base)
     engine = payload.get('generation_engine', (base or BUILTIN_DEFAULTS).get('generation_engine', 'v2'))
-    settings['generation_engine'] = _validate_generation_engine(engine, settings)
+    settings['generation_engine'] = _validate_generation_engine(engine)
     return settings
 
 
@@ -330,10 +325,8 @@ def get_app_settings() -> dict:
     data = (_read_json(APP_SETTINGS_FILE)
             if validate_unlinked_project_path(APP_SETTINGS_FILE, APP_SETTINGS_FILE.parent) else None) or {}
     settings = _coerce_stored(data)
-    # Check the raw combination before lenient recovery can discard a bad
-    # agent or trust value and accidentally make a stored V3 opt-in effective.
     try:
-        engine = _validate_generation_engine(data.get('generation_engine', 'v2'), data)
+        engine = _validate_generation_engine(data.get('generation_engine', 'v2'))
     except SettingsValidationError as e:
         logger.warning(f"[SETTINGS] Ignoring stored generation_engine: {e}")
         engine = 'v2'
