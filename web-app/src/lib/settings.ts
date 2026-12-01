@@ -51,6 +51,10 @@ export interface SettingsOptions {
   max_reflection_iterations: number
 }
 
+export interface AppSettings extends Settings {
+  generation_engine: 'v2' | 'v3'
+}
+
 export interface KiroModel {
   model_name: string
   model_id: string
@@ -128,7 +132,7 @@ export function pickBuildSettings(s: Settings): BuildSettings {
  *  app) is never written back as a new grant unless the user picks it. */
 export function changedSettings(base: Settings, next: Settings): Partial<Settings> {
   const changed: Record<string, unknown> = {}
-  for (const key of Object.keys(next) as (keyof Settings)[]) {
+  for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
     if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) changed[key] = next[key]
   }
   return changed as Partial<Settings>
@@ -160,11 +164,11 @@ export function projectSettingsPatch(opened: Settings, next: Settings, directory
 // Every one of them throws an ApiError with the body's `error` (or
 // `HTTP <status>`) on a non-2xx, and reads a non-JSON body as `{}`.
 
-export function fetchAppSettings(apiUrl: string): Promise<{ settings: Settings; options: SettingsOptions }> {
+export function fetchAppSettings(apiUrl: string): Promise<{ settings: AppSettings; options: SettingsOptions }> {
   return api.settings.getApp(apiUrl)
 }
 
-export function saveAppSettings(apiUrl: string, patch: Partial<Settings>): Promise<Settings> {
+export function saveAppSettings(apiUrl: string, patch: Partial<AppSettings>): Promise<AppSettings> {
   return api.settings.saveApp(apiUrl, patch)
 }
 

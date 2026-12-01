@@ -30,7 +30,7 @@
 import type { Version } from '../types/api.ts'
 import type {
   DesignSystem, DesignSystemInput, DesignSystemOptions, KiroAgent, ProjectSettings, ProjectSettingsPatch,
-  Settings, SettingsOptions,
+  AppSettings, Settings, SettingsOptions,
 } from './settings.ts'
 import type { Starter, StarterSummary } from './starters.ts'
 
@@ -196,6 +196,8 @@ export type KiroModel = { model_name: string; model_id: string; description: str
 
 export type KiroModelsResponse = { models?: KiroModel[] }
 
+export type KiroEngineCapabilities = { v3: boolean; version: string | null; reason?: string }
+
 export type KiroIdeStatus = { installed: boolean; message?: string }
 
 export type KiroAuthStatus = { installed: boolean; logged_in: boolean }
@@ -283,6 +285,10 @@ type ProjectSettingsBody = { settings: Settings; directory_token?: unknown }
 const projectSettingsBody = (body: ProjectSettingsBody): ProjectSettings => ({
   settings: body.settings,
   directory_token: typeof body.directory_token === 'string' && body.directory_token ? body.directory_token : null,
+})
+
+const appSettingsBody = (settings: AppSettings): AppSettings => ({
+  ...settings, generation_engine: settings.generation_engine === 'v3' ? 'v3' : 'v2',
 })
 
 export const api = {
@@ -441,6 +447,15 @@ export const api = {
   },
 
   kiro: {
+    engineCapabilities: async (apiUrl: string, signal: AbortSignal): Promise<KiroEngineCapabilities> => {
+      const body = await requestOrThrow<{ v3?: unknown; version?: unknown; reason?: unknown }>(apiUrl, '/kiro/engine-capabilities', { signal })
+      const reason = typeof body?.reason === 'string' ? body.reason.trim() : ''
+      return {
+        v3: body?.v3 === true && (typeof body.version === 'string' || body.version === null),
+        version: typeof body?.version === 'string' ? body.version : null,
+        ...(reason ? { reason } : {}),
+      }
+    },
     models: (apiUrl: string) =>
       requestJson<KiroModelsResponse>(apiUrl, '/kiro/models'),
     ideStatus: (apiUrl: string) =>
@@ -455,10 +470,12 @@ export const api = {
   // Settings and design systems throw an ApiError on a non-2xx, with the
   // body's `error` or `HTTP <status>` as the message.
   settings: {
-    getApp: (apiUrl: string) =>
-      requestOrThrow<{ settings: Settings; options: SettingsOptions }>(apiUrl, '/settings'),
-    saveApp: async (apiUrl: string, patch: Partial<Settings>): Promise<Settings> =>
-      (await requestOrThrow<{ settings: Settings }>(apiUrl, '/settings', jsonInit('PUT', patch))).settings,
+    getApp: async (apiUrl: string) => {
+      const body = await requestOrThrow<{ settings: AppSettings; options: SettingsOptions }>(apiUrl, '/settings')
+      return { ...body, settings: appSettingsBody(body.settings) }
+    },
+    saveApp: async (apiUrl: string, patch: Partial<AppSettings>): Promise<AppSettings> =>
+      appSettingsBody((await requestOrThrow<{ settings: AppSettings }>(apiUrl, '/settings', jsonInit('PUT', patch))).settings),
     getProject: async (apiUrl: string, projectId: string): Promise<ProjectSettings> =>
       projectSettingsBody(await requestOrThrow<ProjectSettingsBody>(apiUrl, `/projects/${projectId}/settings`)),
     saveProject: async (apiUrl: string, projectId: string, patch: ProjectSettingsPatch): Promise<ProjectSettings> =>

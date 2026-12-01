@@ -48,7 +48,7 @@ import { ScreenshotAnnotator } from '@/components/ScreenshotAnnotator'
 import {
   DEFAULT_SETTINGS, DEFAULT_SETTINGS_OPTIONS, EFFORT_LABELS, pickBuildSettings, projectSettingsPatch,
   fetchAppSettings, saveAppSettings, fetchProjectSettings, saveProjectSettings, fetchAgents,
-  type Settings, type SettingsOptions, type KiroAgent, type BuildSettings,
+  type Settings, type AppSettings, type SettingsOptions, type KiroAgent, type BuildSettings,
   type DesignSystem, fetchDesignSystems, saveProjectAsDesignSystem, createDesignSystem,
 } from '@/lib/settings'
 import type {
@@ -164,7 +164,7 @@ function App() {
   // Seed the builder theme from the localStorage mirror so the mount-time
   // effect does not overwrite the mirror with the default ('system') before
   // the server copy arrives — that would undo the pre-paint on every launch.
-  const [appSettings, setAppSettings] = useState<Settings>(() => ({ ...DEFAULT_SETTINGS, builder_theme: readStoredBuilderTheme() ?? DEFAULT_SETTINGS.builder_theme }))
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => ({ ...DEFAULT_SETTINGS, generation_engine: 'v2', builder_theme: readStoredBuilderTheme() ?? DEFAULT_SETTINGS.builder_theme }))
   const [settingsOptions, setSettingsOptions] = useState<SettingsOptions>(DEFAULT_SETTINGS_OPTIONS)
   const [showAppSettings, setShowAppSettings] = useState(false)
   // Kiro options for the *next* build: pre-filled from app defaults, editable on the build screen
@@ -761,7 +761,7 @@ function App() {
     // and the in-memory copy in step with what the user sees.
     setAppSettings(prev => ({ ...prev, builder_theme: theme }))
     try {
-      const saved = await saveAppSettings(API_URL, { ...appSettings, builder_theme: theme })
+      const saved = await saveAppSettings(API_URL, { builder_theme: theme })
       setAppSettings(saved)
     } catch { /* keep the optimistic value; it is mirrored in localStorage */ }
   }
@@ -822,20 +822,20 @@ function App() {
     }
   }
 
-  const handleSaveAppSettings = async (next: Settings) => {
+  const handleSaveAppSettings = async (next: AppSettings) => {
     const saved = await saveAppSettings(API_URL, next)
     setAppSettings(saved)
     applyAppDefaultsToBuildScreen(saved)
   }
 
   const handleSaveProjectSettings = async (next: Settings) => {
-    if (!currentProjectId) return
+    if (!currentProjectId || !projectSettings) return
     // Only what the user changed in the dialog. The rest comes from the
     // backend's current values, so a wider tool trust or agent shown from an
     // earlier read is not granted again to a folder replaced since. A tool
     // trust or agent choice carries the directory token of the read shown,
     // so the backend grants it only to that folder.
-    const patch = projectSettings ? projectSettingsPatch(projectSettings, next, projectDirectoryToken) : next
+    const patch = projectSettingsPatch(projectSettings, next, projectDirectoryToken)
     try {
       const saved = await saveProjectSettings(API_URL, currentProjectId, patch)
       setProjectSettings(saved.settings)
@@ -4642,6 +4642,7 @@ a { color: #6d28d9; }
       open={showAppSettings}
       onOpenChange={setShowAppSettings}
       scope="app"
+      apiUrl={API_URL}
       value={appSettings}
       options={settingsOptions}
       models={availableModels}

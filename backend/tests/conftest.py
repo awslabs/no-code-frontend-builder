@@ -43,7 +43,7 @@ def _stub_kiro_default_agent(monkeypatch):
     default agent. Builds now fall back to it when no agent is picked; the
     default-agent-fallback tests override this stub with a concrete name."""
     import kiro_cli
-    monkeypatch.setattr(kiro_cli, '_kiro_default_agent_name', lambda: '', raising=False)
+    monkeypatch.setattr(kiro_cli, '_kiro_default_agent_name', lambda **kwargs: '', raising=False)
 
 
 @pytest.fixture(autouse=True)

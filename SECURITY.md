@@ -34,9 +34,9 @@ account's access.
 
 ## Kiro CLI Compatibility
 
-The app runs Kiro CLI without interaction and gives it a project agent in
+By default, the app runs Kiro CLI without interaction and gives it a project agent in
 Kiro's V2 agent format, whose path settings keep Kiro's file tools inside the
-project folder. When the installed CLI offers `--agent-engine`, every run
+project folder. When the installed CLI offers `--agent-engine`, these runs
 passes `--agent-engine v2` so that the V2 engine reads that agent. The app
 refuses to run Kiro when it cannot read the CLI version, when a 3.x CLI does
 not offer the V2 engine, or when the major version is newer than 3; import
@@ -48,3 +48,14 @@ limit was not re-verified on 3.x. The Kiro CLI 3.6.0 help says that
 workspace too", so on 3.x Kiro's file tools are not guaranteed to stay inside
 the project, even with the engine pinned. Shell commands are never limited to
 the project folder.
+
+The optional V3 generation setting applies only to the first pass of new
+builds and is stored in the builder's application settings, not in an
+imported project. The builder requests a separate V3 profile with workspace
+file access and no shell, MCP, or web tools. It does not pass a CLI tool-trust
+or workspace-trust flag. V3 generation is not compatible with a custom
+agent selected in the builder or the All tools preset. The option is
+unavailable in WSL or when the builder cannot preserve a configured CLI
+default agent's restrictions. Follow-up operations start or continue a V2
+conversation; they never resume the V3 session. The builder's own npm,
+preview, and validation processes still run with your account's permissions.

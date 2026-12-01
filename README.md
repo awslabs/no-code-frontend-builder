@@ -148,6 +148,13 @@ previews, and invokes an installed Kiro CLI for generation workflows.
 Generated projects run in a local development preview and must be treated as
 untrusted code.
 
+In **Default settings**, you can opt in to the **V3** engine for the first
+generation pass of new projects. This requires a Kiro CLI 3.x installation
+that offers both engines and a compatible CLI configuration. Windows/WSL
+continues to use V2. V3 generation uses a dedicated files-only agent;
+the builder still runs npm and the preview. Reflection, chat edits, Ask,
+and import continue to use V2. Existing projects are not changed.
+
 Builds and previews are not sandboxed. With the default tool setting, Kiro
 runs shell commands without asking, with your user account's access, and those
 commands are not limited to the project folder. npm, the preview's
