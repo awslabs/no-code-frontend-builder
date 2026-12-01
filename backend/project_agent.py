@@ -74,7 +74,6 @@ generation on V3 uses a separate files-only profile, built from scratch by
 import json
 import os
 import re
-import stat
 from pathlib import Path
 
 from config import logger
@@ -363,105 +362,32 @@ def _has_standalone_hooks(directory: Path) -> bool:
         return False
 
 
-def _unrestricted_file_profile(profile: dict) -> bool:
-    # Only recognize fields whose meaning we can preserve by offering fewer
-    # tools. Never infer intent from a prompt, policy, or an unknown field.
-    empty_fields: dict[str, tuple[object, ...]] = {
-        'prompt': ('',), 'model': ('',), 'resources': ([],), 'hooks': ({}, []),
-        'excludedTools': ([],), 'mcpServers': ({},), 'permissions': ({}, {'rules': []}),
-    }
-    flags = {'includeMcpJson', 'useLegacyMcpJson', 'includePowers'}
-    if (profile.get('tools') != ['*'] or not isinstance(profile.get('description', ''), str)
-            or profile.keys() - ({'name', 'description', 'tools', 'toolsSettings'} | empty_fields.keys() | flags)
-            or any(profile[k] not in empty_fields[k] for k in empty_fields if k in profile)
-            or any(profile[k] is not False for k in flags if k in profile)):
-        return False
-    # V3 denies *all* shell calls. Recognized shell-only command rules are
-    # therefore preserved by a stronger deny; file-tool settings are not.
-    tool_settings = profile.get('toolsSettings', {})
-    if not isinstance(tool_settings, dict) or tool_settings.keys() - {'shell'}:
-        return False
-    shell = tool_settings.get('shell', {})
-    return (isinstance(shell, dict) and not (shell.keys() - {'allowedCommands', 'deniedCommands'})
-            and all(isinstance(v, list) and all(isinstance(s, str) for s in v) for v in shell.values()))
-
-
-def _unique_json_fields(pairs: list) -> dict:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError('Duplicate profile field')
-    return result
-
-
-def v3_default_agent_compatible(name: str) -> bool:
-    """Can V3 replace this implicit global default without dropping a restriction?
-
-    An empty string means the CLI verified that no default is configured.
-    Failures return False, without logging personal configuration. This check
-    performs no CLI/model lookup on the supported native platform and never writes.
-    """
-    if USE_WSL or not isinstance(name, str) or (name and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name)):
-        return False
+def _overlapping_directories(first: Path, second: Path) -> bool:
+    """Whether two resolved directories overlap, including filesystem aliases."""
+    shorter, longer = sorted((first, second), key=lambda p: len(p.parts))
+    ancestor = Path(*longer.parts[:len(shorter.parts)])
+    if ancestor == shorter:
+        return True
     try:
-        directory = global_agent_directory()
-        kiro_home = os.environ.get('KIRO_HOME')
-        if kiro_home and Path(kiro_home).resolve() != directory.parent.resolve():
-            return False
-        require_unlinked_project_path(directory.parent / 'hooks', directory.parent.parent)
-        if _has_standalone_hooks(directory.parent / 'hooks'):
-            return False
-        if not name:
-            return True
-        if os.environ.get('KIRO_AGENT_CONFIG_DIR'):
-            return False  # The normal global lookup cannot attest an alternate directory.
-
-        # Global profiles can declare a name different from their filename.
-        # Read each candidate once; unlike the V2 loader, an unreadable or
-        # ambiguous identity cannot be skipped or resolved by directory order.
-        require_unlinked_project_path(directory, directory.parent.parent)
-        selected = None
-        for path in directory.iterdir():
-            suffix = path.suffix.casefold()
-            if suffix == '.md':
-                return False
-            if suffix != '.json':
-                continue
-            if path.suffix != '.json' or not stat.S_ISREG(path.lstat().st_mode):
-                return False
-            data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_fields)
-            if not isinstance(data, dict):
-                return False
-            identity = data.get('name', path.stem)
-            if not isinstance(identity, str) or not identity:
-                return False
-            if identity.casefold() == name.casefold() or path.stem.casefold() == name.casefold():
-                if selected is not None or identity != name or path.stem != name:
-                    return False
-                selected = data
-        return selected is not None and _unrestricted_file_profile(selected)
-    except (OSError, ValueError, RuntimeError):
+        return ancestor.samefile(shorter)
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
-def ensure_v3_generation_agent(project_path: Path, settings: dict | None, *,
-                               default_agent_name: str | None = None) -> str | None:
+def ensure_v3_generation_agent(project_path: Path, settings: dict | None) -> str | None:
     """Prepare the files-only agent for a fresh V3 build with this workspace as cwd.
 
-    The caller selects the engine and supplies validated settings. An implicit
-    global default is checked, never copied; an explicitly selected agent
-    must not be substituted, even if it looks unrestricted.
+    The caller explicitly selects this named workspace profile. Only the
+    model comes from settings; neither the CLI default agent nor the V2
+    agent and tool-trust preferences are inputs to this rendering.
     """
-    settings = settings or {}
-    if (settings.get('agent') not in (None, '')
-            or settings.get('tool_trust', 'files_and_shell') != 'files_and_shell'):
+    if USE_WSL:
         return None
+    settings = settings or {}
     model = settings.get('model')
     if model not in (None, '') and (not isinstance(model, str)
                                     or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', model)):
         return None
-    if not v3_default_agent_compatible('' if default_agent_name is None else default_agent_name):
-        return None
-
     name = agent_name_for(project_path) + '-v3-generated'
     target = project_path / AGENT_DIR / f'{name}.json'
     # Use V3's workspace anchor, not an unanchored glob or a path interpolated
@@ -485,16 +411,19 @@ def ensure_v3_generation_agent(project_path: Path, settings: dict | None, *,
     if model:
         agent['model'] = model
     try:
-        global_dir = global_agent_directory()
+        root = project_path.resolve(strict=True)
+        global_dirs = {global_agent_directory().resolve()}
         kiro_home = os.environ.get('KIRO_HOME')
-        if kiro_home and Path(kiro_home).resolve() != global_dir.parent.resolve():
-            return None  # Cannot establish which global hooks directory V3 will load.
+        if kiro_home:
+            # The CLI runs with the project as cwd, including for a relative KIRO_HOME.
+            global_dirs.add((root / kiro_home / 'agents').resolve())
+        if any(_overlapping_directories(root, directory) for directory in global_dirs):
+            return None
         config_dir = os.environ.get('KIRO_AGENT_CONFIG_DIR')
         if config_dir and (not Path(config_dir).is_absolute() or Path(config_dir).resolve() != target.parent.resolve()):
             return None  # A directory override can skip workspace agent discovery.
         local_hooks = require_unlinked_project_path(project_path / '.kiro' / 'hooks', project_path)
-        if (global_dir.resolve().is_relative_to(project_path.resolve())
-                or _has_standalone_hooks(global_dir.parent / 'hooks') or _has_standalone_hooks(local_hooks)):
+        if _has_standalone_hooks(local_hooks):
             return None
         _write_agent_if_changed(project_path, target, agent)
     except (AgentConfigError, OSError, RuntimeError, UnicodeError) as exc:
