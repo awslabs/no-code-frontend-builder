@@ -1,6 +1,13 @@
 # Changelog
 
-## [4.0.0] - Unreleased
+## [4.0.1] - 2026-12-01
+
+- Default settings now offers V3 for the first build of a new project when
+  the installed native Kiro CLI supports it. A custom default agent or global
+  hooks no longer hide this option. V2 remains the default; chat edits, Ask,
+  reflection and import continue to use V2.
+
+## [4.0.0] - 2026-11-30
 
 Initial public release.
 
