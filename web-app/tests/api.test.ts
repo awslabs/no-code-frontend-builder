@@ -45,6 +45,41 @@ test('ApiError keeps the plain Error name so stringified messages are unchanged'
   assert.ok(error instanceof Error)
 })
 
+test('generation capabilities accept only the documented response shape', async () => {
+  const signal = new AbortController().signal
+  for (const body of [null, {}, { v3: 'true', version: '3.0' }, { v3: true }, { v3: true, version: 3 }]) {
+    stubFetch(json(body))
+    assert.equal((await api.kiro.engineCapabilities(BASE, signal)).v3, false)
+  }
+  stubFetch(json({ v3: true, version: '3.0' }))
+  assert.deepEqual(await api.kiro.engineCapabilities(BASE, signal), { v3: true, version: '3.0' })
+  assert.equal(calls.at(-1)?.url, `${BASE}/kiro/engine-capabilities`)
+  assert.equal(calls.at(-1)?.init?.signal, signal)
+  stubFetch(json({ v3: true, version: '3.0' }, 503))
+  await assert.rejects(api.kiro.engineCapabilities(BASE, signal), ApiError)
+})
+
+test('legacy app settings default to V2; engine choices save only to app settings', async () => {
+  stubFetch(json({ settings: { model: '' }, options: {} }))
+  assert.equal((await api.settings.getApp(BASE)).settings.generation_engine, 'v2')
+  stubFetch(json({ settings: { generation_engine: 'v3' } }))
+  assert.equal((await api.settings.saveApp(BASE, { generation_engine: 'v3' })).generation_engine, 'v3')
+  assert.equal(calls.at(-1)?.url, `${BASE}/settings`)
+  assert.equal(calls.at(-1)?.init?.body, '{"generation_engine":"v3"}')
+})
+
+test('engine capability reasons are optional nonblank strings, never coerced', async () => {
+  const signal = new AbortController().signal
+  const unavailable = { v3: false, version: null }
+  for (const reason of [undefined, null, false, 42, {}, ['unreadable'], '   ']) {
+    stubFetch(json({ ...unavailable, reason }))
+    assert.deepEqual(await api.kiro.engineCapabilities(BASE, signal), unavailable)
+  }
+  const reason = 'The default agent configuration could not be read.'
+  stubFetch(json({ ...unavailable, reason }))
+  assert.deepEqual(await api.kiro.engineCapabilities(BASE, signal), { ...unavailable, reason })
+})
+
 test('throwing endpoints: a non-2xx with a JSON error body throws that message', async () => {
   stubFetch(json({ error: 'Settings are locked' }, 409))
   await assert.rejects(api.settings.getApp(BASE), (error: unknown) => {

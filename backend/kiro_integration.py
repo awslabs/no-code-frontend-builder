@@ -14,7 +14,7 @@ from typing import Any
 
 import local_server
 from config import APP_VERSION, PROMPT_DIR, PROJECTS_DIR, logger
-from project_files import authorized_project_root, project_fingerprint
+from project_files import authorized_project_root, iter_project_files, project_fingerprint
 from sse import sse_event
 from transcript_service import refresh_project_transcript
 from errors import InvalidRequest
@@ -27,7 +27,7 @@ import project_catalog
 import reference_image_service
 from settings_service import (
     SettingsValidationError, create_project_settings, effective_project_settings,
-    get_app_settings, update_project_metadata, validate_settings,
+    get_app_settings, update_project_metadata, validate_project_settings as validate_settings,
 )
 # Re-exported so existing importers keep working after the split:
 # app.py (check_kiro_auth, list_kiro_models, list_kiro_agents),
@@ -1049,8 +1049,18 @@ def _compose_build_prompt(project_path: Path, requirements: str,
     return kiro_prompt
 
 
+def _frontend_file_states(project_path: Path) -> dict[str, tuple[int, int]]:
+    """Track actual template edits independently of the engine's terminal output."""
+    files = {}
+    for path, rel in iter_project_files(project_path):
+        if rel.parts[0] == 'src' or rel.as_posix() == 'index.html':
+            info = path.stat()
+            files[rel.as_posix()] = (info.st_size, info.st_mtime_ns)
+    return files
+
+
 def _stream_kiro_build(kiro_prompt: str, project_path: Path, app_state, settings: dict, file_tracker,
-                       result: dict | None = None, reply: list[str] | None = None):
+                       result: dict | None = None, reply: list[str] | None = None, *, v3_generation: bool = False):
     """Phase 5b: run Kiro and stream its parsed events. Returns the exit code.
 
     run_kiro_stream is resolved as a module global at call time so the build
@@ -1064,7 +1074,7 @@ def _stream_kiro_build(kiro_prompt: str, project_path: Path, app_state, settings
     exit_info: dict = {}
     with closing(run_kiro_stream(
         kiro_prompt, str(project_path), app_state, settings=settings,
-        exit_info=exit_info,
+        exit_info=exit_info, v3_generation=v3_generation,
     )) as kiro_stream:
         for line in kiro_stream:
             parsed = parse_kiro_output(line)
@@ -1280,8 +1290,10 @@ def build_project_stream(request_data, app_state):
     for key in ('component_lib', 'brand_colors', 'theme_mode', 'model'):
         if request_data.get(key) not in (None, ''):
             overrides[key] = request_data[key]
+    app_defaults = get_app_settings()
+    v3_generation = app_defaults.get('generation_engine') == 'v3'
     try:
-        settings = validate_settings(overrides, base=get_app_settings())
+        settings = validate_settings(overrides, base=app_defaults)
     except SettingsValidationError as e:
         raise InvalidRequest(str(e)) from e
 
@@ -1317,6 +1329,9 @@ def build_project_stream(request_data, app_state):
             if project_path.exists() or app_state.get_project(safe_name) is not None:
                 yield sse_event({'error': 'Project already exists'})
                 return
+            if v3_generation:
+                from kiro_cli import require_v3_generation
+                require_v3_generation(settings)
 
             logger.info(f"[BUILD] Setting up project at {project_path}")
             yield sse_event({'type': 'step', 'status': 'setup', 'message': 'Setting up project...'})
@@ -1377,10 +1392,17 @@ def build_project_stream(request_data, app_state):
             build_result: dict = {}
             build_reply: list[str] = []
             sent_at = chat_log.now_iso()
-            sessions_before = kiro_thread.sessions_before(str(project_path), None)
+            if v3_generation:
+                if get_app_settings().get('generation_engine') != 'v3':
+                    yield sse_event({'error': 'Generation engine changed during setup. Start the build again.'})
+                    return
+                kiro_prompt += ('\n\nFor this generation you have file tools only. Use dependencies already '
+                                'in the template. Do not run commands; the builder runs the preview and validation.')
+            before_files = _frontend_file_states(project_path) if v3_generation else {}
+            sessions_before = None if v3_generation else kiro_thread.sessions_before(str(project_path), None)
             exit_code = yield from _stream_kiro_build(kiro_prompt, project_path, app_state,
                                                       settings, file_tracker, result=build_result,
-                                                      reply=build_reply)
+                                                      reply=build_reply, v3_generation=v3_generation)
             if exit_code not in (0, None):
                 # kiro-cli failed (crashed, signed out, killed): the project
                 # is at best partial, so fail the build and let
@@ -1391,9 +1413,19 @@ def build_project_stream(request_data, app_state):
                 yield sse_event({'error': _exit_error(exit_code, build_result, 'the build did not complete')})
                 return
             _require_build_ownership(run, app_state, safe_name)
+            if v3_generation:
+                changed = [name for name, state in _frontend_file_states(project_path).items()
+                           if before_files.get(name) != state]
+                if not changed:
+                    yield sse_event({'error': 'Kiro V3 finished without changing the frontend source. '
+                                              'Try again or switch generation to V2 in Default settings.'})
+                    return
+                for name in changed:
+                    file_tracker.track(name)
             # Before reflection, whose passes start conversations of their own.
-            kiro_thread.record_thread(run.owned_project, str(project_path), kiro_prompt, None,
-                                      sessions_before, build_result)
+            if not v3_generation:
+                kiro_thread.record_thread(run.owned_project, str(project_path), kiro_prompt, None,
+                                          sessions_before, build_result)
 
             # Each pass runs the project's compiler or Kiro in the folder: stop
             # at the next one if the folder is no longer this build's.

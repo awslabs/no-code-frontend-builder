@@ -5,7 +5,8 @@
 
 Two layers, both stored as plain JSON on the local filesystem:
 
-- App defaults live in ``DATA_DIR/settings.json``. New projects inherit them.
+- App defaults live in ``DATA_DIR/settings.json``. New projects inherit them
+  except for ``generation_engine``, an app-only choice for first generation.
 - Project settings live in ``<project>/ncfb/project.json``. They are written
   once at creation from the effective defaults and then edited per project,
   so later changes to the app defaults never silently alter an existing
@@ -87,7 +88,7 @@ AGENT_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 # Hex and hyphens only, starting with hex, so an id can never read as a flag.
 KIRO_SESSION_ID_RE = re.compile(r'^[0-9A-Fa-f][0-9A-Fa-f-]{7,63}$')
 
-BUILTIN_DEFAULTS: dict[str, Any] = {
+PROJECT_DEFAULTS: dict[str, Any] = {
     'schema_version': SETTINGS_VERSION,
     'model': '',
     'effort': '',
@@ -100,6 +101,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     'brand_colors': {'primary': '#8b5cf6', 'secondary': '#ec4899', 'accent': '#06b6d4'},
     'design_system': '',
 }
+BUILTIN_DEFAULTS = {**PROJECT_DEFAULTS, 'generation_engine': 'v2'}
 
 
 class SettingsValidationError(ValueError):
@@ -207,8 +209,8 @@ def _validate_design_system(value) -> str:
     return value
 
 
-def validate_settings(payload: dict, base: dict | None = None) -> dict:
-    """Return a complete, validated settings dict.
+def validate_project_settings(payload: dict, base: dict | None = None) -> dict:
+    """Return only settings that can be inherited by projects or build requests.
 
     ``payload`` may be partial; missing keys are taken from ``base`` (or the
     built-in defaults). Unknown keys are dropped. Raises
@@ -216,8 +218,8 @@ def validate_settings(payload: dict, base: dict | None = None) -> dict:
     """
     if not isinstance(payload, dict):
         raise SettingsValidationError('settings must be an object')
-    base = deepcopy(base) if base else deepcopy(BUILTIN_DEFAULTS)
-    merged = {**base, **{k: v for k, v in payload.items() if k in BUILTIN_DEFAULTS}}
+    base = base or PROJECT_DEFAULTS
+    merged = {**base, **{k: v for k, v in payload.items() if k in PROJECT_DEFAULTS}}
 
     return {
         'schema_version': SETTINGS_VERSION,
@@ -232,6 +234,31 @@ def validate_settings(payload: dict, base: dict | None = None) -> dict:
         'brand_colors': _validate_brand_colors(merged['brand_colors'] if 'brand_colors' in merged else base.get('brand_colors')),
         'design_system': _validate_design_system(merged.get('design_system')),
     }
+
+
+def _validate_generation_engine(engine: object, settings: dict) -> str:
+    if not isinstance(engine, str) or engine not in ('v2', 'v3'):
+        raise SettingsValidationError('generation_engine must be v2 or v3')
+    if engine == 'v3':
+        if settings.get('agent') not in ('', None):
+            raise SettingsValidationError('V3 generation cannot use a selected agent')
+        if settings.get('tool_trust', TOOL_TRUST_FILES_AND_SHELL) != TOOL_TRUST_FILES_AND_SHELL:
+            raise SettingsValidationError('V3 generation requires files_and_shell tool trust')
+    return engine
+
+
+def validate_settings(payload: dict, base: dict | None = None) -> dict:
+    """Validate a complete app preference update, including cross-field constraints."""
+    settings = validate_project_settings(payload, base)
+    engine = payload.get('generation_engine', (base or BUILTIN_DEFAULTS).get('generation_engine', 'v2'))
+    settings['generation_engine'] = _validate_generation_engine(engine, settings)
+    return settings
+
+
+def _without_engine(settings: dict) -> dict:
+    if 'generation_engine' not in settings:
+        return settings
+    return {k: v for k, v in settings.items() if k != 'generation_engine'}
 
 
 # =============================================================================
@@ -269,20 +296,26 @@ def _read_project_json(project_path: Path) -> dict | None:
     if not validate_unlinked_project_path(path, Path(project_path)):
         logger.warning(f"[SETTINGS] Ignoring linked {path}")
         return None
-    return _read_json(path)
+    data = _read_json(path)
+    if data is not None:
+        data.pop('generation_engine', None)
+        metadata = data.get('metadata')
+        if isinstance(metadata, dict):
+            metadata.pop('generation_engine', None)
+    return data
 
 
 def _coerce_stored(data: dict | None) -> dict:
     """Load stored settings leniently: bad individual values fall back to
     defaults instead of failing, so a hand-edited file cannot break the app."""
-    result = deepcopy(BUILTIN_DEFAULTS)
+    result = deepcopy(PROJECT_DEFAULTS)
     if not data:
         return result
-    for key in BUILTIN_DEFAULTS:
+    for key in PROJECT_DEFAULTS:
         if key not in data:
             continue
         try:
-            result[key] = validate_settings({key: data[key]})[key]
+            result[key] = validate_project_settings({key: data[key]})[key]
         except SettingsValidationError as e:
             logger.warning(f"[SETTINGS] Ignoring stored {key}: {e}")
     result['schema_version'] = SETTINGS_VERSION
@@ -294,7 +327,17 @@ def _coerce_stored(data: dict | None) -> dict:
 # =============================================================================
 
 def get_app_settings() -> dict:
-    return _coerce_stored(_read_json(APP_SETTINGS_FILE))
+    data = (_read_json(APP_SETTINGS_FILE)
+            if validate_unlinked_project_path(APP_SETTINGS_FILE, APP_SETTINGS_FILE.parent) else None) or {}
+    settings = _coerce_stored(data)
+    # Check the raw combination before lenient recovery can discard a bad
+    # agent or trust value and accidentally make a stored V3 opt-in effective.
+    try:
+        engine = _validate_generation_engine(data.get('generation_engine', 'v2'), data)
+    except SettingsValidationError as e:
+        logger.warning(f"[SETTINGS] Ignoring stored generation_engine: {e}")
+        engine = 'v2'
+    return {**settings, 'generation_engine': engine}
 
 
 def update_app_settings(payload: dict) -> dict:
@@ -336,7 +379,7 @@ def load_project_settings(project_path: Path) -> dict | None:
 
 
 def save_project_settings(project_path: Path, settings: dict) -> dict:
-    settings = validate_settings(settings)
+    settings = validate_project_settings(settings)
     _write_project_settings(project_path, settings)
     return settings
 
@@ -344,7 +387,7 @@ def save_project_settings(project_path: Path, settings: dict) -> dict:
 def create_project_settings(project_path: Path, overrides: dict | None = None) -> dict:
     """Snapshot the effective defaults (plus any build-time overrides) into a
     new project. Called once when a project is generated or imported."""
-    settings = validate_settings(overrides or {}, base=get_app_settings())
+    settings = validate_project_settings(overrides or {}, base=get_app_settings())
     _write_project_settings(project_path, settings)
     return settings
 
@@ -381,7 +424,7 @@ def update_project_metadata(project_path: Path, patch: dict) -> dict:
     md = data.get('metadata')
     if not isinstance(md, dict):
         md = {}
-    md.update(patch)
+    md.update(_without_engine(patch))
     data['metadata'] = md
     _write_json(path, data, root=Path(project_path))
     return md
@@ -440,10 +483,13 @@ def effective_project_settings(project: dict) -> dict:
     unrecorded link) gets the app defaults with the restricted trust: no
     file there is read or written, and nothing is cached on the entry.
     """
+    project.pop('generation_engine', None)
+    cached = project.get('settings')
+    if isinstance(cached, dict) and 'generation_engine' in cached:
+        cached = project['settings'] = _without_engine(cached)
     project_path = _settings_root(project) if project.get('path') else None
     if project.get('path') and project_path is None:
-        return {**get_app_settings(), 'tool_trust': TOOL_TRUST_FILES_AND_SHELL, 'agent': ''}
-    cached = project.get('settings')
+        return {**_without_engine(get_app_settings()), 'tool_trust': TOOL_TRUST_FILES_AND_SHELL, 'agent': ''}
     if isinstance(cached, dict) and cached.get('schema_version') == SETTINGS_VERSION:
         settings = _with_catalog_trust(project, cached, project_path)
         if settings is not cached:
@@ -467,9 +513,9 @@ def effective_project_settings(project: dict) -> dict:
             from process_manager import _infer_component_lib
             legacy['component_lib'] = _infer_component_lib(project_path)
         try:
-            stored = validate_settings(legacy, base=get_app_settings())
+            stored = validate_project_settings(legacy, base=get_app_settings())
         except SettingsValidationError:
-            stored = get_app_settings()
+            stored = _without_engine(get_app_settings())
         stored = _with_catalog_trust(project, stored, project_path)
         if project_path and project_path.exists():
             try:
@@ -485,7 +531,8 @@ def effective_project_settings(project: dict) -> dict:
 
 def apply_settings_to_project(project: dict, settings: dict) -> None:
     """Mirror settings onto the legacy top-level keys other modules read."""
-    project['settings'] = settings
+    project.pop('generation_engine', None)
+    project['settings'] = _without_engine(settings)
     project['component_lib'] = settings['component_lib']
     project['theme_mode'] = settings['theme_mode']
     project['brand_colors'] = settings['brand_colors']
@@ -574,7 +621,7 @@ def update_project_settings(project_id: str, payload: dict, app_state):
 
     current = effective_project_settings(project)
     try:
-        settings = validate_settings(payload, base=current)
+        settings = validate_project_settings(payload, base=current)
     except SettingsValidationError as e:
         raise InvalidRequest(str(e)) from e
     try:

@@ -21,6 +21,107 @@ const cors = { 'access-control-allow-origin': '*' }
 const finding = { severity: 'high', category: 'layout', title: 'Project finding', description: '', file: '', fix: 'Adjust spacing' }
 const sse = (title: string) => `data: ${JSON.stringify({ status: 'complete', findings: [{ ...finding, title }] })}\n\n`
 
+test('generation engine is lazy, app-only and can always return to V2', async t => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0 } })
+  await server.listen()
+  t.after(() => server.close())
+  const browser = await chromium.launch({ headless: true })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1100, height: 800 } })
+  page.setDefaultTimeout(10_000)
+  await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+  let stored = { ...DEFAULT_SETTINGS, generation_engine: 'v2', agent: 'builder', tool_trust: 'all_tools' as const }
+  const saves: string[] = []
+  const probes: Route[] = []
+  await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+    const path = new URL(route.request().url()).pathname
+    const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+    if (route.request().method() === 'OPTIONS') {
+      return route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+    }
+    if (path.endsWith('/engine-capabilities')) { probes.push(route); return }
+    if (path === '/api/settings' && route.request().method() === 'PUT') {
+      stored = { ...stored, ...route.request().postDataJSON() }
+      saves.push(stored.generation_engine)
+      return json({ settings: stored })
+    }
+    if (path === '/api/settings') return json({ settings: stored, options: DEFAULT_SETTINGS_OPTIONS })
+    if (path.endsWith('/agents')) return json({ agents: [{ name: 'builder', scope: 'Global' }] })
+    if (path === '/api/projects') return json([{ id: 'shop', name: 'shop' }])
+    if (path.endsWith('/start')) return json({ url: 'http://localhost:3300/shop' })
+    if (path.endsWith('/history')) return json({ versions: [], current_version: null })
+    if (path.endsWith('/settings')) return json({ settings: DEFAULT_SETTINGS })
+    if (path.endsWith('/auth-status')) return json({ installed: true, logged_in: true })
+    return json({ models: [], starters: [], design_systems: [], references: [], components: [], routes: [], screenshots: [] })
+  })
+  await page.route('http://localhost:3300/**', (route: Route) => route.fulfill({ contentType: 'text/html', body: '<main>Shop</main>' }))
+  // The first navigation compiles the renderer on a cold shared runner.
+  // Wait for the app itself, not for every page subresource to finish.
+  await page.goto(server.resolvedUrls!.local[0], { waitUntil: 'domcontentloaded', timeout: 60_000 })
+  const accept = page.getByRole('button', { name: 'I Understand and Accept' })
+  await accept.waitFor({ timeout: 60_000 })
+  await accept.click()
+  assert.equal(probes.length, 0)
+  const dialog = page.getByRole('dialog', { name: 'Default settings' })
+  const toggle = dialog.getByRole('checkbox', { name: 'Use V3 for new projects' })
+  const open = async () => {
+    const request = page.waitForRequest('**/kiro/engine-capabilities')
+    await page.getByRole('button', { name: 'Default settings' }).click()
+    await request
+    await dialog.waitFor()
+  }
+  const cancel = async () => {
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await dialog.waitFor({ state: 'detached' })
+  }
+  await open()
+  assert.equal(await toggle.isDisabled(), true)
+  await cancel()
+  await open()
+  await probes[1].fulfill({ status: 503, json: {}, headers: cors })
+  await dialog.getByText('V3 is unavailable.').waitFor()
+  await probes[0].fulfill({ json: { v3: true, version: '3.0' }, headers: cors })
+  assert.equal(await toggle.isDisabled(), true)
+  await cancel()
+
+  await open()
+  const reason = 'The default agent uses restrictions that V3 does not support.'
+  await probes[2].fulfill({ json: { v3: true, version: '3.0', reason }, headers: cors })
+  await dialog.getByText('Choose Default agent and Files and shell only to enable V3.').waitFor()
+  assert.equal(await dialog.getByText(reason, { exact: false }).count(), 0)
+  assert.equal(await toggle.isDisabled(), true)
+  await dialog.getByRole('combobox', { name: 'Agent', exact: true }).click()
+  await page.getByRole('option', { name: 'Default agent' }).click()
+  assert.equal(await toggle.isDisabled(), true, 'All tools still conflicts')
+  await dialog.getByRole('radio', { name: /Files and shell only/ }).check()
+  await toggle.focus()
+  await toggle.press('Space')
+  assert.equal(await toggle.isChecked(), true)
+  assert.equal(await dialog.getByRole('combobox', { name: 'Agent', exact: true }).isDisabled(), true)
+  assert.equal(await dialog.getByRole('radio', { name: /All tools/ }).isDisabled(), true)
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.waitFor({ state: 'detached' })
+
+  await open()
+  await probes[3].fulfill({ json: { v3: false, version: null, reason }, headers: cors })
+  await dialog.getByText(`V3 is unavailable. ${reason} Uncheck to use V2.`, { exact: true }).waitFor()
+  assert.equal(await toggle.isChecked(), true)
+  assert.equal(await dialog.getByRole('button', { name: 'Save' }).isDisabled(), true)
+  await toggle.uncheck()
+  assert.equal(await dialog.getByRole('combobox', { name: 'Agent', exact: true }).isEnabled(), true)
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.deepEqual(saves, ['v3', 'v2'])
+
+  await page.getByRole('button', { name: /^Projects/ }).click()
+  await page.getByRole('button', { name: 'shop', exact: true }).click()
+  await page.getByRole('button', { name: 'Project settings' }).click()
+  const project = page.getByRole('dialog', { name: /^Project settings/ })
+  await project.waitFor()
+  assert.equal(await project.getByRole('checkbox', { name: /Use V3/ }).count(), 0)
+  assert.equal(probes.length, 4)
+})
+
 test('screen-flow export keeps the return arrow and its label inside the captured image', async t => {
   const browser = await chromium.launch({ headless: true })
   t.after(() => browser.close())

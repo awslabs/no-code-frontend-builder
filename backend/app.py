@@ -187,6 +187,11 @@ def kiro_models():
     return jsonify(kiro_cli.list_kiro_models())
 
 
+@app.route('/api/kiro/engine-capabilities', methods=['GET'])
+def kiro_engine_capabilities():
+    return jsonify(kiro_cli.generation_engine_capabilities())
+
+
 @app.route('/api/kiro/ide-status', methods=['GET'])
 def kiro_ide_status():
     return jsonify(kiro_ide.kiro_ide_status())

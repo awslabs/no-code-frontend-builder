@@ -71,6 +71,7 @@ class TestRouteCompleteness:
         '/api/health',
         '/api/logs/download',
         '/api/kiro/agents',
+        '/api/kiro/engine-capabilities',
         '/api/kiro/ide-status',
         '/api/settings',
         '/api/projects/<project_id>/settings',
@@ -140,8 +141,9 @@ class TestRouteCompleteness:
         # 68 after mock-props was removed, +1 for GET design-critique (the
         # saved review; POST on the same path runs a new one), +1 for the
         # debug-mode log download, -1 for the removed standalone HTML export,
-        # +1 for authenticated desktop shutdown cleanup.
-        assert len(registered) == 70
+        # +1 for authenticated desktop shutdown cleanup and +1 for the
+        # on-demand generation engine capability probe.
+        assert len(registered) == 71
 
     def test_mock_props_route_is_gone(self, client):
         # The builder's Components panel no longer previews with generated

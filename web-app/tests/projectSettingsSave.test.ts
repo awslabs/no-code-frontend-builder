@@ -3,11 +3,17 @@
 
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { DEFAULT_SETTINGS, changedSettings, projectSettingsPatch, type Settings } from '../src/lib/settings.ts'
+import { DEFAULT_SETTINGS, changedSettings, pickBuildSettings, projectSettingsPatch, type Settings } from '../src/lib/settings.ts'
 
 // The project dialog was opened with an earlier read: All tools and an agent,
 // granted to a folder that has since been replaced outside the app.
 const opened: Settings = { ...DEFAULT_SETTINGS, tool_trust: 'all_tools', agent: 'builder' }
+
+test('the app generation engine is not inherited by build payloads or project settings saves', () => {
+  const defaults = { ...DEFAULT_SETTINGS, generation_engine: 'v3' as const }
+  assert.deepEqual(pickBuildSettings(defaults), pickBuildSettings(DEFAULT_SETTINGS))
+  assert.deepEqual(projectSettingsPatch(DEFAULT_SETTINGS, defaults, null), {})
+})
 
 test('a save sends only the fields the user changed, never the trust it was opened with', () => {
   const next = { ...opened, theme_mode: 'light' as const }

@@ -14,10 +14,12 @@ import {
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { api, type KiroEngineCapabilities } from '@/lib/api'
 import {
   COMPONENT_LIB_LABELS,
   DEFAULT_BRAND_COLORS,
   EFFORT_LABELS,
+  type AppSettings,
   type BrandColors,
   type ComponentLib,
   type KiroAgent,
@@ -29,19 +31,18 @@ import {
   type ToolTrust,
 } from '@/lib/settings'
 
-interface SettingsPanelProps {
+type SettingsPanelProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** 'app' edits the defaults new projects inherit; 'project' edits one project. */
-  scope: 'app' | 'project'
   projectName?: string
-  value: Settings
   options: SettingsOptions
   models: KiroModel[]
   agents: KiroAgent[]
-  /** Persist the full settings object. Reject to show an error. */
-  onSave: (next: Settings) => Promise<void>
-}
+} & (
+  | { scope: 'app'; apiUrl: string; value: AppSettings; onSave: (next: AppSettings) => Promise<void> }
+  | { scope: 'project'; apiUrl?: never; value: Settings; onSave: (next: Settings) => Promise<void> }
+)
 
 const SELECT_TRIGGER = 'h-9 bg-surface-1 border-line-2 text-[13px] text-fg-85 focus:ring-0 focus:border-violet-400/40'
 const SELECT_CONTENT = 'bg-elevated border-line-2 rounded-lg max-h-72'
@@ -70,6 +71,7 @@ export function SettingsPanel({
   open,
   onOpenChange,
   scope,
+  apiUrl,
   projectName,
   value,
   options,
@@ -77,11 +79,25 @@ export function SettingsPanel({
   agents,
   onSave,
 }: SettingsPanelProps) {
-  const [draft, setDraft] = useState<Settings>(value)
+  const [draft, setDraft] = useState<Settings & Partial<Pick<AppSettings, 'generation_engine'>>>(value)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // An experimental tool-trust preset is confirmed before it is applied.
   const [confirmTrust, setConfirmTrust] = useState<ToolTrust | null>(null)
+  const [capability, setCapability] = useState<KiroEngineCapabilities | null>(null)
+  useEffect(() => {
+    if (!open || scope !== 'app') {
+      setCapability(null)
+      return
+    }
+    const controller = new AbortController()
+    api.kiro.engineCapabilities(apiUrl, controller.signal).then(result => {
+      if (!controller.signal.aborted) setCapability(result)
+    }).catch(() => {
+      if (!controller.signal.aborted) setCapability({ v3: false, version: null })
+    })
+    return () => controller.abort()
+  }, [apiUrl, open, scope])
 
   // Reset the draft whenever the dialog opens with a new value. The error is
   // cleared only on opening: a failed project save can reload the value
@@ -98,11 +114,17 @@ export function SettingsPanel({
   const patchBrand = (key: keyof BrandColors, color: string) =>
     patch({ brand_colors: { ...brand, [key]: color } })
 
+  const isApp = scope === 'app'
+  const useV3 = isApp && draft.generation_engine === 'v3'
+  const compatible = draft.agent === '' && draft.tool_trust === 'files_and_shell'
+  const canEnableV3 = capability?.v3 === true && compatible
   const handleSave = async () => {
+    if (useV3 && !canEnableV3) return
     setSaving(true)
     setError(null)
     try {
-      await onSave(draft)
+      if (scope === 'app') await onSave({ ...draft, generation_engine: useV3 ? 'v3' : 'v2' })
+      else await onSave(draft)
       onOpenChange(false)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to save settings')
@@ -110,8 +132,6 @@ export function SettingsPanel({
       setSaving(false)
     }
   }
-
-  const isApp = scope === 'app'
 
   return (
     <>
@@ -164,11 +184,31 @@ export function SettingsPanel({
             </Select>
           </Field>
 
-          <Field icon={Bot} label="Agent" hint="A kiro-cli agent profile from ~/.kiro/agents.">
-            <Select value={draft.agent || 'default'} onValueChange={v => patch({ agent: v === 'default' ? '' : v })}>
-              <SelectTrigger className={SELECT_TRIGGER}><SelectValue /></SelectTrigger>
+          {isApp && (
+            <Field icon={Cpu} label="Generation engine" hint="New projects only. V2 is the default.">
+              <label className="flex items-center gap-2 py-2 text-[13px] text-fg-85">
+                <input type="checkbox" className="accent-violet-500" checked={useV3}
+                  disabled={!useV3 && !canEnableV3} aria-describedby="generation-engine-status"
+                  onChange={e => {
+                    const engine = e.currentTarget.checked ? 'v3' : 'v2'
+                    setDraft(d => ({ ...d, generation_engine: engine }))
+                  }} />
+                Use V3 for new projects
+              </label>
+              <p id="generation-engine-status" role="status" className="text-[11px] text-fg-50">
+                {capability === null ? 'Checking Kiro CLI support…'
+                  : !capability.v3 ? <>V3 is unavailable{capability.version ? ` in Kiro CLI ${capability.version}` : ''}.
+                    {capability.reason && ` ${capability.reason}`}{useV3 && ' Uncheck to use V2.'}</>
+                  : !compatible ? 'Choose Default agent and Files and shell only to enable V3.'
+                  : 'V3 uses a files-only profile for generation. Shell, MCP and web tools are off.'}
+              </p>
+            </Field>
+          )}
+          <Field icon={Bot} label="Agent" hint={useV3 ? 'V3 uses its files-only profile.' : 'A kiro-cli agent profile from ~/.kiro/agents.'}>
+            <Select disabled={useV3} value={draft.agent || 'default'} onValueChange={v => patch({ agent: v === 'default' ? '' : v })}>
+              <SelectTrigger aria-label="Agent" className={SELECT_TRIGGER}><SelectValue /></SelectTrigger>
               <SelectContent position="popper" className={SELECT_CONTENT}>
-                <SelectItem value="default">Default agent</SelectItem>
+                <SelectItem value="default">{useV3 ? 'Files-only generation profile' : 'Default agent'}</SelectItem>
                 {agents.map(a => (
                   <SelectItem key={a.name} value={a.name}>
                     {a.name}{a.default ? ' · kiro default' : ''}{a.scope === 'Workspace' ? ' · workspace' : ''}
@@ -185,6 +225,7 @@ export function SettingsPanel({
                   <input
                     type="radio"
                     name="tool_trust"
+                    disabled={useV3}
                     className="mt-1 accent-violet-500"
                     checked={draft.tool_trust === p.id}
                     onChange={() => {
@@ -193,8 +234,8 @@ export function SettingsPanel({
                     }}
                   />
                   <span>
-                    <span className="block text-[13px] text-fg-90">{p.label}</span>
-                    <span className="block text-[11px] text-fg-45">{p.description}</span>
+                    <span className="block text-[13px] text-fg-90">{useV3 && p.id === 'files_and_shell' ? 'Files only during generation' : p.label}</span>
+                    <span className="block text-[11px] text-fg-45">{useV3 && p.id === 'files_and_shell' ? 'Shell commands are not enabled for V3 generation.' : p.description}</span>
                   </span>
                 </label>
               ))}
@@ -296,7 +337,7 @@ export function SettingsPanel({
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving} className="border-line-3 bg-transparent text-fg-80 hover:bg-surface-3 hover:text-fg">
             Cancel
           </Button>
-          <Button onClick={handleSave} disabled={saving} className="bg-violet-600 hover:bg-violet-700 text-white">
+          <Button onClick={handleSave} disabled={saving || (useV3 && !canEnableV3)} className="bg-violet-600 hover:bg-violet-700 text-white">
             {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Save'}
           </Button>
         </DialogFooter>

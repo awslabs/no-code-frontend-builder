@@ -66,19 +66,21 @@ A base agent's own ``deniedCommands`` (shell) and ``deniedPaths`` (file tools)
 are preserved and merged with a built-in block list (``rm`` outside the
 project, ``sudo``, ``git push``, ``npm publish``); deny rules only tighten.
 
-``permissions.rules`` (the Kiro IDE 1.0 / CLI V3 format) is deliberately
-neither copied from a base agent nor written: kiro-cli 2.x ignores the block,
-but a V3 engine would honour it, and a copied ``fs_write`` allow rule would let
-writes escape the project scope this agent exists to enforce.
+The V2 renderings neither copy nor write ``permissions.rules``. First
+generation on V3 uses a separate files-only profile, built from scratch by
+``ensure_v3_generation_agent``. It does not translate or inherit a base agent.
 """
 
 import json
+import os
 import re
+import stat
 from pathlib import Path
 
 from config import logger
 from global_agent_config import (
-    AgentConfigError, load_global_agent, read_mcp_server_names, workspace_mcp_json_files,
+    AgentConfigError, global_agent_directory, load_global_agent, read_mcp_server_names,
+    workspace_mcp_json_files,
 )
 from platform_utils import USE_WSL, windows_to_wsl_path
 from safe_write import ensure_unlinked_dir, write_text_atomic
@@ -101,8 +103,8 @@ READ_ONLY_SUFFIX = '-readonly'
 #   - trustAllTools / allowedTools pre-approve tools regardless of path;
 #   - permissions is the IDE 1.0 / CLI V3 capability block, ignored by kiro-cli
 #     2.x but honoured by a V3 engine, where a copied fs_write allow rule would
-#     let writes escape the project. The app writes its own allowedTools (under
-#     the all_tools preset) after this strip; it never emits a permissions block.
+#     let writes escape the project. The V2 renderer writes its own allowedTools
+#     (under the all_tools preset) after this strip.
 _BLANKET_TRUST_FIELDS = ('trustAllTools', 'allowedTools', 'permissions')
 
 # Must equal settings_service.TOOL_TRUST_ALL (asserted in the unit tests).
@@ -334,14 +336,168 @@ def ensure_project_agent(project_path: Path, settings: dict | None,
     try:
         agent = render_project_agent(project_path, settings, default_agent_name=default_agent_name,
                                      read_only=read_only)
-        rendered = json.dumps(agent, indent=2, ensure_ascii=False) + '\n'
-        ensure_unlinked_dir(target.parent, project_path)
-        require_unlinked_project_path(target, project_path)
-        # is_file() is False for a FIFO or device, which is then refused by
-        # write_text_atomic instead of being read (a FIFO read would block).
-        if not target.is_file() or target.read_text(encoding='utf-8') != rendered:
-            write_text_atomic(target, rendered, root=project_path)
+        _write_agent_if_changed(project_path, target, agent)
     except OSError as exc:
         logger.warning('project_agent: could not prepare %s: %s', target, exc)
         return None
     return str(agent['name'])
+
+
+def _write_agent_if_changed(project_path: Path, target: Path, agent: dict) -> None:
+    rendered = json.dumps(agent, indent=2, ensure_ascii=False) + '\n'
+    ensure_unlinked_dir(target.parent, project_path)
+    require_unlinked_project_path(target, project_path)
+    # Never open a FIFO or device for comparison; the atomic writer refuses it.
+    if not target.is_file() or target.read_text(encoding='utf-8') != rendered:
+        write_text_atomic(target, rendered, root=project_path)
+
+
+def _has_standalone_hooks(directory: Path) -> bool:
+    # V3 discovers standalone hooks independently of the profile's inline hooks.
+    # Refuse an indeterminate or linked hooks directory without reading its files.
+    if directory.is_symlink() or (hasattr(directory, 'is_junction') and directory.is_junction()):
+        return True
+    try:
+        return next(directory.iterdir(), None) is not None
+    except FileNotFoundError:
+        return False
+
+
+def _unrestricted_file_profile(profile: dict) -> bool:
+    # Only recognize fields whose meaning we can preserve by offering fewer
+    # tools. Never infer intent from a prompt, policy, or an unknown field.
+    empty_fields: dict[str, tuple[object, ...]] = {
+        'prompt': ('',), 'model': ('',), 'resources': ([],), 'hooks': ({}, []),
+        'excludedTools': ([],), 'mcpServers': ({},), 'permissions': ({}, {'rules': []}),
+    }
+    flags = {'includeMcpJson', 'useLegacyMcpJson', 'includePowers'}
+    if (profile.get('tools') != ['*'] or not isinstance(profile.get('description', ''), str)
+            or profile.keys() - ({'name', 'description', 'tools', 'toolsSettings'} | empty_fields.keys() | flags)
+            or any(profile[k] not in empty_fields[k] for k in empty_fields if k in profile)
+            or any(profile[k] is not False for k in flags if k in profile)):
+        return False
+    # V3 denies *all* shell calls. Recognized shell-only command rules are
+    # therefore preserved by a stronger deny; file-tool settings are not.
+    tool_settings = profile.get('toolsSettings', {})
+    if not isinstance(tool_settings, dict) or tool_settings.keys() - {'shell'}:
+        return False
+    shell = tool_settings.get('shell', {})
+    return (isinstance(shell, dict) and not (shell.keys() - {'allowedCommands', 'deniedCommands'})
+            and all(isinstance(v, list) and all(isinstance(s, str) for s in v) for v in shell.values()))
+
+
+def _unique_json_fields(pairs: list) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate profile field')
+    return result
+
+
+def v3_default_agent_compatible(name: str) -> bool:
+    """Can V3 replace this implicit global default without dropping a restriction?
+
+    An empty string means the CLI verified that no default is configured.
+    Failures return False, without logging personal configuration. This check
+    performs no CLI/model lookup on the supported native platform and never writes.
+    """
+    if USE_WSL or not isinstance(name, str) or (name and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name)):
+        return False
+    try:
+        directory = global_agent_directory()
+        kiro_home = os.environ.get('KIRO_HOME')
+        if kiro_home and Path(kiro_home).resolve() != directory.parent.resolve():
+            return False
+        require_unlinked_project_path(directory.parent / 'hooks', directory.parent.parent)
+        if _has_standalone_hooks(directory.parent / 'hooks'):
+            return False
+        if not name:
+            return True
+        if os.environ.get('KIRO_AGENT_CONFIG_DIR'):
+            return False  # The normal global lookup cannot attest an alternate directory.
+
+        # Global profiles can declare a name different from their filename.
+        # Read each candidate once; unlike the V2 loader, an unreadable or
+        # ambiguous identity cannot be skipped or resolved by directory order.
+        require_unlinked_project_path(directory, directory.parent.parent)
+        selected = None
+        for path in directory.iterdir():
+            suffix = path.suffix.casefold()
+            if suffix == '.md':
+                return False
+            if suffix != '.json':
+                continue
+            if path.suffix != '.json' or not stat.S_ISREG(path.lstat().st_mode):
+                return False
+            data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_json_fields)
+            if not isinstance(data, dict):
+                return False
+            identity = data.get('name', path.stem)
+            if not isinstance(identity, str) or not identity:
+                return False
+            if identity.casefold() == name.casefold() or path.stem.casefold() == name.casefold():
+                if selected is not None or identity != name or path.stem != name:
+                    return False
+                selected = data
+        return selected is not None and _unrestricted_file_profile(selected)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def ensure_v3_generation_agent(project_path: Path, settings: dict | None, *,
+                               default_agent_name: str | None = None) -> str | None:
+    """Prepare the files-only agent for a fresh V3 build with this workspace as cwd.
+
+    The caller selects the engine and supplies validated settings. An implicit
+    global default is checked, never copied; an explicitly selected agent
+    must not be substituted, even if it looks unrestricted.
+    """
+    settings = settings or {}
+    if (settings.get('agent') not in (None, '')
+            or settings.get('tool_trust', 'files_and_shell') != 'files_and_shell'):
+        return None
+    model = settings.get('model')
+    if model not in (None, '') and (not isinstance(model, str)
+                                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', model)):
+        return None
+    if not v3_default_agent_compatible('' if default_agent_name is None else default_agent_name):
+        return None
+
+    name = agent_name_for(project_path) + '-v3-generated'
+    target = project_path / AGENT_DIR / f'{name}.json'
+    # Use V3's workspace anchor, not an unanchored glob or a path interpolated
+    # into one. The complementary deny still applies if another scope allows.
+    rules: list[dict] = []
+    for capability in ('fs_read', 'fs_write'):
+        rules.append({'capability': capability, 'effect': 'deny', 'exclude': ['./**']})
+        rules.append({'capability': capability, 'effect': 'allow', 'match': ['./**']})
+    rules.append({'capability': 'fs_write', 'effect': 'deny', 'match': ['./.kiro/**']})
+    for capability in ('shell', 'mcp', 'web_fetch', 'web_search', 'subagent',
+                       'skill', 'power', 'context', 'diagnostics', 'sandbox_network'):
+        rules.append({'capability': capability, 'effect': 'deny'})
+    agent = {
+        'name': name,
+        'description': 'Edit workspace files for the initial application build.',
+        'tools': ['read_file', 'list_directory', 'fs_write', 'str_replace'],
+        'permissions': {'rules': rules},
+        'includeMcpJson': False,
+        'includePowers': False,
+    }
+    if model:
+        agent['model'] = model
+    try:
+        global_dir = global_agent_directory()
+        kiro_home = os.environ.get('KIRO_HOME')
+        if kiro_home and Path(kiro_home).resolve() != global_dir.parent.resolve():
+            return None  # Cannot establish which global hooks directory V3 will load.
+        config_dir = os.environ.get('KIRO_AGENT_CONFIG_DIR')
+        if config_dir and (not Path(config_dir).is_absolute() or Path(config_dir).resolve() != target.parent.resolve()):
+            return None  # A directory override can skip workspace agent discovery.
+        local_hooks = require_unlinked_project_path(project_path / '.kiro' / 'hooks', project_path)
+        if (global_dir.resolve().is_relative_to(project_path.resolve())
+                or _has_standalone_hooks(global_dir.parent / 'hooks') or _has_standalone_hooks(local_hooks)):
+            return None
+        _write_agent_if_changed(project_path, target, agent)
+    except (AgentConfigError, OSError, RuntimeError, UnicodeError) as exc:
+        logger.warning('project_agent: could not prepare the V3 generation agent: %s', exc)
+        return None
+    return name

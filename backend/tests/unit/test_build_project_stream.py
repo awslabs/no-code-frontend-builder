@@ -904,3 +904,46 @@ def test_build_logs_the_brief_and_kiros_reply_with_v0(build_env):
     assert entry['request'] == 'a product analytics dashboard'
     assert entry['version'] == 0
     assert entry['reply'] == 'Building the app now.'  # prose only: no [tool] or CLI noise lines
+
+
+def test_v3_generation_leaves_no_v3_thread_for_v2_reflection_or_chat(build_env, monkeypatch):
+    from pathlib import Path
+    import kiro_cli
+    monkeypatch.setattr(kiro_integration, 'get_app_settings',
+                        lambda: {**settings_service.BUILTIN_DEFAULTS, 'generation_engine': 'v3'})
+    monkeypatch.setattr(kiro_cli, 'generation_engine_capabilities', lambda: {'v3': True})
+    monkeypatch.setattr(kiro_cli, 'list_kiro_sessions', lambda cwd: pytest.fail('unexpected V3 session lookup'))
+
+    def generate(prompt, cwd, app_state, **kwargs):
+        assert kwargs['v3_generation'] and 'file tools only' in prompt
+        (Path(cwd) / 'src' / 'App.tsx').write_text('export default () => "built"', encoding='utf-8')
+        yield 'Created your app.'
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', generate)
+    state = AppState()
+    events = _run({'name': 'New App', 'requirements': 'an app'}, state)
+    assert events[-1]['status'] == 'complete'
+    project = state.get_project('new-app')
+    assert project is not None and 'kiro_session_id' not in project
+    assert build_env.reflection_calls[0]['resume_id'] is None
+
+
+def test_v3_text_only_answer_does_not_register_template_as_a_completed_build(build_env, monkeypatch):
+    import kiro_cli
+    monkeypatch.setattr(kiro_integration, 'get_app_settings',
+                        lambda: {**settings_service.BUILTIN_DEFAULTS, 'generation_engine': 'v3'})
+    monkeypatch.setattr(kiro_cli, 'generation_engine_capabilities', lambda: {'v3': True})
+    state = AppState()
+    events = _run({'name': 'New App', 'requirements': 'an app'}, state)
+    assert 'without changing the frontend source' in events[-1]['error']
+    assert state.get_project('new-app') is None
+
+
+def test_v3_unsupported_fails_before_reservation_or_npm(build_env, monkeypatch):
+    import kiro_cli
+    monkeypatch.setattr(kiro_integration, 'get_app_settings',
+                        lambda: {**settings_service.BUILTIN_DEFAULTS, 'generation_engine': 'v3'})
+    monkeypatch.setattr(kiro_cli, 'generation_engine_capabilities', lambda: {'v3': False})
+    state = AppState()
+    events = _run({'name': 'New App', 'requirements': 'an app'}, state)
+    assert 'Switch generation back to V2' in events[-1]['error']
+    assert not build_env.kiro_calls and not list(build_env.projects.iterdir())
