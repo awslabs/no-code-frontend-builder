@@ -1624,6 +1624,17 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.locator('[data-slot="dialog-overlay"]').click({ position: { x: 8, y: 8 } })
     await diffDialog.waitFor({ state: 'detached' })
     assert.equal(diffRequests, 2)
+
+    // Regression: the current version's button was disabled. It now shows what the
+    // current version changed, by comparing the version just before it (v1) with current.
+    const changes = page.getByTitle('Show changes from v1')
+    assert.equal(await changes.isEnabled(), true)
+    await changes.click()
+    await diffDialog.waitFor()
+    await page.getByText('+new line', { exact: true }).waitFor()
+    assert.equal(diffRequests, 3)
+    await page.keyboard.press('Escape')
+    await diffDialog.waitFor({ state: 'detached' })
     assert.deepEqual(errors, [])
     await page.close()
   })
@@ -2176,6 +2187,8 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     let zipMode: 'slow-ok' | 'fail' = 'slow-ok'
     let releaseZip: () => void = () => {}
     let releaseHandoff: () => void = () => {}
+    let handoffFails = false
+    const chatMessages: string[] = []
     await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
       const path = new URL(route.request().url()).pathname
       const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
@@ -2189,7 +2202,13 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
         }
       } else if (path.endsWith('/generate-handoff')) {
         await new Promise<void>(resolve => { releaseHandoff = resolve })
-        await route.fulfill({ body: `data: ${JSON.stringify({ status: 'complete', files: ['HANDOFF.md', '.kiro/steering/project.md', 'TRANSCRIPT.md'] })}\n\n`, contentType: 'text/event-stream', headers: cors })
+        const event = handoffFails ? { error: 'Generation failed: kiro-cli exited 1' }
+          : { status: 'complete', files: ['HANDOFF.md', '.kiro/steering/project.md', 'TRANSCRIPT.md'] }
+        await route.fulfill({ body: `data: ${JSON.stringify(event)}\n\n`, contentType: 'text/event-stream', headers: cors })
+      } else if (path.endsWith('/chat')) {
+        chatMessages.push((route.request().postDataJSON() as unknown as { message: string }).message)
+        const sse = [{ type: 'file_write', file: 'src/App.tsx' }, { status: 'complete', changed: true }]
+        await route.fulfill({ body: sse.map(e => `data: ${JSON.stringify(e)}\n\n`).join(''), contentType: 'text/event-stream', headers: cors })
       } else if (path.endsWith('/transcript')) await json({ markdown: '# shop transcript\n' })
       else if (path === '/api/projects') await json([{ id: 'shop', name: 'shop' }])
       else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
@@ -2231,24 +2250,62 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     assert.equal(await buildingRow().count(), 0)
     assert.deepEqual(await downloads(), ['shop.zip'])
 
-    // Generate handoff bundle: ~2 minutes of SSE generation used to show
-    // nothing at all until it finished (its only log line was a 'detail'
-    // entry, which renders collapsed under the NEXT entry). Now a status row
-    // appears at once and is replaced by the result.
+    // Generate handoff bundle: minutes of SSE generation. It is a side run
+    // beside the chat, so its progress and result are a notification, not
+    // chat entries that make the chat look busy, and it leaves a hidden chat
+    // hidden.
     await page.getByTitle('Actions').click()
     // The standalone HTML export was removed: it never produced a file that
     // opens on its own.
     assert.equal(await page.getByRole('button', { name: /standalone HTML/i }).count(), 0)
+    const chatPanel = page.locator('#chat-panel')
+    const notice = page.getByRole('status').filter({ hasText: /handoff bundle/i })
+    await page.getByRole('button', { name: 'Hide chat', exact: true }).click()
+    await chatPanel.waitFor({ state: 'hidden' })
+    await page.getByTitle('Actions').click()
     await page.getByRole('button', { name: 'Generate handoff bundle', exact: true }).click()
-    await page.getByText(/Generating handoff bundle/).waitFor()
+    await notice.getByText('Generating handoff bundle…', { exact: true }).waitFor()
+    await notice.getByText('This takes a few minutes. You can keep chatting.', { exact: true }).waitFor()
+    assert.equal(await chatPanel.isVisible(), false, 'a hidden chat stays hidden')
+
+    // Chatting while it runs works: the composer is enabled, the edit
+    // completes, and the handoff notice stays up and out of the chat log.
+    await page.getByRole('button', { name: 'Show chat', exact: true }).click()
+    const composer = page.getByPlaceholder('Make the header blue...')
+    assert.equal(await composer.isDisabled(), false)
+    await composer.fill('Make the header blue')
+    await page.getByTitle('Build', { exact: true }).click()
+    await page.getByText('✓ Modified: App.tsx', { exact: true }).waitFor()
+    assert.deepEqual(chatMessages, ['Make the header blue'])
+    assert.equal(await notice.isVisible(), true)
+    assert.equal(await chatPanel.getByText(/handoff/i).count(), 0)
+    await page.getByTitle('Actions').click()
+    assert.equal(await page.getByRole('button', { name: 'Generate handoff bundle', exact: true }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+
     releaseHandoff()
-    await page.getByText('✓ Created HANDOFF.md, .kiro/steering/project.md, TRANSCRIPT.md', { exact: true }).waitFor()
-    assert.equal(await page.getByText(/Generating handoff bundle/).count(), 0)
+    await notice.getByText('Handoff bundle ready', { exact: true }).waitFor()
+    await notice.getByText('Created HANDOFF.md, .kiro/steering/project.md, TRANSCRIPT.md', { exact: true }).waitFor()
+    assert.equal(await chatPanel.getByText(/handoff|Created HANDOFF/i).count(), 0)
+    await page.getByRole('button', { name: 'Dismiss handoff notice', exact: true }).click()
+    assert.equal(await notice.count(), 0)
+
+    // A failure is an alert that stays until dismissed, also outside the chat.
+    handoffFails = true
+    await page.getByTitle('Actions').click()
+    await page.getByRole('button', { name: 'Generate handoff bundle', exact: true }).click()
+    await notice.getByText('Generating handoff bundle…', { exact: true }).waitFor()
+    releaseHandoff()
+    const failure = page.getByRole('alert').filter({ hasText: 'Handoff bundle failed' })
+    await failure.getByText('Generation failed: kiro-cli exited 1', { exact: true }).waitFor()
+    assert.equal(await chatPanel.getByText(/Generation failed/).count(), 0)
+    await page.getByRole('button', { name: 'Dismiss handoff notice', exact: true }).click()
+    assert.equal(await failure.count(), 0)
 
     // The handoff item explains what it writes on hover.
     await page.getByTitle('Actions').click()
     await page.getByRole('button', { name: 'Generate handoff bundle', exact: true }).hover()
-    await page.getByRole('tooltip').getByText(/Writes HANDOFF\.md .* Kiro IDE/).waitFor()
+    await page.getByRole('tooltip').getByText(/Writes HANDOFF\.md .* Kiro IDE\. Takes a few minutes\. You can keep chatting while it runs\./).waitFor()
 
     // The transcript downloads as a Markdown file. It used to go to the
     // clipboard, which the desktop app's permission policy denies.

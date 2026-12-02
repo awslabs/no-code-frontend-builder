@@ -246,6 +246,13 @@ function App() {
   // stream can never write into the next project's state. The build stream is
   // deliberately NOT tracked here — it survives navigation via the session.
   const projectStreamsRef = useRef<Set<AbortController>>(new Set())
+  // The handoff bundle takes minutes and runs beside the chat: it is a side
+  // run that never touches the project's Kiro thread, so edits and Ask keep
+  // working. Its progress and result are a notification, not chat entries,
+  // so the chat never looks busy while it runs. The run id drops the result
+  // of a run that was replaced or abandoned by leaving the project.
+  const [handoffTask, setHandoffTask] = useState<{ status: 'running' | 'done' | 'error'; detail: string } | null>(null)
+  const handoffRunRef = useRef(0)
   const projectStreamSignal = () => {
     const controller = new AbortController()
     projectStreamsRef.current.add(controller)
@@ -254,6 +261,8 @@ function App() {
   const abortProjectStreams = () => {
     projectStreamsRef.current.forEach(c => c.abort())
     projectStreamsRef.current.clear()
+    handoffRunRef.current++
+    setHandoffTask(null)
     setCritiqueFindings([])
     setCritiqueLoading(false)
     setCritiqueStartedAt(null)
@@ -2040,9 +2049,9 @@ function App() {
     }
   }
 
-  // One long-running action at a time (an export, a handoff bundle) shows a
-  // live status row under the chat log. It is state, not a log entry, so it
-  // is never persisted with the conversation and disappears when the work ends.
+  // A running export shows a live status row under the chat log. It is state,
+  // not a log entry, so it is never persisted with the conversation and
+  // disappears when the work ends.
   const [backgroundTask, setBackgroundTask] = useState<{ label: string } | null>(null)
 
   /** Download a server-built file, reporting progress and failure in the log. */
@@ -2061,6 +2070,42 @@ function App() {
   }
 
   const exportProject = () => runExport('/export-zip', `${currentProjectId}.zip`, 'Export source code as ZIP')
+
+  const generateHandoff = async () => {
+    if (!currentProjectId) return
+    if (!(await ensureKiroAuth())) return
+    setActionsOpen(false)
+    const run = ++handoffRunRef.current
+    setHandoffTask({ status: 'running', detail: 'This takes a few minutes. You can keep chatting.' })
+    let result: { status: 'done' | 'error'; detail: string } | null = null
+    try {
+      const response = await api.chat.generateHandoffStream(API_URL, currentProjectId, projectStreamSignal().signal)
+      await readSseStream<StreamEvent>(response, data => {
+        if (data.status === 'complete') {
+          result = { status: 'done', detail: `Created ${data.files?.length ? data.files.join(', ') : 'HANDOFF.md'}` }
+        }
+        if (data.error) result = { status: 'error', detail: data.error }
+      })
+      result ??= { status: 'error', detail: 'Generation stopped before it finished. No handoff files were reported.' }
+    } catch (error) {
+      if (isAbort(error)) return
+      result = { status: 'error', detail: error instanceof Error ? error.message : String(error) }
+    } finally {
+      if (handoffRunRef.current === run) setHandoffTask(result)
+    }
+    // Minutes later the user may be in another window.
+    if (handoffRunRef.current === run && window.noCodeFrontendBuilder?.showNotification) {
+      window.noCodeFrontendBuilder.showNotification(
+        result.status === 'done' ? 'Handoff bundle ready' : 'Handoff bundle failed', result.detail)
+    }
+  }
+
+  // A finished handoff notice clears itself; a failure stays until dismissed.
+  useEffect(() => {
+    if (handoffTask?.status !== 'done') return
+    const timer = setTimeout(() => setHandoffTask(task => (task === handoffTask ? null : task)), 10_000)
+    return () => clearTimeout(timer)
+  }, [handoffTask])
 
   const doCapture = async () => {
     if (!currentProjectId || !previewUrl || !window.noCodeFrontendBuilder?.captureScreenshot || !iframeRef.current) {
@@ -2378,12 +2423,16 @@ function App() {
                   </button>
                   {actionsOpen && (
                     <div className="absolute right-0 top-full mt-2 w-64 bg-elevated border border-violet-500/15 rounded-xl shadow-2xl shadow-black/20 z-10 py-1.5 backdrop-blur-xl"
-                      // Choosing an action shows a hidden chat: exports, the handoff bundle
-                      // and the rest report progress and results in the chat log. Bubble
+                      // Choosing an action shows a hidden chat: exports and the rest report
+                      // progress and results in the chat log. The handoff bundle reports in
+                      // a notification instead, so it leaves the chat as it was. Bubble
                       // phase on purpose: showing the chat moves this menu into the chat
                       // header, and a capture-phase update would re-render before the
                       // item's own onClick ran, so the action would be lost.
-                      onClick={e => { if ((e.target as HTMLElement).closest('button')) setChatCollapsed(false) }}
+                      onClick={e => {
+                        const item = (e.target as HTMLElement).closest('button')
+                        if (item && !item.hasAttribute('data-keeps-chat-hidden')) setChatCollapsed(false)
+                      }}
                     >
                       <button
                         onClick={generateSpec}
@@ -2408,32 +2457,9 @@ function App() {
                       <Tooltip>
                       <TooltipTrigger asChild>
                       <button
-                        onClick={async () => {
-                          if (!currentProjectId) return
-                          if (!(await ensureKiroAuth())) return
-                          setActionsOpen(false)
-                          // Generation takes a minute or two. The old "Generating…"
-                          // line was a 'detail' entry, which renders only collapsed
-                          // under the NEXT entry — so nothing showed until it finished.
-                          setBackgroundTask({ label: 'Generating handoff bundle' })
-                          try {
-                            const response = await api.chat.generateHandoffStream(API_URL, currentProjectId, projectStreamSignal().signal)
-                            await readSseStream<StreamEvent>(response, data => {
-                              if (data.status === 'complete') {
-                                const files = data.files?.length ? data.files.join(', ') : 'HANDOFF.md'
-                                setEditLogs(prev => [...prev, {type: 'complete', content: `✓ Created ${files}`}])
-                              }
-                              if (data.error) {
-                                setEditLogs(prev => [...prev, {type: 'error', content: data.error}])
-                              }
-                            })
-                          } catch (error) {
-                            if (!isAbort(error)) setEditLogs(prev => [...prev, {type: 'error', content: `Handoff generation failed: ${error}`}])
-                          } finally {
-                            setBackgroundTask(null)
-                          }
-                        }}
-                        disabled={!!backgroundTask}
+                        onClick={generateHandoff}
+                        disabled={handoffTask?.status === 'running'}
+                        data-keeps-chat-hidden
                         className="w-full px-4 py-2.5 text-left text-sm text-fg-80 hover:bg-surface-2 disabled:opacity-40 flex items-center gap-3 transition-colors"
                       >
                         <FileCode className="w-4 h-4 text-fuchsia-400" />
@@ -2441,7 +2467,7 @@ function App() {
                       </button>
                       </TooltipTrigger>
                       <TooltipContent side="left" className="bg-elevated border-line-2 text-fg text-xs max-w-[260px]">
-                        Writes HANDOFF.md (architecture and setup), a Kiro steering file and the chat transcript into the project, so a developer can pick it up in Kiro IDE.
+                        Writes HANDOFF.md (architecture and setup), a Kiro steering file and the chat transcript into the project, so a developer can pick it up in Kiro IDE. Takes a few minutes. You can keep chatting while it runs.
                       </TooltipContent>
                       </Tooltip>
                       <button
@@ -3825,6 +3851,40 @@ a { color: #6d28d9; }
                   </div>
                 )}
               </div>
+              {/* The handoff notice sits over the preview's corner, never over the chat
+                  composer, and hides during a screenshot (which captures the window
+                  over the preview). The zero-height anchor keeps the column's own
+                  positioning, which the tools panels measure, unchanged. */}
+              {handoffTask && !capturingMockups && (
+                <div className="relative h-0">
+                  <div
+                    role={handoffTask.status === 'error' ? 'alert' : 'status'}
+                    aria-live={handoffTask.status === 'error' ? undefined : 'polite'}
+                    className="absolute bottom-6 right-6 z-30 flex items-start gap-3 px-4 py-2.5 bg-elevated border border-line-2 rounded-xl text-sm shadow-xl max-w-[360px]"
+                  >
+                    {handoffTask.status === 'error' ? (
+                      <AlertTriangle className="w-4 h-4 mt-0.5 text-red-400 shrink-0" aria-hidden="true" />
+                    ) : handoffTask.status === 'done' ? (
+                      <CheckCircle className="w-4 h-4 mt-0.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Loader2 className="w-4 h-4 mt-0.5 text-violet-400 animate-spin shrink-0" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <span className="block text-fg-90">
+                        {handoffTask.status === 'error' ? 'Handoff bundle failed'
+                          : handoffTask.status === 'done' ? 'Handoff bundle ready'
+                          : 'Generating handoff bundle…'}
+                      </span>
+                      <span className="block text-[11px] text-fg-40 break-words">{handoffTask.detail}</span>
+                    </div>
+                    {handoffTask.status !== 'running' && (
+                      <button onClick={() => setHandoffTask(null)} className="text-fg-30 hover:text-fg-70 shrink-0" aria-label="Dismiss handoff notice">
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Chat Sidebar */}
@@ -3971,6 +4031,11 @@ a { color: #6d28d9; }
                     <div className="space-y-1.5">
                       {versions.map((v) => {
                         const KindIcon = VERSION_KIND_ICON[v.kind] || PenLine
+                        // The diff always compares a version with the current source, so the
+                        // current version's button compares the version just before it.
+                        const compareBase = v.is_current
+                          ? versions.reduce<typeof v | null>((best, o) => o.version < v.version && (!best || o.version > best.version) ? o : best, null)
+                          : v
                         const failed = v.kind === 'failed'
                         const busy = rewindingTo === v.timestamp
                         return (
@@ -4001,10 +4066,11 @@ a { color: #6d28d9; }
                                   </button>
                                 )}
                                 <button
-                                  onClick={() => loadDiff(v.timestamp)}
-                                  disabled={diffLoading || v.is_current}
+                                  onClick={() => { if (compareBase) loadDiff(compareBase.timestamp) }}
+                                  disabled={diffLoading || !compareBase}
                                   className="p-1 hover:bg-blue-500/20 rounded text-blue-400 disabled:opacity-30"
-                                  title={v.is_current ? 'This is the current version' : 'Compare with current'}
+                                  title={!compareBase ? 'No earlier version to compare'
+                                    : v.is_current ? `Show changes from v${compareBase.version}` : 'Compare with current'}
                                 >
                                   <FileSearch className="w-3.5 h-3.5" />
                                 </button>

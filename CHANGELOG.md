@@ -1,5 +1,20 @@
 # Changelog
 
+## [4.0.2] - 2026-12-02
+
+### Changed
+
+- Generating a handoff bundle reports its progress and result in a notice over
+  the preview, not in the chat, so the chat no longer looks busy while it runs.
+  You could always keep chatting during generation; the notice and the menu
+  item's tooltip now say so, and that it takes a few minutes. The desktop app
+  also shows a system notification when it finishes.
+
+### Fixed
+
+- The compare button on the current version in version history did nothing.
+  It now shows what the current version changed since the version before it.
+
 ## [4.0.1] - 2026-12-01
 
 - Default settings now offers V3 for the first build of a new project when
