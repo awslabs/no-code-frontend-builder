@@ -13630,8 +13630,8 @@ SOFTWARE.
 
 ### react-router and 1 more
 
-- react-router; version 7.18.3 -- https://github.com/remix-run/react-router
-- react-router-dom; version 7.18.3 -- https://github.com/remix-run/react-router
+- react-router; version 7.18.5 -- https://github.com/remix-run/react-router
+- react-router-dom; version 7.18.5 -- https://github.com/remix-run/react-router
 
 License: MIT
 

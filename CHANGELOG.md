@@ -1,5 +1,29 @@
 # Changelog
 
+## [4.0.3] - 2026-12-03
+
+### Security
+
+- New projects now use react-router-dom 7.18.5 and react-router 7.18.5 from
+  the generated-app template. This fixes GHSA-2rq8-3rm6-2w8f,
+  GHSA-qhgm-jj2j-75wj and GHSA-mjj8-rxh9-q8f5. Projects created by earlier
+  versions keep their own lockfile; to update one, run
+  `npm install react-router-dom@7.18.5` in its folder.
+- Build and development tools, which are not part of the installed app:
+  - cross-spawn 7.1.2 in the desktop and web app (GHSA-ghv9-86vm-4v8m).
+  - tar 8.1.0 in the desktop packaging tools, through an npm override,
+    because electron-builder and node-gyp still ask for tar 7. This fixes the
+    17 tar advisories reported against 7.5.22.
+  - minimatch 11.0.10 in the desktop and web app, through an npm override
+    that replaces only the affected 7.0.0 to 11.0.7 copies
+    (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4).
+
+### Changed
+
+- The macOS user guide bundled with the app now points to the signed
+  installer in the latest GitHub release, and lists the checks to run on the
+  download before opening it.
+
 ## [4.0.2] - 2026-12-02
 
 ### Changed
