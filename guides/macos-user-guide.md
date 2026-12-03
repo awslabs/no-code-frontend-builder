@@ -37,16 +37,34 @@ or discovery operation.
 
 ## Install
 
-This source release does not include a prebuilt DMG. To launch the desktop
-app directly on Apple silicon, follow [Develop Locally](../README.md#develop-locally)
-in the repository README. To build your own unsigned DMG, follow
-[Package for macOS](../README.md#package-for-macos). If you have a DMG:
+Download the DMG from the
+[latest release](https://github.com/awslabs/no-code-frontend-builder/releases/latest).
+It is for Apple silicon Macs running macOS 13 or later. There's no Intel Mac
+installer yet. The app and the disk image are signed with a Developer ID
+certificate, notarized by Apple, and stapled.
+
+To check the download before you open it, also download `SHA256SUMS` from the
+same release. Then run these commands in the folder that holds both files:
+
+```bash
+shasum -a 256 -c SHA256SUMS
+spctl -a -vv -t open --context context:primary-signature \
+  No-Code-Frontend-Builder-*-arm64.dmg
+```
+
+`spctl` should report `accepted` and `source=Notarized Developer ID`.
 
 1. Open the DMG.
 2. Drag `No-Code Frontend Builder.app` to Applications.
-3. Launch the application.
+3. Launch the application from Applications. If macOS asks whether to open an
+   app downloaded from the internet, choose **Open**.
 4. If macOS asks for Documents access, allow it so local projects can be
    stored and opened.
+
+To run the desktop app from source instead, follow
+[Develop Locally](../README.md#develop-locally) in the repository README. To
+build your own unsigned DMG, follow
+[Package for macOS](../README.md#package-for-macos).
 
 Projects are stored in:
 

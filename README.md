@@ -13,12 +13,13 @@ preview where you can request changes, point to the element you mean, and
 revisit earlier versions. You don't need to write code to shape the prototype,
 and you can export the React project when you're ready to develop it further.
 
-**Run from source on macOS.** This source release does not include a prebuilt
-installer. On an Apple silicon Mac, follow [Develop Locally](#develop-locally)
-to launch the desktop app, or [Package for macOS](#package-for-macos) to build
-your own unsigned DMG. The first build downloads public dependencies. No AWS
-credentials are needed. Install and sign in to Kiro CLI separately when
-you're ready to generate or edit a project.
+**Install on an Apple silicon Mac.** Download the signed DMG from the
+[latest release](https://github.com/awslabs/no-code-frontend-builder/releases/latest)
+and follow [Install](#install). To run from source instead, follow
+[Develop Locally](#develop-locally), or [Package for macOS](#package-for-macos)
+to build your own unsigned DMG. A source build downloads public dependencies
+the first time. No AWS credentials are needed. Install and sign in to Kiro CLI
+separately when you're ready to generate or edit a project.
 
 For a first build, try this in **Describe**: *Build a stockroom desk with
 three mock supplies. Show each supply's on-hand count and a Receive delivery
@@ -28,6 +29,33 @@ and check that only its count increases.
 The desktop app runs locally and does not collect telemetry. That does not
 mean AI features work offline: the app passes prompts and relevant project
 content to Kiro CLI for generation, edits, and import analysis.
+
+## Install
+
+The [latest release](https://github.com/awslabs/no-code-frontend-builder/releases/latest)
+has a DMG for Apple silicon Macs running macOS 13 or later. There's no Intel
+Mac or Windows installer yet.
+
+The app and the disk image are signed with a Developer ID certificate,
+notarized by Apple, and stapled.
+
+1. Download the DMG and `SHA256SUMS` from the latest release, then open the DMG.
+2. Drag **No-Code Frontend Builder** to **Applications**.
+3. Open it from Applications. If macOS asks whether to open an app
+   downloaded from the internet, choose **Open**.
+4. Install and sign in to [Kiro CLI](https://kiro.dev/docs/getting-started/installation/)
+   before your first AI build. You don't need to sign in just to open the
+   builder.
+
+To check the download yourself, run these commands in the folder that holds
+both files:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+spctl -a -vv -t open --context context:primary-signature No-Code-Frontend-Builder-*-arm64.dmg
+```
+
+`spctl` should report `accepted` and `source=Notarized Developer ID`.
 
 ## Features
 
@@ -47,6 +75,7 @@ content to Kiro CLI for generation, edits, and import analysis.
 - [Kiro CLI](https://kiro.dev/docs/getting-started/installation/), signed in
   with `kiro-cli login` for generation and chat. On Windows, install and sign
   in inside your default WSL distribution.
+- For the installer: an Apple silicon Mac running macOS 13 or later
 - For source development: Node.js 24 and Python 3.12 (the versions used in CI)
 
 The desktop app stores generated projects under your Documents folder:
