@@ -1,6 +1,6 @@
 {
   "name": "no-code-frontend-builder",
-  "version": "4.0.2",
+  "version": "4.0.3",
   "description": "No-code frontend builder powered by Kiro CLI",
   "main": "main.js",
   "scripts": {
@@ -141,6 +141,8 @@
     }
   },
   "overrides": {
-    "global-agent": "4.1.3"
+    "global-agent": "4.1.3",
+    "minimatch@>=7.0.0 <11.0.8": "11.0.10",
+    "tar": "8.1.0"
   }
 }
