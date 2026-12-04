@@ -390,7 +390,7 @@ def test_cleanup_after_an_outside_replacement_leaves_the_replacement(env, ending
     gen = kiro_integration.build_project_stream({'name': 'My App'}, state)()
     if ending == 'error':
         events = _events(list(gen))
-        assert events[-1] == {'error': 'reflection failed'}
+        assert events[-1] == {'error': kiro_integration.BUILD_FAILED_MESSAGE}
     else:
         for chunk in gen:
             if 'thinking...' in chunk:
@@ -462,7 +462,7 @@ def test_cleanup_still_removes_the_builds_own_partial_folder(env):
 
     env['hooks']['during_reflection'] = fail
 
-    assert _build(state)[-1] == {'error': 'reflection failed'}
+    assert _build(state)[-1] == {'error': kiro_integration.BUILD_FAILED_MESSAGE}
     assert not (env['projects'] / 'my-app').exists()
     assert project_catalog.get('my-app') is None
 

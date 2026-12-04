@@ -16,6 +16,7 @@ entries, close-at-every-event) live in test_build_cancel_cleanup.py; this
 module is the sequence- and side-effect-level characterization.
 """
 
+import errno
 import json
 import subprocess
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import pytest
 
 import code_validator
 import config
+import kiro_cli
 import kiro_integration
 import process_manager
 import project_files
@@ -457,9 +459,22 @@ def test_template_copy_failure_errors_and_cleans_up(build_env, monkeypatch):
     events = _run({'name': 'My App', 'requirements': 'an app'}, state)
 
     assert [_kind(e) for e in events] == ['setup', 'error']
-    assert 'template copy failed' in events[-1]['error']
+    # The OSError text stays in the log; the client gets the fixed message.
+    assert events[-1]['error'] == kiro_integration.BUILD_FAILED_MESSAGE
     assert state.get_project('my-app') is None
     assert not (build_env.projects / 'my-app').exists()
+
+
+def test_a_full_disk_tells_the_user_what_to_do(build_env, monkeypatch):
+    def disk_full(source, target, **kwargs):
+        raise OSError(errno.ENOSPC, 'No space left on device', str(target / 'src' / 'App.tsx'))
+
+    monkeypatch.setattr(kiro_integration.shutil, 'copytree', disk_full)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    assert events[-1] == {'error': 'Your disk is full. Free up space and try again.'}
+    assert state.get_project('my-app') is None
 
 
 def test_missing_npm_errors_and_cleans_up(build_env, monkeypatch):
@@ -569,7 +584,7 @@ def test_dev_server_start_failure_errors_and_cleans_up(build_env, monkeypatch):
     events = _run({'name': 'My App', 'requirements': 'an app'}, state)
 
     assert _kind(events[-1]) == 'error'
-    assert 'vite spawn failed' in events[-1]['error']
+    assert events[-1]['error'] == kiro_integration.BUILD_FAILED_MESSAGE
     assert not any(e.get('status') == 'complete' for e in events)
     assert state.get_project('my-app') is None
     assert not (build_env.projects / 'my-app').exists()
@@ -698,7 +713,7 @@ def test_failure_cutting_v0_still_removes_the_partial_build(build_env, monkeypat
     state = AppState()
     events = _run({'name': 'My App', 'requirements': 'an app'}, state)
 
-    assert _kind(events[-1]) == 'error' and 'disk full' in events[-1]['error']
+    assert _kind(events[-1]) == 'error' and events[-1]['error'] == kiro_integration.BUILD_FAILED_MESSAGE
     assert not any(e.get('status') in ('version', 'complete') for e in events)
     assert state.get_project('my-app') is None
     assert not (build_env.projects / 'my-app').exists()
@@ -739,11 +754,30 @@ def test_kiro_exception_errors_and_cleans_up(build_env, monkeypatch):
     events = _run({'name': 'My App', 'requirements': 'an app'}, state)
 
     assert _kind(events[-1]) == 'error'
-    assert 'kiro fell over' in events[-1]['error']
+    assert events[-1]['error'] == kiro_integration.BUILD_FAILED_MESSAGE
     assert not any(e.get('status') == 'complete' for e in events)
     assert state.get_project('my-app') is None
     assert not (build_env.projects / 'my-app').exists()
     assert build_env.fake_dev in build_env.killed
+
+
+@pytest.mark.parametrize('error', [
+    kiro_integration.BuildSuperseded('This project was removed or replaced while it was building.'),
+    kiro_cli.KiroCliIncompatible('Kiro CLI 9.0.0 is newer than this version supports.'),
+    kiro_cli.KiroAgentNotPrepared('Could not prepare the Kiro agent for this project.'),
+], ids=lambda error: type(error).__name__)
+def test_user_facing_kiro_failures_keep_their_message(build_env, monkeypatch, error):
+    """Failures whose message tells the user what to do reach the stream as written."""
+    def refusing_kiro(prompt, cwd, app_state=None, **kw):
+        raise error
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', refusing_kiro)
+    state = AppState()
+    events = _run({'name': 'My App', 'requirements': 'an app'}, state)
+
+    assert events[-1] == {'error': error.message}
+    assert state.get_project('my-app') is None
 
 
 def test_kiro_nonzero_exit_fails_the_build(build_env, monkeypatch):

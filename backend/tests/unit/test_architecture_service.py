@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import architecture_service as svc
+import errors
 import project_files
 import snapshot_service
 from state import AppState
@@ -153,7 +154,8 @@ def test_generate_reports_failure_without_writing(project, monkeypatch):
 
     monkeypatch.setattr(svc, 'run_kiro_stream', boom)
     events = _drain(svc.generate_architecture('proj', {}, _state(project)))
-    assert any(e.get('error') for e in events)
+    # The exception text stays in the log; the client gets a fixed message.
+    assert events[-1] == {'error': f'Documentation generation failed. {errors.APP_LOG_HINT}'}
     assert not (project / svc.DOC_FILENAME).exists(), 'a failed run must not leave a document'
 
 
@@ -220,6 +222,26 @@ def test_emoji_filter_keeps_text_in_other_scripts(text):
 def test_emoji_filter_keeps_supplementary_ideographs_and_musical_notation():
     text = 'Name: \U00020000; clef: \U0001d11e; Braille: \u2803'
     assert svc.strip_emojis(text) == text
+
+
+# Each supplementary-plane range as (first, last) code point. Each range's
+# ends are removed and the code points just outside it are kept, so no range
+# reaches into a neighbouring block (Enclosed Ideographic Supplement, the
+# Alchemical and Geometric Shapes Extended blocks, Chess Symbols, ...).
+_SUPPLEMENTARY_EMOJI_RANGES = [
+    (0x1F1E6, 0x1F1FF),  # regional indicators
+    (0x1F300, 0x1F64F),  # pictographs and emoticons
+    (0x1F680, 0x1F6FF),  # transport and map
+    (0x1F900, 0x1F9FF),  # supplemental pictographs
+    (0x1FA70, 0x1FAFF),  # extended pictographs
+]
+
+
+@pytest.mark.parametrize('first, last', _SUPPLEMENTARY_EMOJI_RANGES, ids=lambda cp: f'U+{cp:X}')
+def test_emoji_filter_supplementary_ranges_stop_at_their_bounds(first, last):
+    assert svc.strip_emojis(f'a{chr(first)}{chr(last)}b') == 'ab'
+    outside = f'{chr(first - 1)}{chr(last + 1)}'
+    assert svc.strip_emojis(outside) == outside
 
 
 def test_generated_document_keeps_non_latin_text(project, monkeypatch):

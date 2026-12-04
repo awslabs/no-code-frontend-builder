@@ -8,13 +8,16 @@ effective_project_settings(project) and raised TypeError on every request;
 the routes surfaced that as 500 / "Failed to generate ..." in the UI.
 """
 
+import errno
 import json
 from pathlib import Path
 
 import pytest
 
 import design_critique_service
+import errors
 import handoff_service
+import kiro_cli
 import kiro_integration
 import project_files
 import settings_service
@@ -228,3 +231,48 @@ def test_handoff_transcript_includes_the_chat_log(project, monkeypatch):
     assert 'In src/App.tsx.' in transcript
     # The handoff's own Kiro run is not a chat message.
     assert len(chat_log.read_entries(root)) == 1
+
+
+@pytest.mark.parametrize('generate, prefix', [
+    (handoff_service.generate_handoff_stream, 'Generation failed.'),
+    (design_critique_service.generate_critique_stream, 'Critique generation failed.'),
+], ids=['handoff', 'critique'])
+@pytest.mark.parametrize('error, reason', [
+    (OSError(errno.EIO, 'Input/output error', '/Users/someone/proj/src'), errors.APP_LOG_HINT),
+    (OSError(errno.ENOSPC, 'No space left on device', '/Users/someone/proj/src'),
+     'Your disk is full. Free up space and try again.'),
+    (kiro_cli.KiroAgentNotPrepared('Could not prepare the read-only Kiro agent.'),
+     'Could not prepare the read-only Kiro agent.'),
+], ids=['unexpected', 'disk-full', 'user-facing'])
+def test_a_failed_kiro_run_reports_only_messages_written_for_the_user(project, monkeypatch, generate, prefix,
+                                                                    error, reason):
+    _, state = project
+
+    def failing_stream(prompt, cwd, app_state=None, **kw):
+        raise error
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', failing_stream)
+    events = _events(generate('proj', state))
+    assert events[-1] == {'error': f'{prefix} {reason}'}
+
+
+@pytest.mark.parametrize('error_number, reason', [
+    (errno.EACCES, "The app doesn't have permission to write the project files. Check the folder's permissions."),
+    (errno.EROFS, 'The project folder is read-only.'),
+    (errno.EIO, errors.APP_LOG_HINT),
+], ids=['EACCES', 'EROFS', 'EIO'])
+def test_handoff_write_failure_keeps_the_os_error_out_of_the_event(project, monkeypatch, error_number, reason):
+    _, state = project
+
+    def fake_stream(prompt, cwd, app_state=None, **kw):
+        yield '# Handoff'
+        yield 'See `src/App.tsx`.'
+
+    def refuse(path, root):
+        raise OSError(error_number, 'simulated write failure', str(path))
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', fake_stream)
+    monkeypatch.setattr(handoff_service, 'require_unlinked_project_path', refuse)
+    events = _events(handoff_service.generate_handoff_stream('proj', state))
+    assert events[-1] == {'error': f'Failed to write HANDOFF.md. {reason}'}

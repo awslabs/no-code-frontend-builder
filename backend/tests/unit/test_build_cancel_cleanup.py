@@ -284,7 +284,8 @@ def test_failed_build_cleanup_when_error_is_last_consumed_event(build_env, monke
     gen = kiro_integration.build_project_stream({'name': 'My App'}, state)()
     for chunk in gen:
         if '"error"' in chunk:
-            assert 'Kiro failed before streaming' in chunk
+            assert kiro_integration.BUILD_FAILED_MESSAGE in chunk
+            assert 'Kiro failed before streaming' not in chunk
             break
     else:
         pytest.fail('Expected a build error')
@@ -309,7 +310,7 @@ def test_partial_template_copy_is_owned_and_cleaned_up(build_env, monkeypatch):
     state = AppState()
     gen = kiro_integration.build_project_stream({'name': 'My App'}, state)()
     assert 'Setting up project' in next(gen)
-    assert 'template copy failed' in next(gen)
+    assert kiro_integration.BUILD_FAILED_MESSAGE in next(gen)
     gen.close()
 
     assert not (projects / 'my-app').exists()

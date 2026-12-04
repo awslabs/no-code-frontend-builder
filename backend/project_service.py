@@ -25,7 +25,7 @@ from settings_service import (
 )
 from snapshot_service import project_version_lock
 from sse import sse_event
-from errors import Conflict, InternalError, InvalidRequest, NotFound
+from errors import APP_LOG_HINT, Conflict, InternalError, InvalidRequest, NotFound, client_error_message
 from kiro_cli import KiroCliIncompatible
 from kiro_integration import load_prompt, run_kiro_for_json
 import project_catalog
@@ -602,7 +602,8 @@ def bulk_delete_projects(project_ids, app_state):
         # must not abort the rest, and every failure is reported back to the
         # client in `errors` rather than dropped.
         except Exception as e:  # noqa: BLE001
-            errors.append({'id': project_id, 'error': str(e)})
+            logger.error(f"[DELETE] {project_id}: bulk delete failed: {e}", exc_info=True)
+            errors.append({'id': project_id, 'error': client_error_message(e, 'Delete failed')})
 
     return {
         'status': 'ok',
@@ -859,7 +860,8 @@ def analyze_project(request_data, app_state):
         # truncates the stream, so every failure is delivered to the client
         # as an error event instead.
         except Exception as e:  # noqa: BLE001
-            yield sse_event({'error': str(e)})
+            logger.error(f"[ANALYZE] Analysis of {project_path} failed: {e}", exc_info=True)
+            yield sse_event({'error': client_error_message(e, f'Could not analyze project. {APP_LOG_HINT}')})
 
     return generate
 

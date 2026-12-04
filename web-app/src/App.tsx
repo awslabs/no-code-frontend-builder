@@ -23,7 +23,7 @@ import { AppHeader } from '@/components/AppHeader'
 import { SettingsPanel } from '@/components/SettingsPanel'
 import { StarterGallery } from '@/components/StarterGallery'
 import { PreviewUnavailable } from '@/components/PreviewUnavailable'
-import { fetchStarter, type StarterSummary } from '@/lib/starters'
+import { fetchStarter, starterColorMode, type StarterSummary } from '@/lib/starters'
 import { createInlineEditSession } from '@/lib/previewMessages'
 import { buildFailurePresentation } from '@/lib/buildFailure'
 import { kiroAuthPrompt } from '@/lib/kiroAuth'
@@ -796,12 +796,11 @@ function App() {
       setBuildMode('freeflow')
       setPrompt(starter.prompt)
       setComponentLib(starter.component_lib)
-      setPreviewTheme(starter.theme_mode)
+      let sys: DesignSystem | undefined
       if (starter.design_system) {
         // Create once (idempotent by the slug of its name), then select it.
         // Selecting it, or a saved system with the same name, keeps the
         // starter's library set above: design systems carry none.
-        let sys: DesignSystem | undefined
         try {
           sys = await createDesignSystem(API_URL, starter.design_system)
         } catch {
@@ -809,12 +808,16 @@ function App() {
         }
         const list = await reloadDesignSystems()
         sys = sys ?? list.find(d => d.name === starter.design_system!.name)
-        applyDesignSystem(sys ?? null)
-      } else {
-        applyDesignSystem(null)
       }
+      // The selected design system sets the color mode with its brand
+      // colors; a starter has none of its own. Without a selected system the
+      // app default applies. The notice names a saved system whose color mode
+      // differs from the starter's.
+      applyDesignSystem(sys ?? null)
+      const { theme_mode, notice } = starterColorMode(starter.design_system, sys ?? null, appSettings.theme_mode)
+      setPreviewTheme(theme_mode)
       setSelectedStarterId(starter.id)
-      setStarterNotice(`Starter loaded — edit anything, then Build`)
+      setStarterNotice(notice)
       window.setTimeout(() => setStarterNotice(null), 4000)
       requestAnimationFrame(() => textareaRef.current?.focus())
     } catch (e) {

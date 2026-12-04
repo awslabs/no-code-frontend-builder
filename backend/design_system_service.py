@@ -30,6 +30,7 @@ from pathlib import Path
 
 from config import DATA_DIR, logger
 from project_files import authorized_project_root
+from safe_write import write_text_atomic
 from settings_service import (
     AGENT_NAME_RE,
     HEX_COLOR_RE,
@@ -172,9 +173,10 @@ def _path_for(system_id: str) -> Path:
 
 def _write(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-    tmp.replace(path)
+    # As for the app settings file: the data directory may be a link the user
+    # chose, so the store directory is the root and only the file and its
+    # temporary sibling are guarded (a fresh random name, never a link).
+    write_text_atomic(path, json.dumps(data, indent=2) + '\n', root=path.parent)
 
 
 def _load(path: Path) -> dict | None:

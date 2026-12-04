@@ -3,6 +3,7 @@
 
 """Preview runtime state stays private and shares the project lifecycle."""
 
+import errno
 import threading
 import json
 import shutil
@@ -407,6 +408,26 @@ def test_bulk_delete_retains_partial_failures(monkeypatch):
     ]))
     assert project_service.bulk_delete_projects(['failed', 'ok'], AppState()) == {
         'status': 'ok', 'deleted': ['ok'], 'errors': [{'id': 'failed', 'error': 'locked file'}],
+    }
+
+
+def test_bulk_delete_reports_raised_failures_without_their_exception_text(monkeypatch):
+    """A Conflict's message is written for the client and is kept, and a
+    permission error gets its fixed advice; an unexpected exception's text
+    (here a local path) stays in the log."""
+    monkeypatch.setattr(project_service, 'delete_project', Mock(side_effect=[
+        Conflict('Project is still building'),
+        PermissionError(errno.EACCES, 'Permission denied', '/Users/someone/Documents/projects/locked'),
+        OSError(errno.EIO, 'Input/output error', '/Users/someone/Documents/projects/flaky'),
+        {'status': 'deleted'},
+    ]))
+    assert project_service.bulk_delete_projects(['busy', 'locked', 'flaky', 'ok'], AppState()) == {
+        'status': 'ok', 'deleted': ['ok'], 'errors': [
+            {'id': 'busy', 'error': 'Project is still building'},
+            {'id': 'locked', 'error': "The app doesn't have permission to write the project files. "
+                                      "Check the folder's permissions."},
+            {'id': 'flaky', 'error': 'Delete failed'},
+        ],
     }
 
 

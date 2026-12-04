@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import errors
 import import_analysis
 import kiro_cli
 import project_agent
@@ -151,8 +152,10 @@ def test_unusable_cli_reply_releases_workspace_before_terminal_event(tmp_path, m
         assert terminal['config']['source_path'] == str(source.resolve())
     else:
         assert fallback_paths == []
+        # An ApiError's own message reaches the client; an unexpected
+        # exception's text stays in the log.
         assert terminal == {'error': 'Only frontend projects can be imported' if reply == 'backend'
-                            else 'Fixture failure'}
+                            else f'Could not analyze project. {errors.APP_LOG_HINT}'}
 
 
 def test_fallback_does_not_invent_a_missing_dev_script(tmp_path):

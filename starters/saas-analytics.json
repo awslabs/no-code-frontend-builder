@@ -4,7 +4,6 @@
   "title": "SaaS product analytics",
   "tagline": "Usage, retention and revenue in one place",
   "component_lib": "mui",
-  "theme_mode": "dark",
   "prompt": "Build a product analytics dashboard for a B2B SaaS company. Pages: Overview with KPI cards (monthly active users, weekly active users, MRR, churn rate) each with a sparkline and a period-over-period delta, a line chart of daily active users for the last 90 days, and a top-features table; Retention with a cohort heatmap grid (weekly cohorts by week since signup) and a retention curve; Accounts with a searchable, sortable table of customer accounts (plan, seats, MRR, health score, last active) and an account detail drawer with usage by feature; and Reports with a list of saved reports and a simple report builder form (metric, breakdown, date range). Include a persistent left drawer navigation, a date-range picker in the app bar, and a dark theme. Create realistic sample data in data/metrics.json, data/cohorts.json and data/accounts.json (at least 25 accounts) and import it from those files. Charts and tables need loading skeletons and empty states.",
   "design_system": {
     "name": "Midnight Violet",

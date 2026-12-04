@@ -20,7 +20,12 @@ class TestStarterRoutes:
         assert all('prompt' not in s for s in starters)
         one = client.get(f"/api/starters/{starters[0]['id']}")
         assert one.status_code == 200
-        assert len(one.get_json()['starter']['prompt']) >= 300
+        record = one.get_json()['starter']
+        assert len(record['prompt']) >= 300
+        # The gallery's color mode tag is the design system's; the full
+        # record carries it only inside its design system.
+        assert 'theme_mode' not in record
+        assert starters[0]['theme_mode'] == record['design_system']['theme_mode']
 
     def test_missing_and_invalid_ids(self, client):
         assert client.get('/api/starters/does-not-exist').status_code == 404

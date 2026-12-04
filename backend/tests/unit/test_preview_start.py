@@ -266,6 +266,19 @@ def test_install_timeout_is_a_typed_error_and_starts_nothing(env, monkeypatch):
     assert env.state.get_project('p')['port'] is None
 
 
+def test_install_that_cannot_launch_logs_the_os_error_but_does_not_return_it(tmp_path, monkeypatch, caplog):
+    def cannot_launch(*args, **kwargs):
+        raise PermissionError(13, 'Permission denied', '/Users/someone/.nvm/bin/npm')
+
+    monkeypatch.setattr(process_manager.subprocess, 'run', cannot_launch)
+    failure = process_manager._run_install(['/usr/bin/npm', 'install'], tmp_path, 'START', 5)
+
+    assert failure is not None and failure.kind == 'InstallFailed'
+    assert failure.message == 'npm install could not run.'
+    assert failure.hint
+    assert '/Users/someone/.nvm/bin/npm' in caplog.text
+
+
 @posix_only
 def test_failed_launch_is_cleaned_up_and_never_advertised(env):
     env.make_project('p')

@@ -22,7 +22,7 @@ const TOUR_STEPS: TourStep[] = [
   {
     target: '[data-tour="starters"]',
     title: 'Start from an Example',
-    content: 'Pick a curated brief to fill in the description, library and theme. Edit anything you like — nothing builds until you click Build.',
+    content: 'Pick a curated brief to fill in the description, library and design system. Edit anything you like — nothing builds until you click Build.',
     placement: 'bottom'
   },
   {

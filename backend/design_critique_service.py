@@ -15,6 +15,7 @@ from datetime import datetime, UTC
 from pathlib import Path
 
 from config import logger
+from errors import APP_LOG_HINT, client_error_message
 from sse import sse_event
 from kiro_output import is_kiro_noise, prepare_kiro_project
 from project_files import app_state_dir, authorized_project_root, ensure_app_state_dir
@@ -164,7 +165,8 @@ def generate_critique_stream(project_id, app_state):
     # as an error event.
     except Exception as e:  # noqa: BLE001
         logger.error(f"[CRITIQUE] Kiro stream failed for {project_id}: {e}")
-        yield sse_event({"error": f"Critique generation failed: {str(e)}"})
+        reason = client_error_message(e, APP_LOG_HINT)
+        yield sse_event({"error": f"Critique generation failed. {reason}"})
         return
 
     raw_text = '\n'.join(raw_lines)

@@ -17,7 +17,7 @@ from config import APP_VERSION, PROMPT_DIR, PROJECTS_DIR, logger
 from project_files import authorized_project_root, iter_project_files, project_fingerprint
 from sse import sse_event
 from transcript_service import refresh_project_transcript
-from errors import InvalidRequest
+from errors import APP_LOG_HINT, InvalidRequest, UserFacingError, client_error_message
 from screenshot_service import _SCREENSHOT_NAME_RE
 from validation import validate_unlinked_project_path
 import chat_log
@@ -679,7 +679,12 @@ def _owns_reserved_directory(run: _BuildRun) -> bool:
             and project_catalog.same_directory(run.dir_identity, run.project_path))
 
 
-class BuildSuperseded(RuntimeError):
+# What the build stream reports for an unexpected failure; the exception
+# itself is in the backend log.
+BUILD_FAILED_MESSAGE = f'The build failed unexpectedly. {APP_LOG_HINT}'
+
+
+class BuildSuperseded(UserFacingError, RuntimeError):
     """The build can no longer establish that it owns the project it reserved:
     the project was deleted or replaced under its id, or its folder's
     identity cannot be read."""
@@ -1447,7 +1452,8 @@ def build_project_stream(request_data, app_state):
         # stream; the error event lets the client fail the build and the
         # `finally` below removes the partial project.
         except Exception as e:  # noqa: BLE001
-            yield sse_event({'error': str(e)})
+            logger.error('[BUILD] Build for %s failed: %s', safe_name, e, exc_info=True)
+            yield sse_event({'error': client_error_message(e, BUILD_FAILED_MESSAGE)})
         finally:
             _cleanup_partial_build(run, app_state, safe_name, project_path)
 

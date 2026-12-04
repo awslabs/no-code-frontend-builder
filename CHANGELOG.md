@@ -1,5 +1,45 @@
 # Changelog
 
+## [4.0.5] - 2026-12-04
+
+### Security
+
+- When a build, documentation run, handoff, design critique, import analysis
+  or bulk delete fails unexpectedly, the error message no longer includes the
+  exception's text, which could name local file paths. That text goes to the
+  app log, and the message says where the log is (bulk delete says only
+  "Delete failed"). A full disk, a permission problem or a read-only project
+  folder is still named in the message. Errors from npm install and the Kiro
+  sign-in check also leave out the exception text.
+- Exporting a project as a ZIP on Windows no longer includes files under a
+  directory junction inside the project, which could point to a folder
+  outside it. Symbolic links were already left out.
+- Saving a design system no longer writes through a link placed at its
+  temporary file name.
+
+### Fixed
+
+- Loading a starter no longer changes its color mode without saying so. A
+  starter that reused a saved design system of the same name took that
+  system's color mode: with a saved "Roastery" set to light, loading the dark
+  Coffee roaster starter switched the build to light. The saved system is
+  still used, and the notice now names it and its color mode: "Starter
+  loaded. Using your saved Roastery design system (light)."
+
+### Changed
+
+- Starters no longer have a color mode of their own. A starter's color mode
+  is its design system's, and a starter without a design system uses the
+  default color mode from settings. If a starter's design system can't be
+  selected, the notice says so and names the default color mode it uses
+  instead. The color mode tag on a starter card is its design system's.
+  Starter files that still have a top-level `theme_mode` load as before; the
+  field is ignored. You can still change the color mode before you build, and
+  the project's settings record the one it was built with.
+- The macOS and Windows user guides say that a starter's color mode comes
+  from its design system, and what happens when a saved design system with
+  the same name uses another color mode.
+
 ## [4.0.4] - 2026-12-03
 
 ### Security

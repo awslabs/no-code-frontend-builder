@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from config import logger
+from errors import UserFacingError
 from global_agent_config import AgentConfigError, read_global_agents
 from kiro_parse import extract_json_object
 from platform_utils import IS_WINDOWS, USE_WSL, windows_to_wsl_path, get_kiro_bin
@@ -133,11 +134,14 @@ def check_kiro_auth() -> dict:
     except subprocess.TimeoutExpired:
         logger.warning("[KIRO] whoami timed out")
         return {'installed': True, 'logged_in': False, 'detail': 'kiro-cli whoami timed out'}
+    # The exception text names local paths, so it goes to the log and the
+    # response carries a fixed detail.
     except FileNotFoundError as e:
-        return {'installed': False, 'logged_in': False, 'detail': str(e)}
+        logger.warning(f"[KIRO] whoami: kiro-cli not found: {e}")
+        return {'installed': False, 'logged_in': False, 'detail': 'kiro-cli was not found'}
     except (OSError, subprocess.SubprocessError) as e:
         logger.warning(f"[KIRO] whoami check failed: {e}")
-        return {'installed': False, 'logged_in': False, 'detail': str(e)}
+        return {'installed': False, 'logged_in': False, 'detail': 'kiro-cli whoami could not run'}
 
 
 # =============================================================================
@@ -168,7 +172,7 @@ _POSSIBLE_VALUES_RE = re.compile(r'\[possible values: ([^\]]*)\]')
 _kiro_engine_support_cache: dict[tuple[str, str], bool] = {}
 
 
-class KiroCliIncompatible(RuntimeError):
+class KiroCliIncompatible(UserFacingError, RuntimeError):
     """The installed kiro-cli cannot be run safely by this app version."""
 
 
@@ -539,6 +543,10 @@ def _capture_session_model(since_ts: float) -> str | None:
         return None
 
 
+class KiroAgentNotPrepared(UserFacingError, RuntimeError):
+    """The project's Kiro agent could not be prepared, so Kiro was not started."""
+
+
 # Raised (or logged) when ensure_project_agent cannot prepare the project's
 # agent file; the run is then never started.
 _AGENT_NOT_PREPARED = ('Could not prepare the {kind}Kiro agent for this project, so Kiro was not '
@@ -596,7 +604,7 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
         # Without the project agent the run would use the user's own agent and
         # the command-line trust flag, with no project path limit (and, for a
         # read-only run, an agent that may pre-approve shell); refuse instead.
-        raise RuntimeError(_AGENT_NOT_PREPARED.format(kind='read-only ' if read_only else ''))
+        raise KiroAgentNotPrepared(_AGENT_NOT_PREPARED.format(kind='read-only ' if read_only else ''))
     if v3_generation:
         # Native permissions in the named profile grant file access. CLI
         # trust flags would grant broader capabilities than this build needs.
