@@ -7,6 +7,7 @@ should_exclude sees only a link's own name, so `config.json -> .env` or a
 link to ~/.aws/credentials would otherwise be read, exported or shown.
 """
 import io
+import os
 import zipfile
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import code_view_service
 import component_service
 import export_service
 import kiro_integration
+import project_catalog
 import project_files
 from state import AppState
 
@@ -60,6 +62,77 @@ def test_export_zip_does_not_contain_a_linked_file(project, secret):
         names = zf.namelist()
         assert not any(n.endswith('leak.txt') for n in names)
         assert all(b'TOP SECRET' not in zf.read(n) for n in names)
+
+
+def _exported(project_id: str, state: AppState) -> dict[str, bytes]:
+    buffer, _name = export_service.export_project_zip(project_id, state)
+    with zipfile.ZipFile(io.BytesIO(buffer.getvalue())) as zf:
+        return {name: zf.read(name) for name in zf.namelist()}
+
+
+def _treat_as_junction(monkeypatch, slot: Path):
+    """Make ``slot``, a real directory, report itself as a directory junction
+    and not a symlink, as Windows does. ``os.walk`` descends into it either
+    way, which is what Windows does for a junction."""
+    real_is_symlink = Path.is_symlink
+    real_is_junction = getattr(Path, 'is_junction', None)
+
+    def is_symlink(path):
+        return False if os.path.abspath(path) == os.path.abspath(slot) else real_is_symlink(path)
+
+    def is_junction(path):
+        if os.path.abspath(path) == os.path.abspath(slot):
+            return True
+        return real_is_junction(path) if real_is_junction else False
+
+    monkeypatch.setattr(Path, 'is_symlink', is_symlink)
+    monkeypatch.setattr(Path, 'is_junction', is_junction, raising=False)
+
+
+def test_export_zip_skips_a_linked_file_in_a_subfolder(project, secret):
+    (project / 'src' / 'credentials.ts').symlink_to(secret / 'secret.txt')
+    files = _exported('proj', _state(project))
+    assert 'src/App.tsx' in files and 'src/credentials.ts' not in files
+    assert all(b'TOP SECRET' not in data for data in files.values())
+
+
+def test_export_zip_skips_a_linked_directory(project, secret):
+    (project / 'src' / 'vendor').symlink_to(secret, target_is_directory=True)
+    files = _exported('proj', _state(project))
+    assert 'src/App.tsx' in files
+    assert not any(name.startswith('src/vendor') for name in files)
+    assert all(b'TOP SECRET' not in data for data in files.values())
+
+
+def test_export_zip_skips_files_under_a_directory_junction(project, monkeypatch):
+    """os.walk descends into a Windows junction (it skips only symlinked
+    directories), and the files under it are not links themselves."""
+    junction = project / 'src' / 'vendor'
+    (junction / 'nested').mkdir(parents=True)
+    (junction / 'credentials').write_text('[default]\naws_secret_access_key = TOP SECRET\n')
+    (junction / 'nested' / 'config').write_text('TOP SECRET')
+    _treat_as_junction(monkeypatch, junction)
+    assert project_files._is_link(junction)
+
+    files = _exported('proj', _state(project))
+    assert 'src/App.tsx' in files and 'package.json' in files
+    assert not any(name.startswith('src/vendor') for name in files)
+    assert all(b'TOP SECRET' not in data for data in files.values())
+
+
+def test_export_zip_of_a_linked_import_exports_the_linked_folder(project, tmp_path):
+    """A linked import's root is itself a link; its files are still exported."""
+    slot = tmp_path / 'linked'
+    slot.symlink_to(project, target_is_directory=True)
+    # The catalog evidence a linked import writes.
+    project_catalog.create('linked', tool_trust='files_and_shell')
+    project_catalog.update('linked', link=project_files.adopt_linked_import(
+        slot, project.resolve(), project_catalog.directory_identity(project)))
+    state = AppState()
+    state.set_project('linked', {'id': 'linked', 'path': str(slot)})
+
+    files = _exported('linked', state)
+    assert set(files) == {'package.json', 'src/App.tsx'}
 
 
 def test_code_view_refuses_a_link_that_stays_inside_the_project(project):

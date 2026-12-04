@@ -4,7 +4,6 @@
   "title": "Coffee roaster operations",
   "tagline": "Inventory, roast batches and wholesale orders",
   "component_lib": "cloudscape",
-  "theme_mode": "dark",
   "prompt": "Build an internal operations app for a small coffee roaster. Pages: a Dashboard with KPI cards (green beans on hand in kg, batches roasted this week, open wholesale orders, low-stock alerts) and a bar chart of weekly roast volume; Inventory with a filterable table of green-bean lots (origin, process, kg remaining, received date, supplier) and a lot detail drawer; Roast batches with a table of batches (date, bean lot, roast profile, input/output weight, roaster) and a form to log a new batch; Orders with wholesale orders by cafe (status, items, ship date) and a status pipeline view. Include a left navigation, a global search box, and a help panel. Create realistic sample data in data/beans.json, data/batches.json and data/orders.json (at least 12 rows each) and import it from those files. Every table needs an empty state with a call to action, and every form needs validation messages.",
   "design_system": {
     "name": "Roastery",

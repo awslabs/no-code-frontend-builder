@@ -41,6 +41,12 @@ def export_project_zip(project_id, app_state):
 
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for file_path, rel in iter_project_files(actual_path):
+                # The walk skips symlinked directories and linked files, but
+                # on Windows it descends into a directory junction, and the
+                # files under one are not links themselves: refuse a link
+                # anywhere below the project root.
+                if not validate_unlinked_project_path(file_path, actual_path):
+                    continue
                 try:
                     zip_file.write(file_path, str(rel))
                 except (PermissionError, OSError):

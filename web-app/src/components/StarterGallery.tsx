@@ -16,8 +16,9 @@ interface StarterGalleryProps {
 
 /**
  * "Start from an example": a row of curated briefs. Selecting one only fills
- * the Describe form (prompt, library, theme, optional design system); nothing
- * builds until the user presses Build.
+ * the Describe form (prompt, library and optional design system, which brings
+ * the color mode); nothing builds until the user presses Build. A card's color
+ * mode tag is its design system's.
  */
 export function StarterGallery({ apiUrl, onSelect, selectedId, disabled }: StarterGalleryProps) {
   const [starters, setStarters] = useState<StarterSummary[] | null>(null)
@@ -85,7 +86,7 @@ export function StarterGallery({ apiUrl, onSelect, selectedId, disabled }: Start
                 <div className="text-[11px] text-fg-50 leading-snug line-clamp-2 mt-0.5 min-h-[28px]">{s.tagline}</div>
                 <div className="mt-1.5 flex items-center gap-1.5 text-[10px] text-fg-40">
                   <span className="px-1.5 py-0.5 rounded bg-surface-2">{COMPONENT_LIB_LABELS[s.component_lib] ?? s.component_lib}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-surface-2 capitalize">{s.theme_mode}</span>
+                  {s.theme_mode && <span className="px-1.5 py-0.5 rounded bg-surface-2 capitalize">{s.theme_mode}</span>}
                   {s.has_design_system && <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-200/80">Design system</span>}
                 </div>
               </div>

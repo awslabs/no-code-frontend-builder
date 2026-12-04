@@ -98,8 +98,8 @@ export function rewriteClasses(cls) {
     return tok ? `${p}-${tok}` : m
   })
   out = out.replace(/\bborder-\[#2a2a2a\]/g, 'border-line-2')
-  // Neutral/zinc one-offs.
-  out = out.replace(/\bbg-neutral-900\/90\b/g, 'bg-neutral-900/90') // intentional: opaque notices over the iframe stay dark
+  // Neutral/zinc one-offs. bg-neutral-900/90 is deliberately left as it is:
+  // opaque notices over the iframe stay dark.
   out = out.replace(/\bbg-zinc-900\b/g, 'bg-elevated')
   out = out.replace(/\bbg-zinc-800\/80\b/g, 'bg-surface-3')
   out = out.replace(/\btext-zinc-300\b/g, 'text-fg-80')

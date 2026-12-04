@@ -19,6 +19,7 @@ from pathlib import Path
 
 import project_catalog
 from config import logger
+from errors import APP_LOG_HINT, client_error_message
 from sse import sse_event
 from kiro_output import is_kiro_noise, prepare_kiro_project
 from kiro_parse import strip_cli_controls
@@ -128,7 +129,8 @@ def generate_handoff_stream(project_id, app_state):
     # as an error event.
     except Exception as e:  # noqa: BLE001
         logger.error(f"[HANDOFF] Kiro stream failed for {project_id}: {e}")
-        yield sse_event({"error": f"Generation failed: {str(e)}"})
+        reason = client_error_message(e, APP_LOG_HINT)
+        yield sse_event({"error": f"Generation failed. {reason}"})
         return
 
     if not handoff_lines or not any(line.strip() for line in handoff_lines[1:]):
@@ -150,7 +152,9 @@ def generate_handoff_stream(project_id, app_state):
         logger.info(f"[HANDOFF] Wrote {handoff_file} ({len(handoff_content)} chars)")
         written.append('HANDOFF.md')
     except OSError as e:
-        yield sse_event({"error": f"Failed to write HANDOFF.md: {str(e)}"})
+        logger.error(f"[HANDOFF] Could not write HANDOFF.md for {project_id}: {e}")
+        reason = client_error_message(e, APP_LOG_HINT)
+        yield sse_event({"error": f"Failed to write HANDOFF.md. {reason}"})
         return
 
     # Write .kiro/steering/project.md

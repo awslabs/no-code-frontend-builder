@@ -8,6 +8,11 @@ read-only content packaged like ``prompt/``. Selecting a starter in the UI only
 pre-fills the build form. The one write is seeding: each starter's inline design
 system is added to the user's design-system store once, so every user sees the
 default systems without having to use each starter first.
+
+A starter is a preset: a brief, a component library and an optional design
+system. It has no color mode of its own. The color mode comes from the design
+system, together with its brand colors, and a starter without one uses the app
+default.
 """
 import json
 import logging
@@ -18,13 +23,13 @@ from pathlib import Path
 import design_system_service
 from config import STARTERS_DIR
 from errors import InvalidRequest
-from settings_service import COMPONENT_LIBS, THEME_MODES, SettingsValidationError
+from settings_service import COMPONENT_LIBS, SettingsValidationError
 from design_system_service import DesignSystemExists, slugify, validate_design_system
 
 logger = logging.getLogger('no-code-frontend-builder')
 
 STARTER_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
-REQUIRED_FIELDS = ('id', 'title', 'tagline', 'prompt', 'component_lib', 'theme_mode')
+REQUIRED_FIELDS = ('id', 'title', 'tagline', 'prompt', 'component_lib')
 MIN_PROMPT_LEN = 300
 MAX_PROMPT_LEN = 6000
 MAX_TEXT_LEN = 120
@@ -49,9 +54,14 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
 
     The inline ``design_system`` is validated with the design-system schema
     (without persisting it) so a broken starter fails loudly in tests rather
-    than at click time. It must use the starter's color mode, since neutral
+    than at click time. It owns the starter's color mode, since neutral
     palettes are light- or dark-specific. It carries no component library:
     the starter's own ``component_lib`` is the only one it sets.
+
+    Fields the schema no longer has are ignored and left out of the result,
+    whatever their value, so files written for an earlier version still load:
+    a top-level ``theme_mode`` (the design system's applies) and a
+    ``component_lib`` inside the design system.
     """
     if not isinstance(data, dict):
         raise StarterInvalid('starter must be an object')
@@ -65,8 +75,6 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
         raise StarterInvalid(f'id "{starter_id}" does not match file name "{expected_id}"')
     if data['component_lib'] not in COMPONENT_LIBS:
         raise StarterInvalid(f'component_lib must be one of {COMPONENT_LIBS}')
-    if data['theme_mode'] not in THEME_MODES:
-        raise StarterInvalid(f'theme_mode must be one of {THEME_MODES}')
     prompt = _clean_text(data['prompt'], 'prompt', MAX_PROMPT_LEN)
     if len(prompt) < MIN_PROMPT_LEN:
         raise StarterInvalid(f'prompt must be at least {MIN_PROMPT_LEN} characters')
@@ -77,12 +85,9 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
     design_system = data.get('design_system')
     if design_system is not None:
         try:
-            validated = validate_design_system(design_system)
+            design_system = validate_design_system(design_system)
         except SettingsValidationError as e:
             raise StarterInvalid(f'design_system: {e}') from e
-        if validated['theme_mode'] != data['theme_mode']:
-            raise StarterInvalid('design_system must use the same theme_mode as the starter')
-        design_system = validated
 
     return {
         'id': starter_id,
@@ -91,9 +96,17 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
         'tagline': _clean_text(data['tagline'], 'tagline', MAX_TEXT_LEN),
         'prompt': prompt,
         'component_lib': data['component_lib'],
-        'theme_mode': data['theme_mode'],
         'design_system': design_system,
     }
+
+
+def starter_theme_mode(starter: dict) -> str | None:
+    """The color mode a starter's design system uses; ``None`` without one.
+
+    With ``None`` the renderer uses the app default color mode.
+    """
+    system = starter.get('design_system')
+    return system['theme_mode'] if system else None
 
 
 def _read_thumbnail(path: Path) -> str | None:
@@ -130,14 +143,18 @@ def load_starters(starters_dir: Path | None = None) -> list[dict]:
 
 
 def list_starters(starters_dir: Path | None = None) -> dict:
-    """Summary list for the gallery (no prompt body)."""
+    """Summary list for the gallery (no prompt body).
+
+    ``theme_mode`` is the design system's color mode, shown as a tag on the
+    card, or ``None`` when the starter has no design system.
+    """
     return {'starters': [
         {
             'id': s['id'],
             'title': s['title'],
             'tagline': s['tagline'],
             'component_lib': s['component_lib'],
-            'theme_mode': s['theme_mode'],
+            'theme_mode': starter_theme_mode(s),
             'has_design_system': s['design_system'] is not None,
             'thumbnail_svg': s['thumbnail_svg'],
         }
@@ -146,7 +163,11 @@ def list_starters(starters_dir: Path | None = None) -> dict:
 
 
 def get_starter(starter_id: str, starters_dir: Path | None = None):
-    """Full record for one starter; ``None`` when missing; raises ``InvalidRequest`` for a bad id."""
+    """Full record for one starter; ``None`` when missing; raises ``InvalidRequest`` for a bad id.
+
+    The record has no top-level ``theme_mode``: the color mode is the one in
+    its ``design_system``.
+    """
     if not isinstance(starter_id, str) or not STARTER_ID_RE.match(starter_id):
         raise InvalidRequest('Invalid starter id')
     root = Path(starters_dir or STARTERS_DIR)

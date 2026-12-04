@@ -4,7 +4,6 @@
   "title": "Storefront admin",
   "tagline": "Catalog, orders and customers for an online shop",
   "component_lib": "antd",
-  "theme_mode": "light",
   "prompt": "Build the admin console for a small online store. Pages: Orders with a table (order number, customer, items, total, payment status, fulfillment status, placed at), filters by status and date, bulk 'mark as shipped', and an order detail page with line items, shipping address and a timeline of events; Products with a grid/table toggle, product cards showing image placeholder, price, stock and status, plus a product editor form with variants (size, color) and inventory per variant; Customers with a table and a detail page showing lifetime value and recent orders; and Discounts with a list of codes and a create-discount form (percentage or fixed, start/end dates, usage limit). Use a collapsible side menu and a page header with breadcrumbs. Create realistic sample data in data/orders.json (40 orders), data/products.json (24 products) and data/customers.json and import it from those files. Every table needs pagination, an empty state and a loading state; every form needs validation.",
   "design_system": {
     "name": "Boutique Ink",

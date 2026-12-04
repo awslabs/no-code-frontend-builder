@@ -68,6 +68,20 @@ def test_check_kiro_auth_handles_timeout():
     assert 'timed out' in status['detail']
 
 
+def test_check_kiro_auth_keeps_launch_error_text_out_of_the_response():
+    """A launch failure's text names local paths; the response carries a
+    fixed detail and the exception goes to the log."""
+    missing = FileNotFoundError(2, 'No such file or directory', '/Users/someone/.local/bin/kiro-cli')
+    denied = PermissionError(13, 'Permission denied', '/Users/someone/.local/bin/kiro-cli')
+    with patch('kiro_cli.build_kiro_command', return_value=(['kiro-cli', 'whoami'], False)), \
+         patch('kiro_cli.subprocess.run', side_effect=[missing, denied]):
+        missing_status = kiro_cli.check_kiro_auth()
+        denied_status = kiro_cli.check_kiro_auth()
+
+    assert missing_status == {'installed': False, 'logged_in': False, 'detail': 'kiro-cli was not found'}
+    assert denied_status == {'installed': False, 'logged_in': False, 'detail': 'kiro-cli whoami could not run'}
+
+
 def test_auth_gate_allows_signed_in_requests():
     with patch('app.kiro_cli.check_kiro_auth', return_value={
         'installed': True,

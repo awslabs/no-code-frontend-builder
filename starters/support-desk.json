@@ -4,7 +4,6 @@
   "title": "Customer support desk",
   "tagline": "Ticket queue, conversations and a knowledge base",
   "component_lib": "mui",
-  "theme_mode": "light",
   "prompt": "Build a customer support help-desk app for a software company's support team. Pages: Inbox with a three-column layout (queues on the left: my tickets, unassigned, urgent, closed; a ticket list in the middle with priority chips, SLA countdown and last-message preview; the selected conversation on the right with a message thread, a reply composer supporting canned responses, and a properties panel for status, priority, assignee and tags); Customers with a searchable table and a profile page showing plan, open tickets and satisfaction history; Knowledge base with a searchable list of articles grouped by category and an article editor; and Insights with KPI cards (first-response time, resolution time, CSAT, tickets per day) and a stacked bar chart by channel. Use an app bar with search and an avatar menu. Create realistic sample data in data/tickets.json (35 tickets with message threads), data/customers.json and data/articles.json and import it from those files. Include empty states for an empty queue and no search results, and a confirmation dialog before closing a ticket.",
   "design_system": {
     "name": "Service Indigo",

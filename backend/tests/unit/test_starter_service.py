@@ -10,6 +10,7 @@ import starter_service
 from config import STARTERS_DIR
 from errors import InvalidRequest
 from design_system_service import slugify
+from settings_service import THEME_MODES
 
 
 class TestShippedStarters:
@@ -40,7 +41,19 @@ class TestShippedStarters:
         for s in with_ds:
             slug = slugify(s['design_system']['name'])
             assert not slug.startswith('system-'), 'design system name must produce a stable slug'
-            assert s['design_system']['theme_mode'] == s['theme_mode']
+
+    def test_shipped_starters_take_their_color_mode_from_their_design_system(self):
+        # The design system owns the color mode, so a starter file has no
+        # top-level theme_mode, and each design system states its own rather
+        # than relying on the schema default.
+        for path in sorted(STARTERS_DIR.glob('*.json')):
+            data = json.loads(path.read_text(encoding='utf-8'))
+            assert 'theme_mode' not in data, path.name
+            assert data['design_system']['theme_mode'] in THEME_MODES, path.name
+        listed = {s['id']: s for s in starter_service.list_starters()['starters']}
+        for s in starter_service.load_starters():
+            assert 'theme_mode' not in s
+            assert listed[s['id']]['theme_mode'] == s['design_system']['theme_mode']
 
     def test_shipped_design_systems_carry_no_component_lib(self):
         # The starter's own component_lib is the only library it sets.
@@ -76,7 +89,7 @@ class TestShippedStarters:
 def custom_dir(tmp_path):
     good = {
         'id': 'good-one', 'order': 2, 'title': 'Good', 'tagline': 'Fine',
-        'prompt': 'x' * 300, 'component_lib': 'shadcn', 'theme_mode': 'light',
+        'prompt': 'x' * 300, 'component_lib': 'shadcn',
     }
     (tmp_path / 'good-one.json').write_text(json.dumps(good))
     (tmp_path / 'good-one.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
@@ -99,6 +112,9 @@ class TestService:
         assert all('prompt' not in s for s in body['starters'])
         assert body['starters'][1]['thumbnail_svg'].startswith('<svg')
         assert body['starters'][1]['has_design_system'] is False
+        # Without a design system there is no color mode to show; the app
+        # default applies when the starter is loaded.
+        assert body['starters'][1]['theme_mode'] is None
 
     def test_scripted_thumbnail_is_dropped(self, custom_dir):
         got = starter_service.get_starter('scripted', custom_dir)
@@ -117,25 +133,74 @@ class TestService:
         assert starter_service.load_starters(tmp_path / 'nope') == []
 
     def test_validate_rejects_bad_records(self):
-        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'mui', 'theme_mode': 'dark'}
+        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'mui'}
         starter_service.validate_starter(base)
+        colors = {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}
         for bad in (
             {**base, 'component_lib': 'bootstrap'},
-            {**base, 'theme_mode': 'system'},
             {**base, 'id': 'Has Caps'},
             {**base, 'order': '1'},
             {**base, 'design_system': {'name': 'X'}},  # missing brand colors
-            {**base, 'design_system': {'name': 'X', 'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}, 'theme_mode': 'light'}},  # theme mismatch
+            {**base, 'design_system': {'name': 'X', 'brand_colors': colors, 'theme_mode': 'system'}},
         ):
             with pytest.raises(starter_service.StarterInvalid):
                 starter_service.validate_starter(bad)
-        # a design system without an explicit theme inherits the default ('dark'), which must match the starter
-        ok = {**base, 'component_lib': 'cloudscape', 'design_system': {'name': 'X', 'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}}}
-        assert starter_service.validate_starter(ok)['design_system']['font'] == 'system'
+        # a design system without an explicit theme gets the schema default ('dark')
+        ok = {**base, 'component_lib': 'cloudscape', 'design_system': {'name': 'X', 'brand_colors': colors}}
+        validated = starter_service.validate_starter(ok)
+        assert validated['design_system']['font'] == 'system'
+        assert starter_service.starter_theme_mode(validated) == 'dark'
+
+    def test_the_design_system_sets_the_color_mode(self):
+        colors = {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}
+        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'cloudscape'}
+        for mode in THEME_MODES:
+            starter = starter_service.validate_starter({**base, 'design_system': {'name': 'X', 'brand_colors': colors, 'theme_mode': mode}})
+            assert 'theme_mode' not in starter
+            assert starter['design_system']['theme_mode'] == mode
+            assert starter_service.starter_theme_mode(starter) == mode
+        # No design system: no color mode of its own, so the app default applies.
+        assert starter_service.starter_theme_mode(starter_service.validate_starter(base)) is None
+
+    def test_a_legacy_top_level_theme_mode_is_ignored(self):
+        # Files written for an earlier version have a top-level theme_mode that
+        # had to match the design system's. It now loads whatever its value,
+        # even one that disagrees or is no longer valid, and is left out.
+        colors = {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}
+        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'cloudscape'}
+        for legacy_mode in ('dark', 'light', 'system', None):
+            starter = starter_service.validate_starter({
+                **base, 'theme_mode': legacy_mode,
+                'design_system': {'name': 'X', 'brand_colors': colors, 'theme_mode': 'light'},
+            })
+            assert 'theme_mode' not in starter
+            assert starter_service.starter_theme_mode(starter) == 'light'
+        no_system = starter_service.validate_starter({**base, 'theme_mode': 'dark'})
+        assert 'theme_mode' not in no_system and starter_service.starter_theme_mode(no_system) is None
+
+    def test_a_legacy_starter_file_loads_through_the_service(self, tmp_path):
+        # The 4.0.4 format: a top-level theme_mode beside the design system's.
+        legacy = {
+            'id': 'legacy-one', 'order': 1, 'title': 'Legacy', 'tagline': 'Older file',
+            'prompt': 'x' * 300, 'component_lib': 'cloudscape', 'theme_mode': 'dark',
+            'design_system': {'name': 'Legacy System', 'theme_mode': 'dark', 'component_lib': 'mui',
+                              'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}},
+        }
+        path = tmp_path / 'legacy-one.json'
+        raw = json.dumps(legacy)
+        path.write_text(raw, encoding='utf-8')
+        listed = starter_service.list_starters(tmp_path)['starters']
+        assert [s['id'] for s in listed] == ['legacy-one']
+        assert listed[0]['theme_mode'] == 'dark' and listed[0]['has_design_system'] is True
+        record = starter_service.get_starter('legacy-one', tmp_path)['starter']
+        assert 'theme_mode' not in record
+        assert record['design_system']['theme_mode'] == 'dark'
+        assert 'component_lib' not in record['design_system']
+        assert path.read_text(encoding='utf-8') == raw, 'reading never rewrites a starter file'
 
     def test_a_design_system_no_longer_has_to_match_the_starter_library(self):
         colors = {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}
-        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'cloudscape', 'theme_mode': 'dark'}
+        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'cloudscape'}
         # An older starter file whose design system names another library still loads; the field is dropped.
         legacy = {**base, 'design_system': {'name': 'X', 'brand_colors': colors, 'component_lib': 'mui', 'theme_mode': 'dark'}}
         starter = starter_service.validate_starter(legacy)

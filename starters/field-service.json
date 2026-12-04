@@ -4,7 +4,6 @@
   "title": "Field service work orders",
   "tagline": "Mobile-first jobs list for technicians",
   "component_lib": "chakra",
-  "theme_mode": "light",
   "prompt": "Build a mobile-first work-order app for HVAC field technicians; design for a 390px-wide phone first and let it scale up to desktop. Pages: Today with the technician's route as a vertical timeline of jobs (time window, customer, address, job type, priority badge) and a 'start job' button; Job detail with customer contact, equipment on site, a checklist of tasks with checkboxes, a parts-used list with an add-part form, photo placeholders, and a 'complete job' flow that asks for a signature placeholder and notes; History with a searchable list of completed jobs; and Profile with the technician's name, van stock summary and a sync status indicator. Use a bottom tab bar on mobile and a side navigation on desktop. Create realistic sample data in data/jobs.json (15 jobs across three days), data/customers.json and data/parts.json and import it from those files. Include a 'no jobs today' empty state, an empty state for History, and an offline banner component.",
   "design_system": {
     "name": "Trail Green",

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from config import logger
+from errors import APP_LOG_HINT, client_error_message
 from kiro_integration import (
     run_kiro_stream
 )
@@ -204,7 +205,8 @@ Output ONLY the markdown content, starting with a # heading. No explanations or 
 
         except Exception as exc:  # noqa: BLE001 - surfaced to the client as an event
             logger.error('generate: documentation run failed: %s', exc, exc_info=True)
-            yield sse_event({'error': f'Documentation generation failed: {exc}'})
+            reason = client_error_message(exc, APP_LOG_HINT)
+            yield sse_event({'error': f'Documentation generation failed. {reason}'})
             return
 
         if full_content.strip() and full_content.strip().startswith('#'):

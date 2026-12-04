@@ -240,6 +240,22 @@ def test_build_prompt_uses_the_project_library_with_a_legacy_system(ds, tmp_path
     _assert_cloudscape_colors(prompt)
 
 
+def test_build_prompt_uses_the_builds_color_mode_not_the_systems(ds, tmp_path):
+    # Selecting a design system fills its color mode into the composer, and
+    # the user can still flip it for a build. The build's theme_mode (the
+    # composer's) is what the prompt uses; the system's own is not read again.
+    import kiro_integration
+    from settings_service import BUILTIN_DEFAULTS
+    _legacy_mui_roastery(ds)  # theme_mode dark
+    project_path = tmp_path / 'coffee'
+    project_path.mkdir()
+    for mode in ('light', 'dark'):
+        settings = {**BUILTIN_DEFAULTS, 'component_lib': 'cloudscape', 'design_system': 'roastery', 'theme_mode': mode}
+        prompt = kiro_integration._compose_build_prompt(project_path, 'A coffee roaster ops app.', settings, [])
+        assert 'DESIGN SYSTEM: Roastery' in prompt
+        assert f'COLOR SCHEME: {mode} by default' in prompt
+
+
 def test_chat_context_uses_the_project_library_with_a_legacy_system(ds, tmp_path, monkeypatch):
     import kiro_integration
     from settings_service import BUILTIN_DEFAULTS
@@ -318,3 +334,29 @@ def test_options_shape(ds):
     opts = ds.design_system_options()
     assert {'fonts', 'radius_levels', 'density_levels'} <= set(opts)
     assert any(f['id'] == 'system' for f in opts['fonts'])
+
+
+@pytest.mark.parametrize('operation', ['create', 'update'])
+def test_writes_never_follow_a_link_planted_at_the_temporary_name(ds, tmp_path, operation):
+    """A link at the old predictable ``<id>.json.tmp`` name must not be
+    written through: the store writes a fresh, randomly named temporary file."""
+    if operation == 'update':
+        ds.create_design_system(_valid())
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('private', encoding='utf-8')
+    ds.DESIGN_SYSTEMS_DIR.mkdir(exist_ok=True)
+    planted = ds.DESIGN_SYSTEMS_DIR / 'acme-bold.json.tmp'
+    planted.symlink_to(outside)
+
+    if operation == 'create':
+        system = ds.create_design_system(_valid())
+    else:
+        system = ds.update_design_system('acme-bold', {'description': 'Updated'})
+
+    assert outside.read_text(encoding='utf-8') == 'private'
+    assert planted.is_symlink()
+    stored = json.loads((ds.DESIGN_SYSTEMS_DIR / 'acme-bold.json').read_text(encoding='utf-8'))
+    assert stored['id'] == system['id'] == 'acme-bold'
+    if operation == 'update':
+        assert stored['description'] == 'Updated'
+    assert sorted(p.name for p in ds.DESIGN_SYSTEMS_DIR.iterdir()) == ['acme-bold.json', 'acme-bold.json.tmp']

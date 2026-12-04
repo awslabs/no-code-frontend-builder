@@ -1783,6 +1783,144 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.close()
   })
 
+  await t.test('color mode: a starter takes its design system\'s mode, names a saved one that differs, and the build sends the composer\'s mode', async subtest => {
+    // Regression: applyStarter set the starter's own theme_mode, then
+    // selected a saved design system with the same name, which overwrote it.
+    // A saved "Roastery" set to light turned the dark Coffee roaster starter
+    // light without saying so. Starters no longer have a color mode; the
+    // fixtures still send the top-level field an earlier version had, which
+    // the renderer must ignore.
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+    page.setDefaultTimeout(10_000)
+    subtest.after(async () => {
+      if (!page.isClosed()) {
+        await page.screenshot({ path: '/tmp/frontend-review-starter-color-mode-failure.png' })
+        await page.close()
+      }
+    })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    const colors = { primary: '#c97b3a', secondary: '#6b3e26', accent: '#e8b86d' }
+    const system = (name: string, theme_mode: string) => ({
+      name, description: '', theme_mode, brand_colors: colors, neutrals: null,
+      font: 'system', radius: 'sm', density: 'compact', notes: '',
+    })
+    const saved = (id: string, name: string, theme_mode: string) => ({ id, ...system(name, theme_mode), version: 1, created_at: '', updated_at: '' })
+    // The user saved Roastery as light; Night Ops is not saved yet.
+    const store = [saved('roastery', 'Roastery', 'light')]
+    const brief = 'Build an internal operations app for a small team with tables and forms. '.repeat(5)
+    const starters = {
+      'shipment-control-tower': { title: 'Shipment control tower', component_lib: 'cloudscape', design_system: system('Night Ops', 'dark') },
+      'coffee-roaster-ops': { title: 'Coffee roaster operations', component_lib: 'cloudscape', design_system: system('Roastery', 'dark'), theme_mode: 'dark' },
+      'plain-brief': { title: 'Plain brief', component_lib: 'shadcn', design_system: null },
+    } as Record<string, { title: string; component_lib: string; design_system: ReturnType<typeof system> | null; theme_mode?: string }>
+    const builds: { theme_mode: string; settings: { design_system: string } }[] = []
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const method = route.request().method()
+      const json = (body: unknown, status = 200) => route.fulfill({ status, json: body, headers: cors })
+      const starterId = path.startsWith('/api/starters/') ? path.slice('/api/starters/'.length) : ''
+      if (method === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/build/stream') {
+        builds.push(route.request().postDataJSON() as never)
+        await route.fulfill({ body: `data: ${JSON.stringify({ error: 'fixture stops here' })}\n\n`, contentType: 'text/event-stream', headers: cors })
+      } else if (path === '/api/projects') await json([])
+      // The app default color mode is light.
+      else if (path === '/api/settings') await json({ settings: { ...DEFAULT_SETTINGS, component_lib: 'shadcn', theme_mode: 'light' }, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else if (path.endsWith('/history')) await json({ versions: [], current_version: null })
+      else if (path === '/api/starters') {
+        await json({ starters: Object.entries(starters).map(([id, s]) => ({
+          id, title: s.title, tagline: 'Fixture', component_lib: s.component_lib, thumbnail_svg: null,
+          theme_mode: s.design_system?.theme_mode ?? null, has_design_system: s.design_system !== null,
+        })) })
+      } else if (starterId in starters) {
+        await json({ starter: { id: starterId, order: 1, tagline: 'Fixture', prompt: brief, thumbnail_svg: null, ...starters[starterId] } })
+      } else if (path === '/api/design-systems' && method === 'POST') {
+        const body = route.request().postDataJSON() as unknown as ReturnType<typeof system>
+        const id = body.name.toLowerCase().replace(/\s+/g, '-')
+        if (store.some(d => d.id === id)) await json({ error: `Design system '${id}' already exists` }, 409)
+        else {
+          const created = saved(id, body.name, body.theme_mode)
+          store.push(created)
+          await json(created, 201)
+        }
+      } else if (path === '/api/design-systems') await json({ design_systems: store, options: {} })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], models: [], manualCount: 0 })
+    })
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    const designSystem = page.getByTitle('Design system', { exact: true })
+    const notice = page.getByRole('status').filter({ hasText: 'Starter loaded' })
+    // The composer's color mode, as the component preview shows it.
+    const composerTheme = async () => {
+      await page.getByTitle('Preview components').click()
+      const src = await page.locator('iframe[title$="component preview"]').getAttribute('src')
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog', { name: 'Component Library Preview' }).waitFor({ state: 'detached' })
+      return new URL(src!, 'http://x/').searchParams.get('theme')
+    }
+    const loadStarter = async (title: string) => {
+      await page.getByTitle(new RegExp(`^${title}`)).click()
+      await notice.waitFor()
+      return notice.innerText()
+    }
+    const build = async (name: string) => {
+      await page.getByRole('button', { name: /^Build/ }).click()
+      await page.getByPlaceholder('My Awesome App').fill(name)
+      await page.getByPlaceholder('My Awesome App').press('Enter')
+      await page.getByText('Build Failed', { exact: true }).waitFor()
+      await page.getByTitle('Back to Home').click()
+      await page.getByPlaceholder(/dashboard that visualizes/).waitFor()
+      return builds.at(-1)!
+    }
+    await page.waitForFunction(() => document.querySelector('[data-tour="component-lib"] [role="combobox"]')?.textContent === 'ShadCN')
+    assert.equal(await composerTheme(), 'light', 'the app default fills the composer')
+
+    // The gallery tags a card with its design system's mode, and none without one.
+    const card = (title: string) => page.getByTitle(new RegExp(`^${title}`))
+    assert.equal(await card('Shipment control tower').getByText(/^dark$/i).count(), 1)
+    assert.equal(await card('Plain brief').getByText(/^(dark|light)$/i).count(), 0)
+
+    // A starter whose design system is new: it is created and sets the mode.
+    assert.equal(await loadStarter('Shipment control tower'), 'Starter loaded — edit anything, then Build')
+    assert.equal(await designSystem.innerText(), 'Night Ops')
+    assert.equal(await composerTheme(), 'dark')
+    await notice.waitFor({ state: 'detached' })
+
+    // A starter without a design system: the app default.
+    assert.equal(await loadStarter('Plain brief'), 'Starter loaded — edit anything, then Build')
+    assert.equal(await designSystem.innerText(), 'Design system')
+    assert.equal(await composerTheme(), 'light')
+    await notice.waitFor({ state: 'detached' })
+
+    // The dark Coffee roaster starter with the user's light Roastery: the
+    // saved system is used, and the notice names it and its mode.
+    assert.equal(await loadStarter('Coffee roaster operations'), 'Starter loaded. Using your saved Roastery design system (light).')
+    assert.equal(await designSystem.innerText(), 'Roastery')
+    assert.equal(await composerTheme(), 'light')
+    const first = await build('Roastery Light')
+    assert.equal(first.theme_mode, 'light')
+    assert.equal(first.settings.design_system, 'roastery')
+
+    // Flipping the mode in the composer is what the build sends.
+    await page.getByTitle('Preview components').click()
+    const preview = page.getByRole('dialog', { name: 'Component Library Preview' })
+    await preview.getByRole('button', { name: 'Dark' }).click()
+    await page.keyboard.press('Escape')
+    await preview.waitFor({ state: 'detached' })
+    assert.equal(await composerTheme(), 'dark')
+    await page.getByPlaceholder(/dashboard that visualizes/).fill('Another app')
+    assert.equal(await designSystem.innerText(), 'Roastery')
+    const second = await build('Roastery Dark')
+    assert.equal(second.theme_mode, 'dark')
+    assert.equal(second.settings.design_system, 'roastery')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
   await t.test('preview unavailable: install warning, no ready notice, and Retry preview after a build and an edit', async subtest => {
     // The first-build install failure used to be dropped (the hook read only
     // data.type), and a preview that never came back still produced "Your

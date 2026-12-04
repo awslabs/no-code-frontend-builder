@@ -4,7 +4,6 @@
   "title": "Employee onboarding portal",
   "tagline": "Checklists, paperwork and a first-week plan",
   "component_lib": "shadcn",
-  "theme_mode": "light",
   "prompt": "Build an employee onboarding portal used by new hires and HR. Pages: Welcome with the new hire's name, start date, a progress ring for onboarding completion and a 'today' card of what to do next; Checklist grouped by phase (before day one, first day, first week, first month) with checkboxes, due dates, owner badges (you, manager, IT, HR) and a filter for overdue items; Documents with a table of forms to sign or upload (status: not started, in progress, done) and a detail sheet per document; Team with cards for the manager, buddy and teammates including role and a short intro; and an HR view with a table of all new hires and their completion percentage. Use a top bar with the company name and a sidebar for navigation. Create realistic sample data in data/hires.json (8 hires), data/tasks.json (30 tasks) and data/documents.json and import it from those files. Include an all-done celebration empty state for the checklist and a friendly empty state for Documents.",
   "design_system": {
     "name": "Calm Workplace",

@@ -4,7 +4,6 @@
   "title": "Shipment control tower",
   "tagline": "Track loads, exceptions and carrier performance",
   "component_lib": "cloudscape",
-  "theme_mode": "dark",
   "prompt": "Build a logistics control-tower app for a shipper that tracks freight across carriers. Pages: Live board with KPI cards (in transit, delivered today, at risk, exceptions), a table of active shipments (reference, origin, destination, carrier, mode, ETA, status, risk flag) with saved filters, and a detail split panel showing milestones as a vertical timeline and a map placeholder; Exceptions with a prioritized list of delayed or damaged shipments, each with a root-cause tag and an 'assign owner' action; Carriers with a scorecard table (on-time percentage, tender acceptance, damage rate, cost per mile) and a bar chart comparing carriers; and Reports with a weekly on-time trend line chart and CSV export button. Use a side navigation, breadcrumbs and a notifications flashbar for new exceptions. Create realistic sample data in data/shipments.json (60 rows), data/exceptions.json and data/carriers.json and import it from those files. Tables need empty states and column preferences; the detail panel needs a 'select a shipment' empty state.",
   "design_system": {
     "name": "Night Ops",

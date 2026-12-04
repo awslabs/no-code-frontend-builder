@@ -264,8 +264,9 @@ def _run_install(argv: list[str], cwd: Path, log_tag: str, timeout: float) -> Pr
         return PreviewStartError('InstallTimeout',
                                  f'{label} did not finish within {timeout:g} seconds.', _NETWORK_HINT)
     except (OSError, subprocess.SubprocessError) as e:
+        # The exception text names local paths: it stays in the log.
         logger.error(f"[{log_tag}] {label} error in {cwd}: {e}")
-        return PreviewStartError('InstallFailed', f'{label} could not run: {e}', _NETWORK_HINT)
+        return PreviewStartError('InstallFailed', f'{label} could not run.', _NETWORK_HINT)
     if result.returncode != 0:
         stderr = result.stderr or ''
         logger.error(f"[{log_tag}] {label} failed (exit {result.returncode}) in {cwd}: "
