@@ -40,17 +40,28 @@ class TestShippedStarters:
         for s in with_ds:
             slug = slugify(s['design_system']['name'])
             assert not slug.startswith('system-'), 'design system name must produce a stable slug'
-            assert s['design_system']['component_lib'] == s['component_lib']
+            assert s['design_system']['theme_mode'] == s['theme_mode']
+
+    def test_shipped_design_systems_carry_no_component_lib(self):
+        # The starter's own component_lib is the only library it sets.
+        for path in sorted(STARTERS_DIR.glob('*.json')):
+            data = json.loads(path.read_text(encoding='utf-8'))
+            assert 'component_lib' not in data['design_system'], path.name
+            assert data['component_lib'] in starter_service.COMPONENT_LIBS
+        for s in starter_service.load_starters():
+            assert 'component_lib' not in s['design_system']
 
     def test_every_starter_ships_a_distinct_design_system(self):
         # One per starter, with unique names (creation is idempotent by slug,
-        # so two starters sharing a name would silently share one system),
-        # and together they cover every library, font, radius and density.
+        # so two starters sharing a name would silently share one system).
+        # The starters cover every library; their systems every font, radius
+        # and density.
         import design_system_service as dss
-        systems = [s['design_system'] for s in starter_service.load_starters()]
+        starters = starter_service.load_starters()
+        systems = [s['design_system'] for s in starters]
         assert all(systems), 'every starter has a design system'
         assert len({slugify(d['name']) for d in systems}) == len(systems)
-        assert {d['component_lib'] for d in systems} == {'shadcn', 'cloudscape', 'antd', 'chakra', 'mui'}
+        assert {s['component_lib'] for s in starters} == set(starter_service.COMPONENT_LIBS)
         assert {d['theme_mode'] for d in systems} == {'light', 'dark'}
         assert {d['font'] for d in systems} == set(dss.FONT_STACKS)
         assert {d['radius'] for d in systems} == set(dss.RADIUS_LEVELS)
@@ -114,13 +125,24 @@ class TestService:
             {**base, 'id': 'Has Caps'},
             {**base, 'order': '1'},
             {**base, 'design_system': {'name': 'X'}},  # missing brand colors
-            {**base, 'design_system': {'name': 'X', 'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}, 'component_lib': 'shadcn', 'theme_mode': 'dark'}},  # lib mismatch
+            {**base, 'design_system': {'name': 'X', 'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}, 'theme_mode': 'light'}},  # theme mismatch
         ):
             with pytest.raises(starter_service.StarterInvalid):
                 starter_service.validate_starter(bad)
-        # a design system without an explicit lib/theme inherits the defaults ('cloudscape'/'dark') — must match the starter
+        # a design system without an explicit theme inherits the default ('dark'), which must match the starter
         ok = {**base, 'component_lib': 'cloudscape', 'design_system': {'name': 'X', 'brand_colors': {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}}}
         assert starter_service.validate_starter(ok)['design_system']['font'] == 'system'
+
+    def test_a_design_system_no_longer_has_to_match_the_starter_library(self):
+        colors = {'primary': '#000000', 'secondary': '#111111', 'accent': '#222222'}
+        base = {'id': 'a', 'title': 't', 'tagline': 'g', 'prompt': 'p' * 300, 'component_lib': 'cloudscape', 'theme_mode': 'dark'}
+        # An older starter file whose design system names another library still loads; the field is dropped.
+        legacy = {**base, 'design_system': {'name': 'X', 'brand_colors': colors, 'component_lib': 'mui', 'theme_mode': 'dark'}}
+        starter = starter_service.validate_starter(legacy)
+        assert starter['component_lib'] == 'cloudscape'
+        assert 'component_lib' not in starter['design_system']
+        for lib in starter_service.COMPONENT_LIBS:
+            assert starter_service.validate_starter({**base, 'component_lib': lib, 'design_system': {'name': 'X', 'brand_colors': colors}})['component_lib'] == lib
 
 
 class TestSeedingDefaultDesignSystems:
@@ -162,7 +184,7 @@ class TestSeedingDefaultDesignSystems:
     def test_existing_systems_are_kept_as_the_user_left_them(self, store):
         import design_system_service
         design_system_service.create_design_system({
-            'name': 'Roastery', 'component_lib': 'mui', 'theme_mode': 'light',
+            'name': 'Roastery', 'theme_mode': 'light',
             'brand_colors': {'primary': '#111111', 'secondary': '#222222', 'accent': '#333333'},
         })
         design_system_service.create_design_system({
@@ -174,6 +196,21 @@ class TestSeedingDefaultDesignSystems:
         assert roastery is not None and roastery['brand_colors']['primary'] == '#111111'
         assert design_system_service.get_design_system('my-own') is not None
         assert 'roastery' in self._marker(store) and 'my-own' not in self._marker(store)
+
+    def test_seeding_leaves_an_earlier_versions_file_untouched(self, store):
+        # A Roastery saved by an earlier version still names Material UI on
+        # disk. Seeding neither rewrites nor deletes it.
+        import design_system_service
+        store.mkdir(parents=True)
+        legacy = store / 'roastery.json'
+        raw = json.dumps({'id': 'roastery', 'name': 'Roastery', 'component_lib': 'mui', 'theme_mode': 'dark',
+                          'brand_colors': {'primary': '#111111', 'secondary': '#222222', 'accent': '#333333'}})
+        legacy.write_text(raw, encoding='utf-8')
+        created = starter_service.seed_starter_design_systems()
+        assert 'roastery' not in created
+        assert legacy.read_text(encoding='utf-8') == raw
+        roastery = design_system_service.get_design_system('roastery')
+        assert roastery is not None and 'component_lib' not in roastery
 
     def test_an_unreadable_marker_does_not_duplicate_or_crash(self, store):
         import design_system_service

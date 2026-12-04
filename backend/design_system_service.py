@@ -5,9 +5,15 @@
 
 A design system captures the visual decisions that are otherwise re-entered on
 every build - brand colours, optional neutral palette, typography, corner
-radius, density, default component library and colour mode, plus free-text
-style notes. Systems are stored as JSON files under ``DATA_DIR/design-systems``
-and referenced from project/app settings by id (``settings['design_system']``).
+radius, density and colour mode, plus free-text style notes. Systems are stored
+as JSON files under ``DATA_DIR/design-systems`` and referenced from project/app
+settings by id (``settings['design_system']``).
+
+A design system has no component library: the library belongs to the project
+and app settings (and the composer), so choosing a system never changes it.
+Files written by earlier versions may still carry ``component_lib``; they load
+unchanged on disk, and the field is ignored on read and dropped from the API.
+A ``component_lib`` sent by an older renderer is accepted and ignored.
 
 Security posture: ids are validated with the same no-leading-dash pattern used
 for agent names and are used only as file stems inside the store directory;
@@ -26,7 +32,6 @@ from config import DATA_DIR, logger
 from project_files import authorized_project_root
 from settings_service import (
     AGENT_NAME_RE,
-    COMPONENT_LIBS,
     HEX_COLOR_RE,
     THEME_MODES,
     SettingsValidationError,
@@ -121,6 +126,8 @@ def validate_design_system(payload: dict, base: dict | None = None) -> dict:
     """Validate a full or partial design system, merged over ``base``.
 
     Returns a normalised dict without ``id``/timestamps (the store adds those).
+    Fields outside ``_EDITABLE_FIELDS``, including a legacy ``component_lib``,
+    are ignored rather than rejected.
     """
     if not isinstance(payload, dict):
         raise SettingsValidationError('design system must be an object')
@@ -135,7 +142,6 @@ def validate_design_system(payload: dict, base: dict | None = None) -> dict:
     return {
         'name': _clean_text(merged.get('name'), 'name', MAX_NAME_LEN, required=True),
         'description': _clean_text(merged.get('description'), 'description', MAX_DESCRIPTION_LEN),
-        'component_lib': _validate_choice('component_lib', merged.get('component_lib', 'cloudscape'), COMPONENT_LIBS),
         'theme_mode': _validate_choice('theme_mode', merged.get('theme_mode', 'dark'), THEME_MODES),
         'brand_colors': brand_colors,
         'neutrals': _validate_neutrals(merged.get('neutrals')),
@@ -147,7 +153,7 @@ def validate_design_system(payload: dict, base: dict | None = None) -> dict:
 
 
 _EDITABLE_FIELDS = (
-    'name', 'description', 'component_lib', 'theme_mode', 'brand_colors',
+    'name', 'description', 'theme_mode', 'brand_colors',
     'neutrals', 'font', 'radius', 'density', 'notes',
 )
 
@@ -254,7 +260,10 @@ def delete_design_system(system_id: str) -> None:
 
 
 def design_system_from_project(project_id: str, payload: dict, app_state) -> dict:
-    """Snapshot a project's effective design settings as a new design system."""
+    """Snapshot a project's effective design settings as a new design system.
+
+    The project's component library is not copied: it stays a project setting.
+    """
     project = app_state.projects.get(project_id)
     if not project:
         raise DesignSystemNotFound(project_id)
@@ -268,7 +277,6 @@ def design_system_from_project(project_id: str, payload: dict, app_state) -> dic
     body = {
         'name': payload.get('name') or project.get('name') or project_id,
         'description': payload.get('description', ''),
-        'component_lib': settings['component_lib'],
         'theme_mode': settings['theme_mode'],
         'brand_colors': settings['brand_colors'],
         'font': payload.get('font', 'system'),
@@ -312,7 +320,9 @@ def resolve_for_settings(settings: dict | None) -> dict | None:
 def design_system_instructions(system: dict, component_lib: str, format_brand_colors) -> str:
     """Render prompt instructions for ``system``.
 
-    ``format_brand_colors`` is ``kiro_integration._format_brand_colors`` passed
+    ``component_lib`` is the project's selected library; the system itself has
+    none, so a legacy ``component_lib`` left in its file can never steer the
+    prompt. ``format_brand_colors`` is ``kiro_integration._format_brand_colors`` passed
     in to avoid a circular import; it produces the library-specific colour
     block, which this function extends with the rest of the system.
     """

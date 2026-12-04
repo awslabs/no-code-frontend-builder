@@ -11,9 +11,9 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import {
-  COMPONENT_LIB_LABELS, DENSITY_LABELS, FONT_LABELS, RADIUS_LABELS,
+  DENSITY_LABELS, FONT_LABELS, RADIUS_LABELS,
   createDesignSystem, deleteDesignSystem, fetchDesignSystems, updateDesignSystem,
-  type ComponentLib, type DesignSystem, type DesignSystemDensity, type DesignSystemFont,
+  type DesignSystem, type DesignSystemDensity, type DesignSystemFont,
   type DesignSystemInput, type DesignSystemRadius, type ThemeMode,
 } from '@/lib/settings'
 
@@ -29,13 +29,12 @@ interface Props {
   saveFromProject?: () => Promise<DesignSystem>
 }
 
-const COMPONENT_LIBS: ComponentLib[] = ['cloudscape', 'shadcn', 'mui', 'chakra', 'antd']
 const FONTS: DesignSystemFont[] = ['system', 'humanist', 'geometric', 'serif', 'mono']
 const RADII: DesignSystemRadius[] = ['none', 'sm', 'md', 'lg', 'full']
 const DENSITIES: DesignSystemDensity[] = ['compact', 'comfortable', 'spacious']
 
 const BLANK: DesignSystemInput = {
-  name: '', description: '', component_lib: 'cloudscape', theme_mode: 'dark',
+  name: '', description: '', theme_mode: 'dark',
   brand_colors: { primary: '#8b5cf6', secondary: '#ec4899', accent: '#06b6d4' },
   font: 'system', radius: 'md', density: 'comfortable', notes: '',
 }
@@ -125,7 +124,7 @@ export function DesignSystemsDialog({ open, onOpenChange, apiUrl, selectedId, on
           </DialogTitle>
           <DialogDescription className="text-fg-50">
             {inList
-              ? 'Reusable design direction — brand colors, typography, shape and density — applied to every build that selects it.'
+              ? 'Reusable design direction — brand colors, typography, shape and density — applied to every build that selects it, with the component library you choose in the composer.'
               : 'System fonts only; no web fonts are loaded. Notes are guidance for the generator.'}
           </DialogDescription>
         </DialogHeader>
@@ -154,7 +153,7 @@ export function DesignSystemsDialog({ open, onOpenChange, apiUrl, selectedId, on
                       {selectedId === s.id && <Check className="w-3.5 h-3.5 text-emerald-400" />}
                     </div>
                     <p className="text-xs text-fg-40 truncate">
-                      {COMPONENT_LIB_LABELS[s.component_lib]} · {FONT_LABELS[s.font]} · {RADIUS_LABELS[s.radius]} · {DENSITY_LABELS[s.density]}
+                      {FONT_LABELS[s.font]} · {RADIUS_LABELS[s.radius]} · {DENSITY_LABELS[s.density]}
                     </p>
                   </div>
                   {onSelect && (
@@ -212,10 +211,6 @@ export function DesignSystemsDialog({ open, onOpenChange, apiUrl, selectedId, on
             </div>
 
             <div className="grid grid-cols-2 gap-3">
-              <Field label="Component library">
-                <PickerSelect value={draft.component_lib!} onChange={(v) => setDraft({ ...draft, component_lib: v as ComponentLib })}
-                  items={COMPONENT_LIBS.map((c) => [c, COMPONENT_LIB_LABELS[c]])} />
-              </Field>
               <Field label="Color mode">
                 <PickerSelect value={draft.theme_mode!} onChange={(v) => setDraft({ ...draft, theme_mode: v as ThemeMode })}
                   items={[['dark', 'Dark'], ['light', 'Light']]} />

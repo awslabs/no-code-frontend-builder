@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Midnight Violet",
     "description": "Deep, vivid dark palette for the SaaS analytics starter",
-    "component_lib": "mui",
     "theme_mode": "dark",
     "brand_colors": {
       "primary": "#7C3AED",

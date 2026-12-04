@@ -13,6 +13,11 @@ preview where you can request changes, point to the element you mean, and
 revisit earlier versions. You don't need to write code to shape the prototype,
 and you can export the React project when you're ready to develop it further.
 
+<p align="center">
+  <img src="docs/images/demo.gif" width="900"
+       alt="Sped-up demo: a coffee roaster prompt is typed into Describe, Material UI, the Roastery design system and light mode are selected, and the app is built. The generated app is explored, the Inspector is used to ask for the low-stock card to turn amber, and the version diff is shown.">
+</p>
+
 **Install on an Apple silicon Mac.** Download the signed DMG from the
 [latest release](https://github.com/awslabs/no-code-frontend-builder/releases/latest)
 and follow [Install](#install). To run from source instead, follow
@@ -68,6 +73,13 @@ spctl -a -vv -t open --context context:primary-signature No-Code-Frontend-Builde
 - Reusable design systems (brand colors, typography, shape, density, notes)
   applied to builds and chat edits
 - Open generated source in Kiro
+
+| | |
+|---|---|
+| ![In the shipment preview, an inspector comment on the Priority Shipments heading reads "Make shipment status easier to scan."](docs/images/inspector-comment.webp) | ![The design review lists findings, with an Apply fix action next to a finding.](docs/images/review-findings.webp) |
+| **Point at what to change.** Click an element in the preview and describe the change. | **Review the design.** Findings come with a one-click Apply fix request. |
+| ![The read-only code viewer displays React source from the generated shipment prototype.](docs/images/generated-source.webp) | ![An architecture document describes the generated shipment prototype.](docs/images/architecture-doc.webp) |
+| **Read the generated source.** It's a React and TypeScript project you can export. | **Document the architecture.** Generate a component diagram for the prototype. |
 
 ## Requirements
 

@@ -49,7 +49,9 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
 
     The inline ``design_system`` is validated with the design-system schema
     (without persisting it) so a broken starter fails loudly in tests rather
-    than at click time.
+    than at click time. It must use the starter's color mode, since neutral
+    palettes are light- or dark-specific. It carries no component library:
+    the starter's own ``component_lib`` is the only one it sets.
     """
     if not isinstance(data, dict):
         raise StarterInvalid('starter must be an object')
@@ -78,8 +80,8 @@ def validate_starter(data: dict, expected_id: str | None = None) -> dict:
             validated = validate_design_system(design_system)
         except SettingsValidationError as e:
             raise StarterInvalid(f'design_system: {e}') from e
-        if validated['component_lib'] != data['component_lib'] or validated['theme_mode'] != data['theme_mode']:
-            raise StarterInvalid('design_system must use the same component_lib and theme_mode as the starter')
+        if validated['theme_mode'] != data['theme_mode']:
+            raise StarterInvalid('design_system must use the same theme_mode as the starter')
         design_system = validated
 
     return {

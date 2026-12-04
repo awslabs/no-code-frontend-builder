@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Boutique Ink",
     "description": "Editorial black, warm grey and gold for the storefront admin starter",
-    "component_lib": "antd",
     "theme_mode": "light",
     "brand_colors": {
       "primary": "#1C1917",

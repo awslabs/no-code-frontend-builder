@@ -9018,7 +9018,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### dompurify
 
-- dompurify; version 3.4.17 -- https://github.com/cure53/DOMPurify
+- dompurify; version 3.5.0 -- https://github.com/cure53/DOMPurify
 
 License: (MPL-2.0 OR Apache-2.0)
 
