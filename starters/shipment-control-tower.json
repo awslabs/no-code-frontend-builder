@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Night Ops",
     "description": "High-contrast operations palette for the shipment control tower starter",
-    "component_lib": "cloudscape",
     "theme_mode": "dark",
     "brand_colors": {
       "primary": "#F5A524",

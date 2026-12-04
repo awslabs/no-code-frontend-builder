@@ -1,5 +1,34 @@
 # Changelog
 
+## [4.0.4] - 2026-12-03
+
+### Security
+
+- DOMPurify, which the app uses to sanitize Mermaid diagrams, is updated from
+  3.4.17 to 3.5.0. This fixes GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j.
+  Neither the app nor Mermaid turns on the affected SAFE_FOR_TEMPLATES option.
+
+### Fixed
+
+- Loading a starter or selecting a design system no longer changes the
+  component library. A starter that reused a saved design system of the same
+  name took that system's library: with a saved "Roastery" set to Material UI,
+  loading the Coffee roaster starter switched the build from Cloudscape to
+  Material UI without saying so. The library is now set only in project and
+  app settings and in the composer. A starter still sets its own library when
+  you load it.
+
+### Changed
+
+- Design systems no longer include a component library. The editor has no
+  library picker, the list no longer shows one, and saving a project as a
+  design system does not copy it. Design systems saved by earlier versions
+  load unchanged and their files are not rewritten; a library recorded in them
+  is ignored. Color mode stays part of a design system.
+- The macOS and Windows user guides say that a design system does not choose
+  the component library, and how a starter uses a saved design system with
+  the same name.
+
 ## [4.0.3] - 2026-12-03
 
 ### Security
@@ -13,7 +42,7 @@
   - cross-spawn 7.1.2 in the desktop and web app (GHSA-ghv9-86vm-4v8m).
   - tar 8.1.0 in the desktop packaging tools, through an npm override,
     because electron-builder and node-gyp still ask for tar 7. This fixes the
-    17 tar advisories reported against 7.5.22.
+    20 tar advisories reported against 7.5.22.
   - minimatch 11.0.10 in the desktop and web app, through an npm override
     that replaces only the affected 7.0.0 to 11.0.7 copies
     (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4).

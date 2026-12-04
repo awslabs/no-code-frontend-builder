@@ -1692,6 +1692,97 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.close()
   })
 
+  await t.test('component library: a starter keeps its library over a saved design system, and choosing a system never changes it', async subtest => {
+    // Regression: the owner's saved "Roastery" design system was set to
+    // Material UI. Loading the Coffee roaster starter (Cloudscape) reused it
+    // and silently switched the build to Material UI. Design systems no
+    // longer carry a library; the fixtures still send the field an earlier
+    // version stored, which the renderer must ignore.
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+    page.setDefaultTimeout(10_000)
+    subtest.after(async () => {
+      if (!page.isClosed()) {
+        await page.screenshot({ path: '/tmp/frontend-review-component-library-failure.png' })
+        await page.close()
+      }
+    })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    const legacy = (id: string, name: string, component_lib: string, theme_mode: string) => ({
+      id, name, description: '', component_lib, theme_mode,
+      brand_colors: { primary: '#c97b3a', secondary: '#6b3e26', accent: '#e8b86d' }, neutrals: null,
+      font: 'system', radius: 'sm', density: 'compact', notes: '', version: 1, created_at: '', updated_at: '',
+    })
+    const systems = [legacy('roastery', 'Roastery', 'mui', 'dark'), legacy('service-indigo', 'Service Indigo', 'antd', 'light')]
+    const starter = {
+      id: 'coffee-roaster-ops', title: 'Coffee roaster operations', tagline: 'Inventory, roast batches and wholesale orders',
+      component_lib: 'cloudscape', theme_mode: 'dark', thumbnail_svg: null,
+    }
+    const brief = 'Build an internal operations app for a small coffee roaster. '.repeat(6)
+    const creates: unknown[] = []
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const method = route.request().method()
+      const json = (body: unknown, status = 200) => route.fulfill({ status, json: body, headers: cors })
+      if (method === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects') await json([])
+      else if (path === '/api/settings') await json({ settings: { ...DEFAULT_SETTINGS, component_lib: 'shadcn' }, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else if (path === '/api/starters') await json({ starters: [{ ...starter, has_design_system: true }] })
+      else if (path === '/api/starters/coffee-roaster-ops') {
+        await json({ starter: { ...starter, order: 1, prompt: brief, design_system: {
+          name: 'Roastery', description: '', theme_mode: 'dark', brand_colors: systems[0].brand_colors,
+          neutrals: null, font: 'system', radius: 'sm', density: 'compact', notes: '' } } })
+      } else if (path === '/api/design-systems' && method === 'POST') {
+        creates.push(route.request().postDataJSON())
+        await json({ error: "Design system 'roastery' already exists" }, 409)
+      } else if (path === '/api/design-systems') await json({ design_systems: systems, options: {} })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], models: [], manualCount: 0 })
+    })
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    const library = page.locator('[data-tour="component-lib"] [role="combobox"]')
+    const designSystem = page.getByTitle('Design system', { exact: true })
+    await page.waitForFunction(() => document.querySelector('[data-tour="component-lib"] [role="combobox"]')?.textContent === 'ShadCN')
+
+    await page.getByTitle(/^Coffee roaster operations/).click()
+    await page.getByRole('status').filter({ hasText: 'Starter loaded' }).waitFor()
+    assert.equal(creates.length, 1, 'the starter offers its design system once')
+    assert.equal(await designSystem.innerText(), 'Roastery')
+    assert.equal(await library.innerText(), 'Cloudscape', 'the saved Roastery must not switch the starter to Material UI')
+
+    // Choosing a design system keeps the library the user picked.
+    await library.click()
+    await page.getByRole('option', { name: 'Material UI' }).click()
+    assert.equal(await library.innerText(), 'Material UI')
+    await designSystem.click()
+    const dialog = page.getByRole('dialog', { name: 'Design Systems' })
+    await dialog.waitFor()
+    for (const label of ['Material UI', 'Ant Design', 'Cloudscape']) {
+      assert.equal(await dialog.getByText(label).count(), 0, `the design system list names ${label}`)
+    }
+    await dialog.locator('div.rounded-lg.border', { hasText: 'Service Indigo' }).getByRole('button', { name: 'Use' }).click()
+    await dialog.waitFor({ state: 'detached' })
+    assert.equal(await designSystem.innerText(), 'Service Indigo')
+    assert.equal(await library.innerText(), 'Material UI')
+
+    // The editor has no component library picker.
+    await designSystem.click()
+    await dialog.waitFor()
+    await dialog.locator('div.rounded-lg.border', { hasText: 'Roastery' }).getByRole('button', { name: 'Edit' }).click()
+    const editor = page.getByRole('dialog', { name: 'Edit Roastery' })
+    await editor.getByText('Color mode', { exact: true }).waitFor()
+    assert.equal(await editor.getByText('Component library').count(), 0)
+    assert.deepEqual(await editor.getByRole('combobox').allInnerTexts(), ['Dark', 'System default', 'Slight', 'Compact'])
+    await page.keyboard.press('Escape')
+    await editor.waitFor({ state: 'detached' })
+    assert.equal(await library.innerText(), 'Material UI')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
   await t.test('preview unavailable: install warning, no ready notice, and Retry preview after a build and an edit', async subtest => {
     // The first-build install failure used to be dropped (the hook read only
     // data.type), and a preview that never came back still produced "Your

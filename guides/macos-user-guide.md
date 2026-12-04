@@ -141,8 +141,10 @@ No-Code Frontend Builder).
 **Start from an example.** The home screen offers eight curated starters —
 a coffee roaster's operations app, a clinic scheduler, a SaaS analytics
 dashboard, and more. Picking one fills in the description, component library
-and color mode (and a matching design system when the starter ships one).
-Edit anything you like; nothing builds until you click **Build**.
+and color mode, and selects the starter's design system. If you already have a
+design system with the same name, the starter selects yours instead; the
+component library stays the starter's. Edit anything you like; nothing builds
+until you click **Build**.
 
 **Ask before you change.** The composer has a **Build / Ask** switch. In Ask
 mode Kiro reads the project with read-only tools and explains it — where a
@@ -212,9 +214,14 @@ imported or duplicated project, or one created before this release, uses
 settings.
 
 You can also create **design systems** from the build screen: reusable sets of
-brand colors, typography, shape, density, and style notes. Apply one to a build
-and its look carries through the initial generation and later chat edits, or
-save an existing project's look as a new system to reuse it.
+brand colors, color mode, typography, shape, density, and style notes. Apply
+one to a build and its look carries through the initial generation and later
+chat edits, or save an existing project's look as a new system to reuse it.
+
+A design system does not include a component library. Choose the library in
+the composer or in settings; selecting a design system leaves it unchanged.
+Design systems saved by an earlier version may still record a library; it is
+ignored.
 
 ## Kiro CLI Troubleshooting
 

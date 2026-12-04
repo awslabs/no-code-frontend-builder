@@ -198,11 +198,13 @@ export interface DesignSystemNeutrals {
   text?: string
 }
 
+// A design system has no component library: the library belongs to the
+// project and app settings and the composer. The backend ignores a
+// component_lib that an earlier version wrote or sent.
 export interface DesignSystem {
   id: string
   name: string
   description: string
-  component_lib: ComponentLib
   theme_mode: ThemeMode
   brand_colors: BrandColors
   neutrals: DesignSystemNeutrals | null
@@ -221,6 +223,15 @@ export interface DesignSystemOptions {
 }
 
 export type DesignSystemInput = Partial<Omit<DesignSystem, 'id' | 'created_at' | 'updated_at'>>
+
+/**
+ * What selecting a design system changes on the build screen: its color mode
+ * and brand colors. The component library is left as the user chose it, even
+ * when the system's record still carries one from an earlier version.
+ */
+export function designSystemComposerValues(system: DesignSystem): { theme_mode: ThemeMode; brand_colors: BrandColors } {
+  return { theme_mode: system.theme_mode, brand_colors: system.brand_colors }
+}
 
 export const FONT_LABELS: Record<DesignSystemFont, string> = {
   system: 'System default',

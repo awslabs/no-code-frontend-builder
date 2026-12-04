@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Service Indigo",
     "description": "Focused, friendly palette for the support desk starter",
-    "component_lib": "mui",
     "theme_mode": "light",
     "brand_colors": {
       "primary": "#4F46E5",

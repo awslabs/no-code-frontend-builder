@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Roastery",
     "description": "Warm, earthy palette for the coffee roaster starter",
-    "component_lib": "cloudscape",
     "theme_mode": "dark",
     "brand_colors": {
       "primary": "#C97B3A",

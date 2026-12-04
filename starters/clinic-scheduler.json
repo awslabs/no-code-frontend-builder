@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Clinical Teal",
     "description": "Calm, clean palette for the clinic scheduling starter",
-    "component_lib": "shadcn",
     "theme_mode": "light",
     "brand_colors": {
       "primary": "#0F766E",

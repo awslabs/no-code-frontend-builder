@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Trail Green",
     "description": "Outdoor, practical palette for the field service starter",
-    "component_lib": "chakra",
     "theme_mode": "light",
     "brand_colors": {
       "primary": "#2F6B3A",

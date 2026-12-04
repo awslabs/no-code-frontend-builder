@@ -9,7 +9,6 @@
   "design_system": {
     "name": "Calm Workplace",
     "description": "Calm, trustworthy palette for the HR onboarding starter",
-    "component_lib": "shadcn",
     "theme_mode": "light",
     "brand_colors": {
       "primary": "#2F6FED",

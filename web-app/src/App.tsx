@@ -49,7 +49,7 @@ import {
   DEFAULT_SETTINGS, DEFAULT_SETTINGS_OPTIONS, EFFORT_LABELS, pickBuildSettings, projectSettingsPatch,
   fetchAppSettings, saveAppSettings, fetchProjectSettings, saveProjectSettings, fetchAgents,
   type Settings, type AppSettings, type SettingsOptions, type KiroAgent, type BuildSettings,
-  type DesignSystem, fetchDesignSystems, saveProjectAsDesignSystem, createDesignSystem,
+  type DesignSystem, fetchDesignSystems, saveProjectAsDesignSystem, createDesignSystem, designSystemComposerValues,
 } from '@/lib/settings'
 import type {
   BuildMode, Message, AppView, VersionKind,
@@ -110,7 +110,7 @@ const BUILD_TIPS = [
   '💡 Ask mode answers questions about your project without changing anything',
   '💡 Edit mock data in the Data panel — your app re-renders with the new values instantly',
   '💡 Generate handoff bundle writes HANDOFF.md and steering files so another builder or agent can pick up where you left off',
-  '💡 Save a project you like as a design system and reuse its library, theme and colors for the next one',
+  '💡 Save a project you like as a design system and reuse its theme and colors for the next one',
 ]
 
 
@@ -786,7 +786,6 @@ function App() {
       .catch(() => {})
   }, [applyAppDefaultsToBuildScreen])
 
-  // Applying a design system pre-fills the build screen and records the id for the payload.
   // Starter gallery: fill the Describe form from a curated brief. Only fills
   // state — nothing builds until the user clicks Build.
   const [selectedStarterId, setSelectedStarterId] = useState<string | null>(null)
@@ -800,6 +799,8 @@ function App() {
       setPreviewTheme(starter.theme_mode)
       if (starter.design_system) {
         // Create once (idempotent by the slug of its name), then select it.
+        // Selecting it, or a saved system with the same name, keeps the
+        // starter's library set above: design systems carry none.
         let sys: DesignSystem | undefined
         try {
           sys = await createDesignSystem(API_URL, starter.design_system)
@@ -822,12 +823,15 @@ function App() {
     }
   }
 
+  // Selecting a design system records its id for the build payload and applies
+  // its color mode and brand colors. It never changes the component library:
+  // that stays what the composer shows (a loaded starter's, or the user's pick).
   const applyDesignSystem = (sys: DesignSystem | null) => {
     setSelectedDesignSystemId(sys?.id ?? '')
     if (sys) {
-      setComponentLib(sys.component_lib)
-      setPreviewTheme(sys.theme_mode)
-      setBrandColors(sys.brand_colors)
+      const { theme_mode, brand_colors } = designSystemComposerValues(sys)
+      setPreviewTheme(theme_mode)
+      setBrandColors(brand_colors)
     }
   }
 
