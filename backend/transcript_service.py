@@ -160,9 +160,11 @@ def refresh_project_transcript(project_path: Path, project_name: str | None = No
     record it as an "External changes" version; if anything else changed
     too, nothing is folded and that open records the changes as before.
 
-    Folding re-cuts the latest version under a new snapshot timestamp, so
-    the re-cut version's metadata is returned for callers that report the
-    version; None when nothing was folded. Best effort: never raises.
+    Folding records the file in the latest version in place: the version
+    keeps its snapshot, timestamp and ``created_at``, so a version the user
+    has already seen does not change. Its metadata is returned for callers
+    that report the version; None when nothing was folded. Best effort:
+    never raises.
     """
     path = project_path / TRANSCRIPT_FILENAME
     if not path.is_file() or not validate_unlinked_project_path(path, project_path):

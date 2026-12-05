@@ -176,6 +176,27 @@ def test_generated_document_joins_the_current_version(project, monkeypatch):
     assert (project / '.history' / v0['timestamp'] / 'project' / svc.DOC_FILENAME).exists()
 
 
+def test_a_document_that_lands_after_the_first_edit_leaves_the_version_list_unchanged(project, monkeypatch):
+    """The user's first edit can be saved before the post-build document is
+    written. The document then joins that edit's v1 without changing it: the
+    listed versions (timestamps, times, messages) are the same before and
+    after. 4.0.6 re-cut v1 under a new timestamp instead."""
+    snapshot_service.create_version(project, 'Initial build', 'build')
+    (project / 'src' / 'App.tsx').write_text('export default () => <h1>Edited</h1>\n')
+    snapshot_service.create_version(project, 'Make the header say Edited', 'edit')
+    state = _state(project)
+    before = snapshot_service.get_project_history('proj', state)['versions']
+
+    _fake_stream(monkeypatch)
+    events = _drain(svc.generate_architecture('proj', {}, state))
+    assert any(e.get('done') for e in events)
+
+    assert snapshot_service.get_project_history('proj', state)['versions'] == before
+    v1 = next(v for v in before if v['version'] == 1)
+    assert (project / '.history' / v1['timestamp'] / 'project' / svc.DOC_FILENAME).exists()
+    assert snapshot_service.ensure_baseline_version(project) is None
+
+
 def test_migrating_a_legacy_document_stays_an_external_change(project, monkeypatch):
     """Only DOCUMENTATION.md is folded, so a version never loses a file it had:
     the ARCHITECTURE.md removed by a forced regenerate stays in v0."""

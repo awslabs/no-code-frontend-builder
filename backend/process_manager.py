@@ -5,6 +5,7 @@
 
 import errno
 import os
+import re
 import sys
 import signal
 import socket
@@ -19,7 +20,7 @@ from typing import Any
 
 import local_server
 from config import PROJECTS_DIR, logger
-from errors import InternalError, NotFound
+from errors import APP_LOG_HINT, InternalError, NotFound, program_start_failure
 from project_catalog import restore_run_config
 from project_files import authorized_project_root
 from platform_utils import find_npm_executable, IS_WINDOWS
@@ -61,11 +62,24 @@ class PreviewStartError(InternalError):
         return {'error': self.message, 'type': self.kind, 'hint': self.hint}, self.status
 
 
-def _launch_failure(exc: Exception) -> PreviewStartError:
-    """The typed error for a dev server that could not even be launched."""
-    detail = str(exc).strip().rstrip('.') or type(exc).__name__
-    return PreviewStartError('PreviewLaunchFailed', f'The preview server could not be started: {detail}.',
-                             'Retry the preview.')
+def _launch_failure(exc: BaseException | None = None) -> PreviewStartError:
+    """The typed error for a dev server that could not even be launched.
+
+    Pass the exception only when it came from starting the program
+    (``subprocess.Popen``): then a program that is missing or cannot be run
+    is named by its file name (``errors.program_start_failure``), because the
+    user can act on that (an imported project whose yarn or pnpm is not
+    installed). The same errnos from any other step are about something else
+    (a folder, a signal), so those steps, like any other failure, get fixed
+    text. The exception's own text, which can name local paths, is never
+    used; the caller logs it.
+    """
+    reason = program_start_failure(exc, 'the start command') if exc is not None else None
+    if reason is not None:
+        message = f'The preview server could not be started: {reason}'
+    else:
+        message = f'The preview server could not be started. {APP_LOG_HINT}'
+    return PreviewStartError('PreviewLaunchFailed', message, 'Retry the preview.')
 
 
 def _loopback_listener(port: int) -> bool:
@@ -240,11 +254,38 @@ def _port_taken(port: int) -> PreviewStartError | None:
     return _port_in_use(port)
 
 
+# npm's error code line: "npm error code E404" (npm 10 and later) or
+# "npm ERR! code E404" (npm 6 to 9). Codes come from a fixed vocabulary
+# (ENOTFOUND, ECONNREFUSED, ETIMEDOUT, E404, ERESOLVE, EINTEGRITY, ...) and
+# never name a path.
+_NPM_ERROR_CODE = re.compile(r'^npm (?:error|ERR!) code ([A-Z][A-Z0-9_]{1,63})\s*$', re.M)
+# How much of a failed install's stderr is logged: the head holds npm's error
+# code, and the tail its debug-log path.
+_STDERR_LOG_HEAD = 1500
+_STDERR_LOG_TAIL = 500
+
+
+def _npm_error_code(stderr: str) -> str | None:
+    """The error code npm printed for a failed command, or None."""
+    match = _NPM_ERROR_CODE.search(stderr)
+    return match.group(1) if match else None
+
+
+def _stderr_for_log(stderr: str) -> str:
+    """A failed install's stderr for the app log: all of it when short,
+    else its first and last characters."""
+    if len(stderr) <= _STDERR_LOG_HEAD + _STDERR_LOG_TAIL:
+        return stderr
+    return f'{stderr[:_STDERR_LOG_HEAD]}\n[...]\n{stderr[-_STDERR_LOG_TAIL:]}'
+
+
 def _run_install(argv: list[str], cwd: Path, log_tag: str, timeout: float) -> PreviewStartError | None:
     """Run one dependency install. Returns None on success, else the failure.
 
-    Output is captured (the command exits, so the capture is bounded) and its
-    tail is logged; the last stderr line goes into the message.
+    Output is captured (the command exits, so the capture is bounded) and
+    its head and tail are logged. The message names the exit code and,
+    for npm, npm's error code. It never quotes the output: npm's last line
+    is the path of its debug log, which names the user's home folder.
     """
     tool = Path(argv[0]).stem or 'install'
     label = f"{tool} {' '.join(argv[1:])}".strip()
@@ -270,11 +311,12 @@ def _run_install(argv: list[str], cwd: Path, log_tag: str, timeout: float) -> Pr
     if result.returncode != 0:
         stderr = result.stderr or ''
         logger.error(f"[{log_tag}] {label} failed (exit {result.returncode}) in {cwd}: "
-                     f"{stderr[-500:] if stderr else 'no stderr'}")
-        last = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), '')
-        detail = f': {last[:200]}' if last else ''
+                     f"{_stderr_for_log(stderr) if stderr else 'no stderr'}")
+        # Yarn, pnpm and bun print no npm code line, so they get none.
+        code = _npm_error_code(stderr) if tool == 'npm' else None
+        detail = f' (npm error {code})' if code else ''
         return PreviewStartError('InstallFailed',
-                                 f'{label} failed with exit code {result.returncode}{detail}', _NETWORK_HINT)
+                                 f'{label} failed with exit code {result.returncode}{detail}.', _NETWORK_HINT)
     logger.info(f"[{log_tag}] {label} succeeded in {cwd}")
     return None
 
@@ -424,16 +466,21 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
         failure = _port_taken(port)
         if failure is None:
             _require_owner(owns_project, log_tag, 'the dev server launch')
-            new_process = subprocess.Popen(
-                [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
-                cwd=str(project_path),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                # Own process group/session so kill_process_tree can reach the whole
-                # npm -> node -> vite tree (matches the initial-start spawns).
-                **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS  # type: ignore[attr-defined]  # Windows-only attr
-                   else {'start_new_session': True}),
-            )
+            try:
+                new_process = subprocess.Popen(
+                    [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
+                    cwd=str(project_path),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    # Own process group/session so kill_process_tree can reach the whole
+                    # npm -> node -> vite tree (matches the initial-start spawns).
+                    **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS  # type: ignore[attr-defined]  # Windows-only attr
+                       else {'start_new_session': True}),
+                )
+            except OSError as exc:
+                # Only this step's errno is about the program; see _launch_failure.
+                logger.error(f"[{log_tag}] Could not launch the dev server: {exc}", exc_info=True)
+                raise _launch_failure(exc) from exc
             if on_spawn is not None:
                 on_spawn(new_process)
             local_server.report_group_started(new_process)
@@ -450,8 +497,14 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
     # Deliberately broad: the caller has already cut the version, so an
     # unexpected error here is a preview failure, not a failed edit or build.
     # GeneratorExit (client gone) is a BaseException and still propagates.
+    except PreviewStartError as exc:
+        failure = exc  # the launch itself failed; already logged
     except Exception as exc:  # noqa: BLE001
-        failure = _launch_failure(exc)
+        # The failure's message carries no exception text: log the exception.
+        # A kill, cache or install step's ENOENT/EACCES/EPERM is not about the
+        # program, so it gets the fixed text too.
+        logger.error(f"[{log_tag}] Dev server restart raised: {exc}", exc_info=True)
+        failure = _launch_failure()
     if failure:
         # The source is saved; only the preview is down. Drop the dead or
         # silent server so Retry (the start endpoint) launches a fresh one

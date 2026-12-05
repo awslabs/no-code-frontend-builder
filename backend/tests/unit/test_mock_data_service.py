@@ -4,6 +4,7 @@
 """Tests for the data/*.json mock data editor backend."""
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,90 @@ def test_list_without_data_dir_is_empty(project):
     import shutil
     shutil.rmtree(project / 'data')
     assert mds.list_mock_data('proj', _state(project))['files'] == []
+
+
+def test_list_reports_where_a_file_is_not_valid_json(project):
+    """The tooltip keeps the JSON parse position, which comes from the file's content."""
+    by_path = {f['path']: f for f in mds.list_mock_data('proj', _state(project))['files']}
+    assert by_path['broken.json']['error'] == (
+        'Not valid JSON: Expecting property name enclosed in double quotes (line 1, column 2)')
+
+
+def test_list_shows_fixed_text_for_an_unreadable_file_and_logs_the_error(project, monkeypatch, caplog):
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == 'settings.json':
+            raise PermissionError(13, 'Permission denied', '/Users/someone/proj/data/settings.json')
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    with caplog.at_level(logging.WARNING, logger='no_code_frontend_builder'):
+        result = mds.list_mock_data('proj', _state(project))
+    by_path = {f['path']: f for f in result['files']}
+    assert by_path['settings.json']['shape'] == 'invalid'
+    assert by_path['settings.json']['error'] == 'This file could not be read.'
+    assert '/Users/someone' not in json.dumps(result)
+    assert '/Users/someone/proj/data/settings.json' in caplog.text
+    assert by_path['customers.json']['shape'] == 'table'
+
+
+def test_a_file_that_is_not_utf8_is_listed_as_invalid_without_failing_the_listing(project, flask_app,
+                                                                                  monkeypatch):
+    import app as app_module
+    (project / 'data' / 'latin1.json').write_bytes('{"caf\xe9": 1}'.encode('latin-1'))
+    by_path = {f['path']: f for f in mds.list_mock_data('proj', _state(project))['files']}
+    assert by_path['latin1.json']['shape'] == 'invalid'
+    assert by_path['latin1.json']['editable'] is False
+    assert by_path['latin1.json']['error'] == 'Not valid JSON: the file is not UTF-8 text.'
+    assert by_path['customers.json']['shape'] == 'table'
+
+    monkeypatch.setattr(app_module, 'app_state', _state(project))
+    response = flask_app.test_client().get('/api/projects/proj/mock-data')
+    assert response.status_code == 200
+    listed = {f['path']: f['shape'] for f in response.get_json()['files']}
+    assert listed['latin1.json'] == 'invalid' and listed['customers.json'] == 'table'
+
+
+def test_a_deeply_nested_file_is_listed_as_invalid_without_failing_the_listing(project):
+    # json.loads raises RecursionError here, which used to fail the listing.
+    depth = 100_000
+    (project / 'data' / 'deep.json').write_text('[' * depth + ']' * depth, encoding='utf-8')
+    with pytest.raises(RecursionError):
+        json.loads((project / 'data' / 'deep.json').read_text(encoding='utf-8'))
+    by_path = {f['path']: f for f in mds.list_mock_data('proj', _state(project))['files']}
+    assert by_path['deep.json']['shape'] == 'invalid'
+    assert by_path['deep.json']['editable'] is False
+    assert by_path['deep.json']['error'] == 'Not valid JSON: it is nested too deeply to read.'
+    assert by_path['deep.json']['size'] == 2 * depth
+    assert by_path['customers.json']['shape'] == 'table'
+
+
+def test_an_unreadable_file_is_not_stat_again_after_the_failure(project, monkeypatch):
+    """The listing used the size from a second stat in its except branch,
+    which raised (and failed the whole listing) when the file had become
+    unreadable in the meantime."""
+    real_read_text, real_stat = Path.read_text, Path.stat
+    failed: list[Path] = []
+
+    def read_text(self, *args, **kwargs):
+        if self.name == 'settings.json':
+            failed.append(self)
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    def stat(self, *args, **kwargs):
+        if failed and self == failed[0]:
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_stat(self, *args, **kwargs)
+
+    size = (project / 'data' / 'settings.json').stat().st_size
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    monkeypatch.setattr(Path, 'stat', stat)
+    by_path = {f['path']: f for f in mds.list_mock_data('proj', _state(project))['files']}
+    assert by_path['settings.json']['error'] == 'This file could not be read.'
+    assert by_path['settings.json']['size'] == size
+    assert by_path['customers.json']['shape'] == 'table'
 
 
 def test_get_returns_parsed_data(project):

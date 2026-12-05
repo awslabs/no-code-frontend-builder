@@ -15,20 +15,23 @@ Legacy pre-versioning snapshots (``.history/<timestamp>/src`` without a
 
 import json
 import errno
+import os
 import re
 import shutil
 import stat
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 
 from config import logger
 from errors import InvalidRequest, NotFound
 from platform_utils import IS_WINDOWS
 from project_files import SELF_IGNORE, authorized_project_root, is_app_internal_file, iter_project_dirs_and_files, iter_project_files, project_fingerprint, should_exclude
+from safe_write import ensure_unlinked_dir, write_text_atomic
 from settings_service import load_project_metadata, update_project_metadata
 from validation import validate_unlinked_project_path
 from sse import sse_event
@@ -212,17 +215,22 @@ def _copy_project(src_root: Path, dest_root: Path) -> None:
         shutil.copy2(abs_path, target)
 
 
-def _publish_snapshot(stage_dir: Path, snapshot_dir: Path) -> None:
-    """Allow short-lived Windows file handles to close before publication."""
+def _with_sharing_retry(rename: Callable[[], object]) -> None:
+    """Run a rename, allowing short-lived Windows file handles to close first."""
     for attempt in range(len(_SNAPSHOT_RENAME_DELAYS) + 1):
         try:
-            stage_dir.rename(snapshot_dir)
+            rename()
             return
         except OSError as exc:
             if (not IS_WINDOWS or getattr(exc, 'winerror', None) not in (5, 32, 33)
                     or attempt == len(_SNAPSHOT_RENAME_DELAYS)):
                 raise
             time.sleep(_SNAPSHOT_RENAME_DELAYS[attempt])
+
+
+def _publish_snapshot(stage_dir: Path, snapshot_dir: Path) -> None:
+    """Allow short-lived Windows file handles to close before publication."""
+    _with_sharing_retry(partial(stage_dir.rename, snapshot_dir))
 
 
 def _may_have_published(snapshot_dir: Path) -> bool:
@@ -465,22 +473,35 @@ def ensure_baseline_version(project_path: Path) -> dict | None:
 
 @_version_transaction
 def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
-    """Record app-generated files as part of the latest version.
+    """Record app-generated files as part of the latest version, in place.
 
     The project documentation is written by a Kiro run the frontend starts
     once a build has finished, so it lands after the build's version was cut,
     and the next project open recorded it as an "External changes" version
-    that listed no files. When the given files are the only difference
-    between the live project and the latest version, that version is re-cut
-    with them included, the way coalescing re-cuts a text edit: same number,
-    kind, message, files and summary in a fresh snapshot, and the superseded
-    snapshot removed. If anything else changed as well, nothing is folded and
-    the next open records "External changes" as before.
+    that listed no files. TRANSCRIPT.md is rewritten the same way after every
+    chat message, Ask and rewind once a handoff has created it. When the given
+    files are the only difference between the live project and the latest
+    version, they are copied into that version's snapshot and its stored
+    fingerprint is updated. Everything else about the version stays as it
+    was: its snapshot folder and timestamp, ``created_at``, number, kind,
+    message, files and summary. A version the user has already seen keeps
+    its time and its place in the list, and a list fetched before the fold
+    still addresses it correctly. If anything else changed as well, nothing
+    is folded and the next open records "External changes" as before.
 
-    Only the latest version is ever re-cut, and the UI offers no
-    timestamp-addressed action (preview, diff, rewind, delete) on the latest
-    version, so the snapshot timestamp this replaces is never one it can act
-    on. Returns the re-cut version's metadata, or None if nothing was folded.
+    Each file is copied with its mtime (``shutil.copy2``), so the snapshot's
+    fingerprint matches the live project's. The copy is staged in a
+    ``.stage-`` dir under ``.history`` (swept by ``_cleanup_history`` if this
+    crashes) and moved into the snapshot with ``os.replace``; a copy it
+    replaces is kept there until the new fingerprint is written, and put back
+    if that write fails. A crash between the two leaves the stored
+    fingerprint stale: restoring that one version then refuses ("Snapshot is
+    incomplete or has changed"), and the next open records "External
+    changes" holding the same content. Nothing is lost either way.
+
+    Returns the version's metadata (same timestamp) or None if nothing was
+    folded. Raises OSError when the files could not be recorded; the
+    snapshot is then as it was.
     """
     ignore = frozenset(Path(p).as_posix() for p in rel_paths)
     versions = _iter_versions(project_path)
@@ -488,8 +509,8 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
         return None
     latest = versions[-1]
     history = project_path / '.history'
-    old_dir = history / latest['timestamp']
-    source = old_dir / 'project'
+    snapshot_dir = history / latest['timestamp']
+    source = snapshot_dir / 'project'
     _require_safe_path(source, project_path)
     stored = latest.get('fingerprint')
     if not source.is_dir() or stored != project_fingerprint(source, strict=True):
@@ -500,29 +521,67 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
     if project_fingerprint(project_path, strict=True, ignore=ignore) != unchanged:
         return None  # other changes too: they belong in "External changes"
 
-    replacement = create_version(
-        project_path, latest.get('message') or '', latest.get('kind') or 'edit',
-        files_modified=latest.get('files_modified'), summary=latest.get('summary'),
-        rewind_of=latest.get('rewind_of'), _reuse_version=latest['version'])
-    new_dir = history / replacement['timestamp']
-    # A write landing between the check above and the copy would be filed
-    # under the old version. Keep the re-cut only if it still differs from the
-    # old snapshot in the given files alone; otherwise hide it at once (a
-    # .stage- dir is invisible to _iter_versions and swept if rmtree fails).
-    if project_fingerprint(new_dir / 'project', strict=True, ignore=ignore) != unchanged:
-        discarded = history / f".stage-{replacement['timestamp']}-discarded"
-        _require_safe_path(discarded, project_path)
-        new_dir.rename(discarded)
-        shutil.rmtree(discarded, ignore_errors=True)
-        logger.info(f"[VERSION] Project changed while re-cutting v{latest['version']} "
-                    f"for {project_path.name}; kept the original")
+    # The stored metadata as written, without the timestamp _read_metadata adds.
+    meta_file = snapshot_dir / 'metadata.json'
+    _require_safe_path(meta_file, project_path)
+    try:
+        metadata = json.loads(meta_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
         return None
-    # The re-cut has the newer timestamp, so it is the one _iter_versions
-    # keeps even if this removal fails; _cleanup_history sweeps it later.
-    shutil.rmtree(old_dir, ignore_errors=True)
-    logger.info(f"[VERSION] v{replacement['version']} re-cut for {project_path.name} "
+    if not isinstance(metadata, dict):
+        return None
+
+    work = Path(tempfile.mkdtemp(prefix='.stage-fold-', dir=history))
+    _require_safe_path(work, project_path)
+    placed: list[tuple[Path, Path | None]] = []  # (snapshot file, its previous copy or None)
+    try:
+        for n, rel in enumerate(sorted(ignore)):
+            live, target = project_path / rel, source / rel
+            _require_safe_path(live, project_path)
+            _require_safe_path(target, project_path)
+            new_copy = None
+            if live.is_file():
+                new_copy = work / f'new-{n}'
+                before = live.stat()
+                shutil.copy2(live, new_copy)
+                after, copied = live.stat(), new_copy.stat()
+                if not ((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+                        == (copied.st_size, copied.st_mtime_ns)):
+                    raise OSError(errno.EBUSY, 'File changed while it was being recorded', rel)
+            elif not target.exists():
+                continue  # in neither tree
+            previous = None
+            if target.exists():
+                previous = work / f'old-{n}'
+                shutil.copy2(target, previous)
+            if new_copy is not None:
+                ensure_unlinked_dir(target.parent, source)
+                _require_safe_path(target, project_path)
+                _with_sharing_retry(partial(os.replace, new_copy, target))
+            else:
+                target.unlink()  # removed from the live project since the version was cut
+            placed.append((target, previous))
+
+        if project_fingerprint(source, strict=True, ignore=ignore) != unchanged:
+            raise OSError(errno.EBUSY, 'Snapshot changed while recording files in it', str(source))
+        metadata['fingerprint'] = project_fingerprint(source, strict=True)
+        write_text_atomic(meta_file, json.dumps(metadata, indent=2), root=project_path)
+    except BaseException:
+        for target, previous in reversed(placed):
+            try:
+                if previous is not None:
+                    _with_sharing_retry(partial(os.replace, previous, target))
+                else:
+                    target.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(f'[VERSION] Could not put back {target.name} in v{latest["version"]} '
+                               f'of {project_path.name}: {exc}')
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    logger.info(f"[VERSION] v{latest['version']} updated for {project_path.name} "
                 f"to include {', '.join(sorted(ignore))}")
-    return replacement
+    return {**metadata, 'timestamp': snapshot_dir.name}
 
 
 # ---------------------------------------------------------------------------

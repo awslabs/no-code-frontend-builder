@@ -14,7 +14,7 @@ section, and npm, which Node.js includes, is listed with the packages it bundles
 in "npm, Included with Node.js".
 
 - Electron; version 44.11.1 -- https://github.com/electron/electron
-- Node.js; version 22.22.2 -- https://github.com/nodejs/node
+- Node.js; version 22.23.5 -- https://github.com/nodejs/node
 - CPython; version 3.12.7 -- https://github.com/python/cpython
 
 License: Electron MIT (text below); Node.js MIT; CPython PSF-2.0
@@ -2404,14 +2404,14 @@ which is distributed under the MIT license::
 
 ## npm, Included with Node.js
 
-Node.js 22.22.2 includes npm 10.9.7 and the packages npm bundles. The app ships
+Node.js 22.23.5 includes npm 10.9.9 and the packages npm bundles. The app ships
 them unmodified in its Node.js runtime (`node/lib/node_modules/npm`, or
 `node/node_modules/npm` on Windows) and runs npm to install, run and
 type-check generated projects.
 
 ### npm
 
-- npm; version 10.9.7 -- https://github.com/npm/cli
+- npm; version 10.9.9 -- https://github.com/npm/cli
 
 License: Artistic-2.0
 
@@ -2770,7 +2770,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ### @npmcli/arborist and 6 more
 
-- @npmcli/arborist; version 8.0.4 -- https://github.com/npm/cli
+- @npmcli/arborist; version 8.0.5 -- https://github.com/npm/cli
 - @npmcli/fs; version 4.0.0 -- https://github.com/npm/fs
 - @npmcli/map-workspaces; version 4.0.2 -- https://github.com/npm/map-workspaces
 - @npmcli/query; version 4.0.1 -- https://github.com/npm/query
@@ -4648,7 +4648,7 @@ THE SOFTWARE.
 - isexe; version 3.1.5 -- https://github.com/isaacs/isexe
 - minipass; version 7.1.3 -- https://github.com/isaacs/minipass
 - path-scurry; version 1.11.1 -- https://github.com/isaacs/path-scurry
-- tar; version 7.5.11 -- https://github.com/isaacs/node-tar
+- tar; version 7.5.22 -- https://github.com/isaacs/node-tar
 
 License: BlueOak-1.0.0
 
@@ -4876,7 +4876,7 @@ SOFTWARE.
 
 - libnpmaccess; version 9.0.0 -- https://github.com/npm/cli
 - libnpmorg; version 7.0.0 -- https://github.com/npm/cli
-- libnpmpack; version 8.0.4 -- https://github.com/npm/cli
+- libnpmpack; version 8.0.5 -- https://github.com/npm/cli
 - libnpmpublish; version 10.0.2 -- https://github.com/npm/cli
 - libnpmsearch; version 8.0.0 -- https://github.com/npm/cli
 - libnpmteam; version 7.0.0 -- https://github.com/npm/cli
@@ -4901,8 +4901,8 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ### libnpmdiff and 1 more
 
-- libnpmdiff; version 7.0.4 -- https://github.com/npm/cli
-- libnpmexec; version 9.0.4 -- https://github.com/npm/cli
+- libnpmdiff; version 7.0.5 -- https://github.com/npm/cli
+- libnpmexec; version 9.0.5 -- https://github.com/npm/cli
 
 License: ISC
 
@@ -4926,7 +4926,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ### libnpmfund
 
-- libnpmfund; version 6.0.4 -- https://github.com/npm/cli
+- libnpmfund; version 6.0.5 -- https://github.com/npm/cli
 
 License: ISC
 

@@ -352,6 +352,30 @@ def test_build_metadata_records_model_used(build_env, monkeypatch):
     assert stored['metadata']['model_used'] == 'claude-test-9.9'
 
 
+@pytest.mark.parametrize('exc, reason', [
+    (RuntimeError('/Users/someone/projects/my-app/ncfb/project.json is odd'), kiro_integration.APP_LOG_HINT),
+    (OSError(errno.ENOSPC, 'No space left on device', '/Users/someone/projects/my-app/ncfb/project.json'),
+     'Your disk is full. Free up space and try again.'),
+], ids=['unexpected', 'disk-full'])
+def test_a_failed_metadata_write_warns_without_the_exception_text(build_env, monkeypatch, exc, reason):
+    """v0 is saved and the build completes; the warning names the problem
+    only when the user can act on it, and never carries the exception's text."""
+    real_update = kiro_integration.update_project_metadata
+
+    def failing_update(project_path, values):
+        if values.get('creation_complete'):
+            raise exc
+        return real_update(project_path, values)
+
+    monkeypatch.setattr(kiro_integration, 'update_project_metadata', failing_update)
+    events = _run({'name': 'My App', 'requirements': 'an app'}, AppState())
+
+    assert events[-1]['status'] == 'complete'
+    warnings = [e['message'] for e in events if e.get('status') == 'warning']
+    assert warnings == [f'The first version is saved, but the build details could not be recorded. {reason}']
+    assert '/Users/someone' not in json.dumps(events)
+
+
 def _kiro_reporting_model(model_id):
     """A fake run_kiro_stream that reports ``model_id`` via exit_info."""
     def fake(prompt, cwd, app_state=None, settings=None, exit_info=None, **kw):
@@ -510,6 +534,20 @@ class ExitedProc(FakeProc):
         return 1
 
 
+# What npm 10 prints for a failed install: its error code first, the path
+# of its debug log (in the user's home folder) last.
+NPM10_ENOTFOUND_STDERR = (
+    'npm error code ENOTFOUND\n'
+    'npm error syscall getaddrinfo\n'
+    'npm error errno ENOTFOUND\n'
+    'npm error network request to https://registry.npmjs.org/react failed, reason: getaddrinfo ENOTFOUND\n'
+    'npm error network This is a problem related to network connectivity.\n'
+    "npm error network If you are behind a proxy, please make sure that the 'proxy' config is set properly.\n"
+    'npm error A complete log of this run can be found in: '
+    '/Users/someone/.npm/_logs/2026-12-04T10_00_00_000Z-debug-0.log\n'
+)
+
+
 def _npm_installs(monkeypatch, codes: list[int]) -> list[list]:
     """Answer each ``npm install`` with the next exit code (the last repeats)."""
     seen: list[list] = []
@@ -519,7 +557,7 @@ def _npm_installs(monkeypatch, codes: list[int]) -> list[list]:
             seen.append(list(argv))
             code = codes.pop(0) if len(codes) > 1 else codes[0]
             return subprocess.CompletedProcess(argv, code, stdout='',
-                                               stderr='npm ERR! code ENOTFOUND\n' if code else '')
+                                               stderr=NPM10_ENOTFOUND_STDERR if code else '')
         return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
 
     monkeypatch.setattr(subprocess, 'run', run)
@@ -541,7 +579,9 @@ def test_initial_install_failure_warns_and_the_final_restart_recovers(build_env,
         'setup', 'setup', 'warning', 'starting', 'preview_ready', 'building',
         'file_write', 'output', 'reflection', 'version', 'restarting', 'complete',
     ], events
-    assert 'npm install failed with exit code 1: npm ERR! code ENOTFOUND' in events[2]['message']
+    assert events[2]['message'] == ('npm install failed with exit code 1 (npm error ENOTFOUND). '
+                                    'The build will continue and install again when it finishes.')
+    assert '/Users/' not in json.dumps(events)
     assert len(installs) == 2
     entry = state.get_project('my-app')
     assert entry is not None

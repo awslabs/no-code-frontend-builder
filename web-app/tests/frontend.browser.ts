@@ -1211,6 +1211,172 @@ test('frontend browser regressions', { timeout: 600_000 }, async t => {
     await page.close()
   })
 
+  await t.test('versions: a list opened while a chat change runs marks the new version current when it is saved', async subtest => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    page.setDefaultTimeout(10_000)
+    subtest.after(async () => {
+      if (!page.isClosed()) {
+        console.log('Versions-during-edit fixture errors:', errors, (await page.locator('body').innerText()).slice(0, 4000))
+        await page.screenshot({ path: '/tmp/frontend-review-versions-during-edit-failure.png' })
+        await page.close()
+      }
+    })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    const version = (v: number, kind: string, current: boolean) => ({
+      timestamp: `stamp-${v}`, version: v, kind, message: kind === 'build' ? 'Initial build' : 'Make it blue',
+      created_at: '2026-01-01', files_modified: [], summary: null, rewind_of: null, is_current: current,
+    })
+    let history = { versions: [version(0, 'build', true)], current_version: 0 }
+    let historyFails = false
+    let release!: () => void
+    const released = new Promise<void>(resolve => { release = resolve })
+    let chatReceived!: () => void
+    const chatStarted = new Promise<void>(resolve => { chatReceived = resolve })
+    const chatSse = [
+      { type: 'file_write', file: 'src/App.tsx' },
+      { status: 'version', version: { version: 1, kind: 'edit' } },
+      { status: 'restarting' },
+      { status: 'complete', changed: true },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('')
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+      if (route.request().method() === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects/alpha/chat') {
+        // Held until the test releases it, as a Kiro run would be.
+        chatReceived()
+        await released
+        await route.fulfill({ body: chatSse, contentType: 'text/event-stream', headers: cors })
+      } else if (path === '/api/projects') await json([{ id: 'alpha', name: 'alpha' }])
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else if (path.endsWith('/start')) await json({ url: 'http://localhost:3300/alpha' })
+      else if (path.endsWith('/history')) {
+        if (historyFails) await route.fulfill({ status: 500, json: { error: 'History unavailable' }, headers: cors })
+        else await json(history)
+      } else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], manualCount: 0 })
+    })
+    await page.route('http://localhost:330*/**', (route: Route) => route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><html><body><h1>Preview fixture</h1></body></html>',
+    }))
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    if (await page.getByRole('button', { name: 'alpha', exact: true }).count() === 0) {
+      await page.getByRole('button', { name: /^Projects/ }).click()
+    }
+    await page.getByRole('button', { name: 'alpha', exact: true }).click()
+    await page.locator('iframe[title="Preview"]').waitFor()
+
+    // A version row, found by its number; "Current" is the badge inside it.
+    const row = (v: number) => page.locator('div.group').filter({ has: page.getByText(`v${v}`, { exact: true }) })
+    const currentBadge = (v: number) => row(v).getByText('Current', { exact: true })
+
+    // Submit from Chat, then open Versions while the change is still running:
+    // the tab's own fetch lists v0 as current, because v1 does not exist yet.
+    await page.getByPlaceholder('Make the header blue...').fill('Make it blue')
+    await page.getByTitle('Build', { exact: true }).click()
+    await chatStarted
+    await page.getByTitle('Preview, compare, or rewind to an earlier version').click()
+    await currentBadge(0).waitFor()
+    assert.equal(await row(1).count(), 0)
+
+    // v1 is saved. Without switching tabs, the v1 row is marked current and
+    // the v0 row is not. Before, the list kept v0 as current until the tab
+    // was opened again, because the refresh depended on whether Versions was
+    // open when the message was sent.
+    history = { versions: [version(0, 'build', false), version(1, 'edit', true)], current_version: 1 }
+    release()
+    await currentBadge(1).waitFor()
+    assert.equal(await currentBadge(0).count(), 0)
+    assert.equal(await row(0).count(), 1)
+    assert.equal(await page.getByTitle('Preview, compare, or rewind to an earlier version').getAttribute('aria-pressed'), 'true')
+
+    // Saves now refresh the list every time, so a refresh that fails keeps
+    // the list already shown for this project instead of emptying it.
+    historyFails = true
+    await page.getByRole('button', { name: 'Chat', exact: true }).click()
+    const failed = page.waitForResponse((r: { url(): string, status(): number }) =>
+      r.url().endsWith('/api/projects/alpha/history') && r.status() === 500)
+    await page.getByTitle('Preview, compare, or rewind to an earlier version').click()
+    await failed
+    await page.waitForTimeout(200)
+    await currentBadge(1).waitFor()
+    assert.equal(await row(0).count(), 1)
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
+  await t.test('versions: saving demo data refreshes the version list while Versions is closed', async subtest => {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+    page.setDefaultTimeout(10_000)
+    subtest.after(async () => {
+      if (!page.isClosed()) {
+        console.log('Demo-data save fixture errors:', errors, (await page.locator('body').innerText()).slice(0, 4000))
+        await page.screenshot({ path: '/tmp/frontend-review-demo-data-history-failure.png' })
+        await page.close()
+      }
+    })
+    const errors: string[] = []
+    page.on('pageerror', (error: Error) => errors.push(error.message))
+    await page.addInitScript(() => localStorage.setItem('no-code-frontend-builder-tour-completed', 'true'))
+    let historyGets = 0
+    const writes: unknown[] = []
+    await page.route('http://127.0.0.1:5050/api/**', async (route: Route) => {
+      const path = new URL(route.request().url()).pathname
+      const method = route.request().method()
+      const json = (body: unknown) => route.fulfill({ json: body, headers: cors })
+      if (method === 'OPTIONS') {
+        await route.fulfill({ headers: { ...cors, 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' }, body: '' })
+      } else if (path === '/api/projects') await json([{ id: 'alpha', name: 'alpha' }])
+      else if (path.endsWith('/settings')) await json({ settings: DEFAULT_SETTINGS, options: DEFAULT_SETTINGS_OPTIONS })
+      else if (path.endsWith('/auth-status')) await json({ installed: true, logged_in: true })
+      else if (path.endsWith('/start')) await json({ url: 'http://localhost:3300/alpha' })
+      else if (path.endsWith('/history')) { historyGets++; await json({ versions: [], current_version: writes.length }) }
+      else if (path === '/api/projects/alpha/mock-data') {
+        await json({ files: [{ path: 'sample.json', size: 20, rows: null, shape: 'object', editable: true }], max_bytes: 2097152, max_rows: 5000 })
+      } else if (path === '/api/projects/alpha/mock-data/sample.json' && method === 'PUT') {
+        writes.push(route.request().postDataJSON().data)
+        await json({ version: { version: 1, kind: 'data' } })
+      } else if (path === '/api/projects/alpha/mock-data/sample.json') await json({ file: 'sample.json', data: { text: 'hello' }, shape: 'object' })
+      else await json({ agents: [], starters: [], design_systems: [], routes: [], references: [], manualCount: 0 })
+    })
+    await page.route('http://localhost:330*/**', (route: Route) => route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><html><body><h1>Preview fixture</h1></body></html>',
+    }))
+    await page.goto(url)
+    await page.getByRole('button', { name: 'I Understand and Accept' }).click()
+    if (await page.getByRole('button', { name: 'alpha', exact: true }).count() === 0) {
+      await page.getByRole('button', { name: /^Projects/ }).click()
+    }
+    await page.getByRole('button', { name: 'alpha', exact: true }).click()
+    await page.locator('iframe[title="Preview"]').waitFor()
+    const versionsTab = page.getByTitle('Preview, compare, or rewind to an earlier version')
+    assert.equal(await versionsTab.getAttribute('aria-pressed'), 'false')
+
+    await page.getByTitle('Pages, components, and data').click()
+    await page.getByRole('button', { name: /^Data\b/ }).click()
+    await page.getByText('sample.json', { exact: true }).click()
+    const input = page.locator('input:not([type=file])').first()
+    await input.waitFor()
+    await input.fill('changed')
+    const before = historyGets
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await page.getByText('✓ v1 · Saved demo data', { exact: true }).waitFor()
+    // Before, the list was refreshed only if Versions was open.
+    const deadline = Date.now() + 5000
+    while (historyGets === before && Date.now() < deadline) await page.waitForTimeout(50)
+    assert.ok(historyGets > before, 'the save refreshed the version list')
+    assert.deepEqual(writes, [{ text: 'changed' }])
+    assert.equal(await versionsTab.getAttribute('aria-pressed'), 'false')
+    assert.deepEqual(errors, [])
+    await page.close()
+  })
+
   await t.test('preview bridge: load-time subscriptions, theme override, route-driven rescan, runtime errors', async subtest => {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
     page.setDefaultTimeout(10_000)

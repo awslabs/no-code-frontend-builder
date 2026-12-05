@@ -385,8 +385,10 @@ Note: The screenshot shows the current state of the app. Make changes based on w
         # is still recorded as a `failed` version below.
         except Exception as e:  # noqa: BLE001
             kind = 'failed'
-            errors.append(str(e))
-            yield sse_event({'error': str(e)})
+            logger.error('[CHAT] Change for %s failed: %s', project.get('id'), e, exc_info=True)
+            shown = client_error_message(e, CHAT_FAILED_MESSAGE)
+            errors.append(shown)
+            yield sse_event({'error': shown})
 
         # One Kiro run that changed files = one version, success or not. A run
         # that changed nothing (a question, or a failure before any write) cuts
@@ -500,8 +502,10 @@ def ask_project(project_id, request_data, app_state):
             _log()
             raise
         except Exception as e:  # noqa: BLE001 - surfaced to the client as an event
-            errors.append(str(e))
-            yield sse_event({'error': str(e)})
+            logger.error('[ASK] Question for %s failed: %s', project.get('id'), e, exc_info=True)
+            shown = client_error_message(e, ASK_FAILED_MESSAGE)
+            errors.append(shown)
+            yield sse_event({'error': shown})
         else:
             exit_code = exit_info.get('code')
             if exit_code not in (0, None):
@@ -679,9 +683,12 @@ def _owns_reserved_directory(run: _BuildRun) -> bool:
             and project_catalog.same_directory(run.dir_identity, run.project_path))
 
 
-# What the build stream reports for an unexpected failure; the exception
-# itself is in the backend log.
+# What the build, chat and Ask streams report for an unexpected failure; the
+# exception itself is in the backend log. The chat and Ask texts are also
+# recorded in the chat log, and so in TRANSCRIPT.md.
 BUILD_FAILED_MESSAGE = f'The build failed unexpectedly. {APP_LOG_HINT}'
+CHAT_FAILED_MESSAGE = f'The change failed unexpectedly. {APP_LOG_HINT}'
+ASK_FAILED_MESSAGE = f'Ask failed unexpectedly. {APP_LOG_HINT}'
 
 
 class BuildSuperseded(UserFacingError, RuntimeError):
@@ -1212,9 +1219,13 @@ def _finalize_build(run: _BuildRun, project_path: Path, safe_name: str, file_tra
         })
     # Deliberately broad: as above, the metadata is informational and v0 is
     # saved; a failed write must not fail (and remove) the build.
+    # The write goes to ncfb/project.json, so a full disk or a permission
+    # problem is named; the exception itself, which can name local paths,
+    # stays in the log.
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[BUILD] {safe_name}: could not record the build metadata: {exc}")
-        warnings.append(f'The first version is saved, but the build details could not be recorded: {exc}')
+        logger.warning(f"[BUILD] {safe_name}: could not record the build metadata: {exc}", exc_info=True)
+        warnings.append('The first version is saved, but the build details could not be recorded. '
+                        f'{client_error_message(exc, APP_LOG_HINT)}')
     yield sse_event({'status': 'version', 'version': version})
     for message in warnings:
         yield sse_event({'status': 'warning', 'message': message})

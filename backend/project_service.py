@@ -19,7 +19,7 @@ from validation import (
     validate_path_within_directory, validate_project_config, validate_unlinked_project_path,
 )
 from process_manager import _stop_project_dev_server_locked
-from project_files import adopt_linked_import, authorized_project_root
+from project_files import LinkedImportRefused, adopt_linked_import, authorized_project_root
 from settings_service import (
     TOOL_TRUST_FILES_AND_SHELL, effective_project_settings, load_project_metadata, update_project_metadata,
 )
@@ -557,11 +557,13 @@ def _duplicate_project_locked(project_id, source, target, app_state, new_name, b
             raise OSError(errno.ESTALE, 'Could not identify the duplicated project directory')
         project_catalog.update(new_id, dir_identity=identity)
     except Exception as e:
-        logger.error(f"[DUPLICATE] {project_id} failed: {e}")
+        logger.error(f"[DUPLICATE] {project_id} failed: {e}", exc_info=True)
         if target.exists() and not target.is_symlink():
             shutil.rmtree(target, ignore_errors=True)
         _forget_catalog_record(new_id, record['instance_id'])
-        raise InternalError(f'Failed to duplicate project: {e}') from e
+        # The copy writes a new folder, so a full disk or a permission
+        # problem is named; anything else stays in the log.
+        raise InternalError(f'Failed to duplicate project. {client_error_message(e, APP_LOG_HINT)}') from e
 
     # The copy carries the source's project.json; give it its own name: the
     # one typed, unless a numeric suffix had to be added to the folder.
@@ -749,7 +751,7 @@ def _import_project_locked(source, target, safe_name, project_name, copy_mode, c
             project_catalog.update(final_name, dir_identity=identity)
         else:
             if selected_identity is None:
-                raise OSError(errno.EINVAL, LINK_IDENTITY_MESSAGE, str(source))
+                raise LinkedImportRefused(errno.EINVAL, LINK_IDENTITY_MESSAGE, str(source))
             target.symlink_to(source)
             # The evidence that makes the link followable: this link, to
             # exactly the folder selected, with the identity it had then.
@@ -781,12 +783,17 @@ def _import_project_locked(source, target, safe_name, project_name, copy_mode, c
         }
 
     except Exception as e:
+        logger.error(f"[IMPORT] {final_name} failed: {e}", exc_info=True)
         if target.is_symlink():
             target.unlink(missing_ok=True)
         elif copy_mode and target.exists():
             shutil.rmtree(target, ignore_errors=True)
         _forget_catalog_record(final_name, record['instance_id'])
-        raise InternalError(str(e)) from e
+        # As for duplicate: a full disk or a permission problem is named,
+        # and the exception itself, which can name local paths, is logged.
+        # A LinkedImportRefused is a UserFacingError, so its own text (the
+        # folder can't be linked, or changed while it was) is shown as is.
+        raise InternalError(f'Failed to import project. {client_error_message(e, APP_LOG_HINT)}') from e
 
 
 def _analyze_import_config(project_path: Path, app_state):

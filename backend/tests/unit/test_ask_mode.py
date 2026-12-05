@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Ask mode: read-only Kiro runs that answer questions without touching the project."""
+import errno
 import json
+import logging
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,7 @@ import pytest
 
 import kiro_integration
 from errors import InvalidRequest
+from kiro_cli import KiroAgentNotPrepared, KiroCliNotStarted
 import project_files
 import settings_service
 from state import AppState
@@ -161,19 +164,33 @@ class TestAskProject:
         assert entry['version'] == warning[0]['version']['version']
         assert any('Files changed during Ask' in e for e in entry['errors'])
 
-    def test_error_is_reported_and_stream_completes(self, project):
+    @pytest.mark.parametrize('exc, expected', [
+        (RuntimeError('/Users/someone/proj kiro exploded'), kiro_integration.ASK_FAILED_MESSAGE),
+        (OSError(errno.EACCES, 'Permission denied', '/Users/someone/proj/.kiro'),
+         "The app doesn't have permission to write the project files. Check the folder's permissions."),
+        (KiroAgentNotPrepared('Could not prepare the read-only Kiro agent for this project.'),
+         'Could not prepare the read-only Kiro agent for this project.'),
+        (KiroCliNotStarted(errno.ENOENT, 'Kiro could not be started: kiro-cli was not found.'),
+         'Kiro could not be started: kiro-cli was not found.'),
+    ], ids=['unexpected', 'permission', 'user-facing', 'cli-not-started'])
+    def test_error_is_reported_and_stream_completes(self, project, caplog, exc, expected):
+        """The stream error and the chat-log entry carry the same client text;
+        the exception itself, which can name local paths, goes only to the app log."""
         state = _state(project)
 
         def boom(*a, **k):
-            raise RuntimeError('kiro exploded')
+            raise exc
             yield  # unreachable - makes this a generator
 
-        with patch.object(kiro_integration, 'run_kiro_stream', side_effect=boom):
+        with patch.object(kiro_integration, 'run_kiro_stream', side_effect=boom), \
+                caplog.at_level(logging.ERROR, logger='no_code_frontend_builder'):
             events = _events(kiro_integration.ask_project('proj', {'message': 'hi'}, state))
-        assert any(e.get('error') == 'kiro exploded' for e in events)
+        assert [e['error'] for e in events if e.get('error')] == [expected]
+        assert '/Users/someone' not in json.dumps(events)
         assert events[-1]['status'] == 'complete'
         import chat_log
-        assert chat_log.read_entries(project)[0]['errors'] == ['kiro exploded']
+        assert chat_log.read_entries(project)[0]['errors'] == [expected]
+        assert str(exc) in caplog.text
 
     def test_validation(self, project):
         state = _state(project)
@@ -190,7 +207,7 @@ def test_ask_refreshes_an_existing_transcript_without_a_new_version(project):
     import snapshot_service
     state = _state(project)
     (project / 'TRANSCRIPT.md').write_text('# Transcript — old\n', encoding='utf-8')
-    snapshot_service.create_version(project, 'Initial build', 'build')
+    v0 = snapshot_service.create_version(project, 'Initial build', 'build')
 
     def fake_stream(prompt, cwd, app_state=None, **kw):
         yield 'In src/App.tsx.'
@@ -200,5 +217,11 @@ def test_ask_refreshes_an_existing_transcript_without_a_new_version(project):
     assert not any(e.get('status') == 'warning' for e in events), 'the refresh is not an Ask drift'
     transcript = (project / 'TRANSCRIPT.md').read_text(encoding='utf-8')
     assert '## Ask mode — Where is the header?' in transcript
-    assert [v['version'] for v in snapshot_service._iter_versions(project)] == [0]
+    # The refreshed transcript is recorded in v0 in place: v0, which the user
+    # has already seen, keeps its timestamp and time.
+    [latest] = snapshot_service._iter_versions(project)
+    assert (latest['version'], latest['timestamp'], latest['created_at']) == \
+        (0, v0['timestamp'], v0['created_at'])
+    assert '## Ask mode — Where is the header?' in \
+        (project / '.history' / v0['timestamp'] / 'project' / 'TRANSCRIPT.md').read_text(encoding='utf-8')
     assert snapshot_service.ensure_baseline_version(project) is None

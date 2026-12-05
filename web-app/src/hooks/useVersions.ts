@@ -8,7 +8,7 @@
 // getter so every read happens at invocation time with the current render's
 // values — exactly the closure semantics the inline functions had.
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { api, errorMessage } from '@/lib/api'
 import { readSseStream } from '@/lib/sse'
 import { previewUnavailable, PREVIEW_UNAVAILABLE_TITLE, streamWarning } from '@/lib/previewStatus'
@@ -43,18 +43,33 @@ export function useVersions(getDeps: () => VersionsDeps) {
   const [versionPreview, setVersionPreview] = useState<{ timestamp: string; version: number; url: string } | null>(null)
   const [versionPreviewLoading, setVersionPreviewLoading] = useState<string | null>(null)
 
+  // The project the listed versions were loaded for. A failed refresh (an
+  // error response or a failed request) keeps the list it already shows for
+  // that project: the header badge, Export deck and Capture read it, and
+  // every save now refreshes it. Only a list loaded for another project is
+  // cleared.
+  const listedProjectRef = useRef<string | null>(null)
+  const clearIfListedForAnotherProject = (projectId: string) => {
+    if (listedProjectRef.current === projectId) return
+    setVersions([])
+    listedProjectRef.current = null
+  }
+
   const fetchHistory = async () => {
     const deps = getDeps()
-    if (!deps.currentProjectId) return
+    const projectId = deps.currentProjectId
+    if (!projectId) return
     const controller = deps.projectStreamSignal()
     try {
-      const { data } = await api.versions.list(deps.apiUrl, deps.currentProjectId, controller.signal)
+      const { ok, data } = await api.versions.list(deps.apiUrl, projectId, controller.signal)
       if (controller.signal.aborted) return
+      if (!ok) { clearIfListedForAnotherProject(projectId); return }
       setVersions(data.versions || [])
       setCurrentVersion(data.current_version ?? null)
       setHistoryBytes(data.history_bytes || 0)
+      listedProjectRef.current = projectId
     } catch {
-      if (!controller.signal.aborted) setVersions([])
+      if (!controller.signal.aborted) clearIfListedForAnotherProject(projectId)
     } finally {
       deps.projectStreamsRef.current.delete(controller)
     }

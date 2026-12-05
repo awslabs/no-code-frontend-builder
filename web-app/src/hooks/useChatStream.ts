@@ -33,7 +33,6 @@ export type ChatStreamDeps = {
   setHasConversation: (value: boolean) => void
   setActiveFiles: Dispatch<SetStateAction<string[]>>
   setCurrentVersion: (version: number | null) => void
-  historyOpen: boolean
   fetchHistory: () => void
   refreshPreview: () => void
   /** Why the preview is down when the "source saved, preview unavailable" panel shows; otherwise null. */
@@ -136,6 +135,11 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
         if (data.status === 'version' && data.version) {
           const version = data.version
           deps.setCurrentVersion(version.version)
+          // Refresh the list from the same event as the header, whatever tab
+          // is showing: deps are read once, at submit, so "is Versions open?"
+          // would be the answer from before the run, and a list opened
+          // mid-run would keep the previous version marked current.
+          deps.fetchHistory()
           if (version.kind === 'failed') {
             setEditLogs(prev => [...prev, {type: 'error', content: `⚠ v${version.version} saved with errors — rewind from Versions if needed`}])
           }
@@ -151,7 +155,6 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
           setEditLogs(prev => [...prev, {type: 'complete', content: summary}])
           deps.setActiveFiles([])
           deps.setHasConversation(true)  // Mark that we now have conversation history
-          if (deps.historyOpen) deps.fetchHistory()
           // Refresh preview after the server restart completes. Nothing
           // changed and no restart ran, so a reload would only lose state;
           // a preview that did not come back shows the Retry panel instead.
@@ -201,8 +204,10 @@ export function useChatStream(getDeps: () => ChatStreamDeps) {
       await readSseStream<StreamEvent>(response, data => {
         if (data.status === 'warning') {
           setEditLogs(prev => [...prev, { type: 'error', content: `⚠ ${data.message}` }])
-          if (data.version) deps.setCurrentVersion(data.version.version)
-          if (deps.historyOpen) deps.fetchHistory()
+          if (data.version) {
+            deps.setCurrentVersion(data.version.version)
+            deps.fetchHistory()
+          }
         }
         if (data.status === 'complete') {
           answered = true

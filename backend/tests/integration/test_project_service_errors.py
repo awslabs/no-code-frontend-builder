@@ -10,13 +10,14 @@ directory and pin the exact status code and JSON body each failure produces,
 which is the contract the tuple returns used to satisfy.
 """
 
+import errno
 import shutil
 from pathlib import Path
 
 import pytest
 
 import project_service
-from errors import InvalidRequest
+from errors import APP_LOG_HINT, InvalidRequest
 
 
 @pytest.fixture
@@ -78,15 +79,27 @@ class TestDuplicate:
         r = client.post('/api/projects/proj/duplicate', json={'name': 'a/b'})
         _assert_error(r, 400, "Project name cannot contain path separators or '..'")
 
-    def test_copy_failure(self, client, projects_dir, monkeypatch):
+    def test_copy_failure(self, client, projects_dir, monkeypatch, caplog):
         _make_project(projects_dir, 'proj')
 
         def fail(*args, **kwargs):
-            raise OSError('copy failed')
+            raise OSError('copy failed in /Users/someone/projects/proj')
 
         monkeypatch.setattr(shutil, 'copytree', fail)
         r = client.post('/api/projects/proj/duplicate', json={})
-        _assert_error(r, 500, 'Failed to duplicate project: copy failed')
+        _assert_error(r, 500, f'Failed to duplicate project. {APP_LOG_HINT}')
+        assert not (projects_dir / 'proj-copy').exists()
+        assert 'copy failed in /Users/someone/projects/proj' in caplog.text
+
+    def test_copy_failure_on_a_full_disk_says_so(self, client, projects_dir, monkeypatch):
+        _make_project(projects_dir, 'proj')
+
+        def fail(*args, **kwargs):
+            raise OSError(errno.ENOSPC, 'No space left on device', '/Users/someone/projects/proj-copy')
+
+        monkeypatch.setattr(shutil, 'copytree', fail)
+        r = client.post('/api/projects/proj/duplicate', json={})
+        _assert_error(r, 500, 'Failed to duplicate project. Your disk is full. Free up space and try again.')
         assert not (projects_dir / 'proj-copy').exists()
 
 
@@ -139,7 +152,57 @@ class TestImport:
 
         monkeypatch.setattr(Path, 'symlink_to', fail)
         r = client.post('/api/projects/import', json={'path': str(source)})
-        _assert_error(r, 500, 'cannot link')
+        _assert_error(r, 500, f'Failed to import project. {APP_LOG_HINT}')
+
+    @pytest.mark.parametrize(('exc', 'reason'), [
+        (OSError('copy failed in /Users/someone/external'), APP_LOG_HINT),
+        (PermissionError(errno.EACCES, 'Permission denied', '/Users/someone/projects/external'),
+         "The app doesn't have permission to write the project files. Check the folder's permissions."),
+    ], ids=['unexpected', 'permission'])
+    def test_copy_failure(self, client, projects_dir, tmp_path, monkeypatch, caplog, exc, reason):
+        source = tmp_path / 'external'
+        source.mkdir()
+        (source / 'package.json').write_text('{"scripts":{"dev":"vite"}}', encoding='utf-8')
+
+        def fail(*args, **kwargs):
+            raise exc
+
+        monkeypatch.setattr(shutil, 'copytree', fail)
+        r = client.post('/api/projects/import', json={'path': str(source), 'copy': True})
+        _assert_error(r, 500, f'Failed to import project. {reason}')
+        assert not (projects_dir / 'external').exists()
+        assert not project_service.project_catalog.get('external')
+        assert str(exc) in caplog.text
+
+    def test_a_folder_that_changes_while_it_is_linked_says_so(self, client, projects_dir, tmp_path, monkeypatch, caplog):
+        """Import's own refusals were written for the user: they are shown, not
+        replaced by the app-log hint, and still name no path."""
+        source = tmp_path / 'external'
+        source.mkdir()
+        (source / 'package.json').write_text('{"scripts":{"dev":"vite"}}', encoding='utf-8')
+        # The identity check after the link is made fails, as it does when
+        # another folder was put at the selected path in the meantime.
+        monkeypatch.setattr(project_service.project_catalog, 'same_directory', lambda *a, **kw: False)
+        r = client.post('/api/projects/import', json={'path': str(source)})
+        _assert_error(r, 500, 'Failed to import project. The selected folder changed while it was being linked.')
+        assert str(tmp_path) not in r.get_json()['error']
+        assert not (projects_dir / 'external').is_symlink()
+        assert not project_service.project_catalog.get('external')
+        assert str(source) in caplog.text
+
+    def test_a_folder_whose_identity_cannot_be_read_says_to_import_a_copy(self, client, projects_dir, tmp_path,
+                                                                          fresh_app_state):
+        # The route refuses this before the import starts; the import itself
+        # refuses it too, with the same user text.
+        source = tmp_path / 'external'
+        source.mkdir()
+        with pytest.raises(project_service.InternalError) as raised:
+            project_service._import_project_locked(source, projects_dir / 'external', 'external', '', False, {},
+                                                   fresh_app_state, selected_identity=None)
+        assert raised.value.message == f'Failed to import project. {project_service.LINK_IDENTITY_MESSAGE}'
+        assert isinstance(raised.value.__cause__, OSError) and raised.value.__cause__.errno == errno.EINVAL
+        assert not (projects_dir / 'external').exists()
+        assert not project_service.project_catalog.get('external')
 
     def test_other_html_entry_does_not_bypass_direct_import(self, client, projects_dir, tmp_path):
         # A sibling of the projects folder: a folder containing it is refused

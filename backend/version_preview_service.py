@@ -22,7 +22,8 @@ from pathlib import Path
 import local_server
 import project_catalog
 from config import logger
-from errors import Conflict, InternalError, InvalidRequest, NotFound
+from errors import (APP_LOG_HINT, Conflict, InternalError, InvalidRequest, NotFound, UserFacingError,
+                    client_error_message, program_start_failure)
 from platform_utils import IS_WINDOWS, find_npm_executable
 from snapshot_service import (
     _is_valid_snapshot_timestamp, _read_metadata, _require_safe_path, _resolve_project_path,
@@ -32,6 +33,16 @@ from snapshot_service import (
 PREVIEW_KEY = '_version_preview'
 PREVIEW_HOST = '127.0.0.1'
 READY_TIMEOUT_S = 15
+
+
+class PreviewDidNotStart(UserFacingError, RuntimeError):
+    """The version's preview server could not be launched, or was launched but
+    never served its port.
+
+    Its message is written for the user and names no path: a program that
+    could not be launched is named by its file name only, and Vite's own
+    output, which usually names folders, goes to the app log.
+    """
 
 
 def _find_free_port() -> int:
@@ -131,8 +142,11 @@ def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, in
     at that address (``process_manager._wait_for_preview``): another program
     that binds the port after the pick, while Vite is still starting, is
     never advertised, and neither is a server that answers only on ::1.
-    stderr goes to a temp file so a failure can be reported without blocking
-    on a pipe. Every failure is a RuntimeError, and the server is stopped.
+    stderr goes to a temp file so it can be logged on a failure without
+    blocking on a pipe. A server that never serves the port, and an npm that
+    is missing or cannot be run, is a ``PreviewDidNotStart`` (a RuntimeError
+    whose message names no path); any other spawn failure raises its OSError.
+    A server that was started is stopped on any failure.
     """
     # Deferred on purpose: process_manager imports this module at call time
     # (cycle), and tests monkeypatch process_manager.kill_process_tree and
@@ -142,16 +156,24 @@ def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, in
     port = _find_free_port()
     taken = _port_taken(port)
     if taken is not None:
-        raise RuntimeError(f'The preview server did not start. {taken.message} {taken.hint}')
+        raise PreviewDidNotStart(f'The preview server did not start. {taken.message} {taken.hint}')
     with tempfile.TemporaryFile(mode='w+b') as log:
-        process = subprocess.Popen(
-            [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', PREVIEW_HOST],
-            cwd=str(snapshot_project),
-            shell=False,
-            stdout=subprocess.DEVNULL,
-            stderr=log,
-            **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {'start_new_session': True}),  # type: ignore[attr-defined]  # Windows-only attr
-        )
+        try:
+            process = subprocess.Popen(
+                [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', PREVIEW_HOST],
+                cwd=str(snapshot_project),
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                **({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS else {'start_new_session': True}),  # type: ignore[attr-defined]  # Windows-only attr
+            )
+        except OSError as exc:
+            # A spawn's EACCES is about npm, not the project files: name the
+            # program rather than give client_error_message's write advice.
+            reason = program_start_failure(exc, Path(npm_path).name)
+            if reason is None:
+                raise
+            raise PreviewDidNotStart(f'The preview server could not be started: {reason}') from exc
         local_server.report_group_started(process)
         try:
             failure = _wait_for_preview(process, port, READY_TIMEOUT_S, hosts=(PREVIEW_HOST,))
@@ -163,7 +185,9 @@ def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, in
                 err = log.read(2000).decode('utf-8', 'replace')
             except (OSError, ValueError) as exc:  # ValueError: log already closed
                 logger.debug('_launch: ignoring %s', exc, exc_info=True)
-            raise RuntimeError(f'The preview server did not start. {failure.message} {err.strip()[:300]}'.strip())
+            logger.warning('[PREVIEW] The preview server did not start: %s; its output: %s',
+                           failure.message, err.strip()[:2000] or '(none)')
+            raise PreviewDidNotStart(f'The preview server did not start. {failure.message}')
         except BaseException:
             kill_process_tree(process)
             raise
@@ -306,7 +330,9 @@ def _start_version_preview_locked(project_id, project_path, timestamp, app_state
         process, port = _launch(snapshot_project, npm_path)
     except (RuntimeError, OSError) as exc:
         _clean_preview_markers(project_id, app_state, preview)
-        raise InternalError(str(exc)) from exc
+        logger.error('[PREVIEW] Could not preview a version of %s: %s', project_id, exc, exc_info=True)
+        raise InternalError(client_error_message(
+            exc, f'The preview of this version could not be started. {APP_LOG_HINT}')) from exc
 
     project[PREVIEW_KEY] = {
         **preview, 'version': meta['version'], 'port': port, 'process': process,
