@@ -1,6 +1,6 @@
 {
   "name": "no-code-frontend-builder",
-  "version": "4.0.5",
+  "version": "4.0.6",
   "description": "No-code frontend builder powered by Kiro CLI",
   "main": "main.js",
   "scripts": {
@@ -17,7 +17,7 @@
   "license": "Apache-2.0",
   "devDependencies": {
     "electron": "44.11.1",
-    "electron-builder": "26.17.0"
+    "electron-builder": "26.18.1"
   },
   "build": {
     "appId": "com.nocodefrontendbuilder.app",

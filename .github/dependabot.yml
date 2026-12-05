@@ -1,24 +1,62 @@
 version: 2
+# Each entry groups its minor and patch version updates into one pull
+# request. Major updates match no group, so each still gets its own pull
+# request and review.
 updates:
   - package-ecosystem: npm
     directory: /web-app
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: npm
     directory: /desktop
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: npm
     directory: /backend/trusted_parser
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
   # The generated-project template has exact pins and a committed lockfile;
   # this is the only thing that ever proposes moving either.
   - package-ecosystem: npm
     directory: /template/frontend-template
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: pip
     directory: /backend
     schedule:
       interval: weekly
+    groups:
+      minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch

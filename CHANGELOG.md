@@ -1,5 +1,20 @@
 # Changelog
 
+## [4.0.6] - 2026-12-04
+
+### Changed
+
+- New projects use axe-core 4.14.1 from the generated-app template, updated
+  from 4.13.0. axe-core runs the accessibility score in the preview. Projects
+  created by earlier versions keep their own lockfile; to update one, run
+  `npm install --save-dev --save-exact axe-core@4.14.1` in its folder.
+- The app's interface is built with Tailwind CSS 4.3.5, updated from 4.1.18.
+- Dependabot now opens one pull request per directory for minor and patch
+  updates, instead of one per dependency. Major updates still get their own
+  pull request.
+- Build and development tools, which are not part of the installed app:
+  electron-builder 26.18.1, pytest 9.2.0, ruff 0.17.6 and mypy 2.4.1.
+
 ## [4.0.5] - 2026-12-04
 
 ### Security
