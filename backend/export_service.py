@@ -10,7 +10,7 @@ import zipfile
 import subprocess
 
 from config import PROJECTS_DIR, logger
-from errors import InternalError, InvalidRequest, PayloadTooLarge
+from errors import APP_LOG_HINT, InternalError, InvalidRequest, PayloadTooLarge
 from validation import validate_project_id, validate_unlinked_project_path
 from platform_utils import get_subprocess_kwargs
 from project_files import authorized_project_root, iter_project_files
@@ -55,8 +55,12 @@ def export_project_zip(project_id, app_state):
         zip_buffer.seek(0)
         return zip_buffer, f"{project_id}.zip"
 
+    # The archive is built in memory, so the write-permission and disk-full
+    # texts of client_error_message would mislead: the client gets fixed
+    # text and the exception, which can name local paths, is logged.
     except Exception as e:
-        raise InternalError(f'Failed to create ZIP: {str(e)}') from e
+        logger.error('[EXPORT] ZIP export of %s failed: %s', project_id, e, exc_info=True)
+        raise InternalError(f'Could not create the ZIP file. {APP_LOG_HINT}') from e
 
 
 def open_in_kiro(project_id, app_state):

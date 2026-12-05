@@ -947,7 +947,6 @@ function App() {
     setHasConversation,
     setActiveFiles,
     setCurrentVersion,
-    historyOpen,
     fetchHistory,
     refreshPreview,
     previewUnavailable,
@@ -1021,8 +1020,10 @@ function App() {
   // Versions is a real tab, not a boolean rendered inside the Chat branch: a
   // boolean could not be reached from Review and toggled off on a re-click.
   const [sidebarTab, setSidebarTab] = useState<'chat' | 'review' | 'versions'>('chat')
-  // Hooks that refresh the version list after a save still ask "is the list
-  // showing?"; that is now a tab check.
+  // Whether the Versions tab is showing. Saves don't check it: every save
+  // that reports a version refreshes the list, which also feeds the header
+  // badge, Export deck and Capture. usePreviewBridge still lists it among
+  // its effect's dependencies.
   const historyOpen = sidebarTab === 'versions'
   const [critiqueFindings, setCritiqueFindings] = useState<CritiqueFinding[]>([])
   const [critiqueLoading, setCritiqueLoading] = useState(false)
@@ -1608,7 +1609,6 @@ function App() {
     activePreviewUrl,
     versionPreview,
     currentProjectId,
-    historyOpen,
     buildPhase,
     iframeRef,
     projectStreamSignal,
@@ -3412,7 +3412,8 @@ function App() {
                           onSaved={(v) => {
                             setCurrentVersion(v.version)
                             setEditLogs(prev => [...prev, {type: 'complete', content: `✓ v${v.version} · Saved demo data`}])
-                            if (historyOpen) fetchHistory()
+                            // Whether or not Versions is open, as for a chat save.
+                            fetchHistory()
                           }}
                           onClose={() => { setToolsMenu('closed'); setDataInitialFile(null) }}
                         />

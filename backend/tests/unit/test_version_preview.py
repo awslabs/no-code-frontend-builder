@@ -19,7 +19,8 @@ import project_catalog
 import project_files
 import snapshot_service
 import version_preview_service as vps
-from errors import ApiError
+from errors import APP_LOG_HINT, ApiError
+from process_manager import PreviewStartError
 from state import AppState
 
 
@@ -59,6 +60,8 @@ def _tuple_form(fn):
 
 
 _start = _tuple_form(vps.start_version_preview)
+# What the client gets for an unexpected failure to start a version's preview.
+START_FAILED = f'The preview of this version could not be started. {APP_LOG_HINT}'
 
 
 def test_rejects_bad_timestamp_and_missing_version(project):
@@ -160,7 +163,7 @@ def test_marker_cleanup_requires_original_preview_directories(project, monkeypat
     launcher = Mock(side_effect=launch)
     monkeypatch.setattr(vps, '_launch', launcher)
     if operation == 'failed-start':
-        assert _start('proj', timestamp, state) == ({'error': 'preview failed to start'}, 500)
+        assert _start('proj', timestamp, state) == ({'error': START_FAILED}, 500)
         killed.assert_not_called()  # the fake launch never returned a running process
     else:
         assert vps.start_version_preview('proj', timestamp, state)['port'] == 5555
@@ -270,6 +273,58 @@ def test_launch_failure_closes_log_and_kills_spawned_process(project, monkeypatc
         vps._launch(project, '/usr/bin/npm')
     assert logs[0].closed
     assert killed == ([] if failure == 'spawn' else [proc])
+
+
+def test_vite_output_that_names_a_path_is_logged_but_not_returned(project, monkeypatch, caplog):
+    """A server that exits before it is ready is reported with fixed text;
+    Vite's stderr, which usually names absolute paths, goes to the app log."""
+    st = _state(project)
+    v0 = snapshot_service.create_version(project, 'first', 'build')
+    proc = FakeProc()
+
+    def popen(*args, **kwargs):
+        kwargs['stderr'].write(b'failed to load config from /Users/someone/proj/vite.config.ts\n')
+        kwargs['stderr'].flush()
+        proc.killed = True
+        return proc
+
+    exited = PreviewStartError('PreviewExited', 'The preview server stopped (exit code 1) before it was ready.',
+                               'Retry the preview.')
+    monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
+    monkeypatch.setattr(vps.subprocess, 'Popen', popen)
+    monkeypatch.setattr('process_manager._port_taken', lambda port: None)
+    monkeypatch.setattr('process_manager._wait_for_preview', lambda process, port, timeout, hosts=None: exited)
+    monkeypatch.setattr('process_manager.kill_process_tree', lambda p: None)
+
+    body, status = _start('proj', v0['timestamp'], st)
+    assert status == 500
+    assert body == {'error': 'The preview server did not start. '
+                             'The preview server stopped (exit code 1) before it was ready.'}
+    assert '/Users/someone/proj/vite.config.ts' in caplog.text
+
+
+@pytest.mark.parametrize(('exc', 'message'), [
+    (FileNotFoundError(2, 'No such file or directory', '/Users/someone/bin/npm'),
+     'The preview server could not be started: npm was not found.'),
+    # A spawn's EACCES is about npm, not the project files: before, it got
+    # the "doesn't have permission to write the project files" advice.
+    (PermissionError(13, 'Permission denied', '/Users/someone/bin/npm'),
+     'The preview server could not be started: npm could not be run (permission denied).'),
+    (OSError(7, 'Argument list too long', '/Users/someone/bin/npm'), START_FAILED),
+], ids=['missing', 'not-executable', 'other-oserror'])
+def test_a_spawn_error_names_npm_but_never_its_folder(project, monkeypatch, caplog, exc, message):
+    st = _state(project)
+    v0 = snapshot_service.create_version(project, 'first', 'build')
+
+    def popen(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(vps, 'find_npm_executable', lambda: '/usr/bin/npm')
+    monkeypatch.setattr(vps.subprocess, 'Popen', popen)
+    monkeypatch.setattr('process_manager._port_taken', lambda port: None)
+
+    assert _start('proj', v0['timestamp'], st) == ({'error': message}, 500)
+    assert '/Users/someone/bin/npm' in caplog.text
 
 
 # ---------------------------------------------------------------------------

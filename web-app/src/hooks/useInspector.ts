@@ -23,7 +23,6 @@ export type InspectorDeps = {
   activePreviewUrl: string | null
   versionPreview: { timestamp: string; version: number; url: string } | null
   currentProjectId: string | null
-  historyOpen: boolean
   buildPhase: BuildPhase
   iframeRef: RefObject<HTMLIFrameElement | null>
   projectStreamSignal: () => AbortController
@@ -67,7 +66,7 @@ export function useInspector(deps: InspectorDeps) {
         const version = d.version
         deps.setCurrentVersion(version.version)
         deps.setEditLogs(prev => [...prev, {type: 'complete', content: `✓ v${version.version} · Edited text in ${file}`}])
-        if (deps.historyOpen) deps.fetchHistory()
+        deps.fetchHistory()
       }
     } catch (e) {
       if (!controller.signal.aborted) rejectSourceTextEdit(String(e))

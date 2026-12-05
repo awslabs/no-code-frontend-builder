@@ -36,7 +36,7 @@ import reference_image_service
 import screenshot_service
 import snapshot_service
 import version_preview_service
-from errors import ApiError
+from errors import APP_LOG_HINT, ApiError
 
 TS = '20260101_000000_000000'
 PNG_1X1 = (
@@ -352,8 +352,21 @@ class TestVersionPreviewService:
 
         monkeypatch.setattr(version_preview_service, '_launch', boom)
         r = client.post(f"/api/projects/proj/history/{v0['timestamp']}/preview")
-        _assert_error(r, 500, 'Vite did not answer')
+        _assert_error(r, 500, f'The preview of this version could not be started. {APP_LOG_HINT}')
         assert not (snap / 'node_modules').exists()
+
+    def test_launch_that_never_serves_keeps_its_own_message(self, client, project, monkeypatch):
+        (project / 'node_modules' / '.bin').mkdir(parents=True)
+        v0 = _cut_version(project)
+        monkeypatch.setattr(version_preview_service, 'find_npm_executable', lambda: '/usr/bin/npm')
+
+        def boom(snapshot_project, npm_path):
+            raise version_preview_service.PreviewDidNotStart('The preview server did not start. '
+                                                             'Another program is already using port 5555.')
+
+        monkeypatch.setattr(version_preview_service, '_launch', boom)
+        r = client.post(f"/api/projects/proj/history/{v0['timestamp']}/preview")
+        _assert_error(r, 500, 'The preview server did not start. Another program is already using port 5555.')
 
     def test_stop_unregistered_project_route(self, client, project):
         # Stays a tuple: snapshot_service and process_manager call the locked
@@ -469,12 +482,13 @@ def _export_body(filename='deck.pdf', payload=b'%PDF-1.4\n'):
 
 
 class TestExportService:
-    def test_zip_failure(self, client, project, monkeypatch):
+    def test_zip_failure(self, client, project, monkeypatch, caplog):
         def broken_zip(*a, **k):
-            raise RuntimeError('zip exploded')
+            raise RuntimeError('zip exploded in /Users/someone/proj')
         monkeypatch.setattr(export_service.zipfile, 'ZipFile', broken_zip)
         r = client.get('/api/projects/proj/export-zip')
-        _assert_error(r, 500, 'Failed to create ZIP: zip exploded')
+        _assert_error(r, 500, f'Could not create the ZIP file. {APP_LOG_HINT}')
+        assert 'zip exploded in /Users/someone/proj' in caplog.text
 
     def test_zip_invalid_path_at_function_level(self, fresh_app_state):
         export = _tuple_form(export_service.export_project_zip)

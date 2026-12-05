@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from config import logger
-from errors import UserFacingError
+from errors import UserFacingError, program_start_failure
 from global_agent_config import AgentConfigError, read_global_agents
 from kiro_parse import extract_json_object
 from platform_utils import IS_WINDOWS, USE_WSL, windows_to_wsl_path, get_kiro_bin
@@ -547,6 +547,20 @@ class KiroAgentNotPrepared(UserFacingError, RuntimeError):
     """The project's Kiro agent could not be prepared, so Kiro was not started."""
 
 
+class KiroCliNotStarted(UserFacingError, OSError):
+    """kiro-cli (or, on Windows, wsl.exe) was missing or could not be run.
+
+    Still an ``OSError`` with the spawn's errno, so a caller that handles a
+    failed spawn keeps doing so. Its message names the program by its file
+    name only; the original exception, chained as ``__cause__``, is logged by
+    the caller's error boundary.
+    """
+
+    def __init__(self, err: int | None, message: str):
+        OSError.__init__(self, err, message)
+        self.message = message
+
+
 # Raised (or logged) when ensure_project_agent cannot prepare the project's
 # agent file; the run is then never started.
 _AGENT_NOT_PREPARED = ('Could not prepare the {kind}Kiro agent for this project, so Kiro was not '
@@ -622,19 +636,28 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
     start_ts = time.time()
     try:
         with prompt_file.open('r', encoding='utf-8') as prompt_input:
-            process = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                shell=False,
-                stdin=prompt_input,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=env,
-                encoding='utf-8',
-                errors='replace'  # Replace undecodable chars instead of crashing
-            )
+            try:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    shell=False,
+                    stdin=prompt_input,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=env,
+                    encoding='utf-8',
+                    errors='replace'  # Replace undecodable chars instead of crashing
+                )
+            except OSError as exc:
+                # A spawn's EACCES is about the program, not the project files,
+                # so it must not reach the write-permission advice of
+                # client_error_message.
+                reason = program_start_failure(exc, Path(cmd[0]).name)
+                if reason is None:
+                    raise
+                raise KiroCliNotStarted(exc.errno, f'Kiro could not be started: {reason}') from exc
 
             if process.stdout is None:  # pragma: no cover - stdout=PIPE above
                 raise RuntimeError('kiro-cli process has no stdout pipe')

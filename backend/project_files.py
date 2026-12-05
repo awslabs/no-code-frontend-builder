@@ -22,6 +22,7 @@ from pathlib import Path
 
 import project_catalog
 from config import PROJECTS_DIR, logger
+from errors import UserFacingError
 from project_agent import is_generated_agent_file
 from validation import validate_project_id, validate_unlinked_project_path
 
@@ -196,20 +197,36 @@ def _adopted_link_target(project_id: str, slot: Path, project: dict | None) -> P
     return target
 
 
+class LinkedImportRefused(UserFacingError, OSError):
+    """A linked import that cannot adopt the selected folder.
+
+    Its message was written for the user and names no path, so an import's
+    error boundary shows it as it is; it is still an ``OSError`` with its
+    errno (and the folder as ``filename``, for the log).
+    """
+
+    def __init__(self, err: int, message: str, filename: str | None = None):
+        OSError.__init__(self, err, message, filename)
+        self.message = message
+
+
+LINK_CHANGED_MESSAGE = 'The selected folder changed while it was being linked.'
+
+
 def adopt_linked_import(slot: Path, selected: Path, selected_identity) -> dict:
     """Linked-import evidence for the link just created at ``slot``.
 
     ``selected`` is the canonical folder the user chose and
     ``selected_identity`` its identity when it was chosen. The link must
     resolve to exactly that folder, which must still have that identity.
-    Raises ``OSError`` otherwise, so the import is undone rather than
-    adopting a folder put there in the meantime.
+    Raises ``LinkedImportRefused`` (an ``OSError``) otherwise, so the import
+    is undone rather than adopting a folder put there in the meantime.
     """
     actual = _real_path(slot)
     if (actual is None or not _same_path(actual, str(selected)) or _is_link(selected)
             or not project_catalog.same_directory(selected_identity, selected)
             or not project_catalog.same_directory(selected_identity, slot)):
-        raise OSError(errno.ESTALE, 'The selected folder changed while it was being linked', str(selected))
+        raise LinkedImportRefused(errno.ESTALE, LINK_CHANGED_MESSAGE, str(selected))
     return project_catalog.linked_import_evidence(actual, selected_identity)
 
 

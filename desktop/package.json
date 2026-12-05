@@ -1,6 +1,6 @@
 {
   "name": "no-code-frontend-builder",
-  "version": "4.0.6",
+  "version": "4.0.7",
   "description": "No-code frontend builder powered by Kiro CLI",
   "main": "main.js",
   "scripts": {

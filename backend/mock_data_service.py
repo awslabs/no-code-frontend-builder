@@ -74,6 +74,7 @@ def _list_mock_data_at(project_path: Path) -> dict:
                 continue
             if not f.is_file() or 'node_modules' in f.parts:
                 continue
+            size = None
             try:
                 size = f.stat().st_size
                 shape = 'object'
@@ -89,14 +90,32 @@ def _list_mock_data_at(project_path: Path) -> dict:
                     'rows': rows,
                     'editable': size <= MAX_BYTES and (rows is None or rows <= MAX_TABLE_ROWS),
                 })
-            except (OSError, json.JSONDecodeError) as e:
+            # One unreadable or malformed file is listed as invalid; it does
+            # not fail the listing. The error is shown to the user as a
+            # tooltip, so it is built from the file's content (the JSON
+            # parse position) or is fixed text, never an exception's text,
+            # which can name local paths. JSONDecodeError and
+            # UnicodeDecodeError are both ValueErrors, so the order matters.
+            # json.loads raises RecursionError for deeply nested arrays or
+            # objects. The size comes from the stat above, which may itself
+            # be what failed: the file is not stat'ed again here.
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as e:
+                if isinstance(e, json.JSONDecodeError):
+                    error = f'Not valid JSON: {e.msg} (line {e.lineno}, column {e.colno})'
+                elif isinstance(e, UnicodeDecodeError):
+                    error = 'Not valid JSON: the file is not UTF-8 text.'
+                elif isinstance(e, RecursionError):
+                    error = 'Not valid JSON: it is nested too deeply to read.'
+                else:
+                    logger.warning('[DATA] Could not read %s: %s', f, e, exc_info=True)
+                    error = 'This file could not be read.'
                 files.append({
                     'path': f.relative_to(data_dir).as_posix(),
-                    'size': f.stat().st_size if f.exists() else 0,
+                    'size': size or 0,
                     'shape': 'invalid',
                     'rows': None,
                     'editable': False,
-                    'error': str(e)[:200],
+                    'error': error[:200],
                 })
     return {'files': files, 'max_bytes': MAX_BYTES, 'max_rows': MAX_TABLE_ROWS}
 

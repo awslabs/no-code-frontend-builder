@@ -1,5 +1,67 @@
 # Changelog
 
+## [4.0.7] - 2026-12-05
+
+### Security
+
+- When a chat change or an Ask fails unexpectedly, the chat shows a fixed
+  message that says where the app log is, instead of the exception's text,
+  which could name local file paths. The chat history, and TRANSCRIPT.md once
+  a handoff has created it, record the same message. A full disk, a
+  permission problem or a read-only project folder is still named.
+- The same change applies when duplicating or importing a project fails, and
+  when a build's details can't be recorded after its first version is saved.
+  These messages also still name a full disk, a permission problem or a
+  read-only folder, and an import still explains a folder that can't be
+  linked or that changed while it was being linked. When exporting a ZIP
+  fails, the message is always the fixed one, because the archive is built
+  in memory.
+- On Windows, messages that say where the app log is name it as
+  `%USERPROFILE%\no-code-frontend-builder-build.log`. Before, they gave the
+  full path, which includes your user name. The chat history and
+  TRANSCRIPT.md now record such messages.
+- When the app can't start a program it runs, the message no longer includes
+  the exception's text. This covers a project's preview server, npm when a
+  version's preview is started, and kiro-cli. If the program is missing or
+  can't be run, the message names it without its folder, for example "pnpm
+  was not found" or "Kiro could not be started: kiro-cli could not be run
+  (permission denied)". Other start failures get a fixed message.
+- When a version's preview can't be started, the message no longer includes
+  the preview server's output, which usually names folders on your computer,
+  or the exception's text. The server's output is in the app log.
+- In the Data panel, a data file that can't be read no longer shows the
+  exception's text. A file that isn't valid JSON still shows the line and
+  column of the problem.
+- When npm install runs but fails, the message no longer ends with npm's last
+  line of output, which is usually the path of npm's debug log in your home
+  folder. When npm reports an error code, the message names it instead, for
+  example "npm install failed with exit code 1 (npm error ENOTFOUND)." The
+  start and end of npm's output are in the app log.
+- The app bundles Node.js 22.23.5, updated from 22.22.2, which includes the
+  Node.js 22 security releases published since 22.22.2. Its npm is 10.9.9
+  (from 10.9.7), which bundles tar 7.5.22 (from 7.5.11). Advisories for tar
+  that are fixed only in tar 7.5.24 or tar 8 still apply: no npm release
+  bundles either yet.
+
+### Fixed
+
+- The Versions list marks a new version as current as soon as a chat change
+  saves it. If you opened Versions while the change was running, the list
+  kept the previous version marked current until you switched tabs. Saving
+  demo data in the Data panel now refreshes the list too when Versions isn't
+  open, so Export deck lists the new version. If a refresh fails, the list
+  keeps what it showed instead of going empty.
+- The project documentation that is generated after a build no longer changes
+  a version you have already seen. When the documentation finishes after a
+  version is saved and nothing else has changed since, it is added to that
+  version, which keeps its time and its place in the list. Before, that
+  version was saved again under a new time. Updates to TRANSCRIPT.md after a
+  chat message, an Ask or a rewind are recorded the same way.
+- The Data panel lists your data files when one of them isn't UTF-8 text or
+  is nested too deeply to read. Before, one such file made the panel show no
+  data files at all. It is now listed as invalid JSON, and the other files
+  are listed as usual.
+
 ## [4.0.6] - 2026-12-04
 
 ### Changed

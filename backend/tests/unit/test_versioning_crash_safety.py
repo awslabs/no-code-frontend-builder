@@ -365,3 +365,50 @@ def test_persistent_unlink_failure_does_not_prevent_recovery_copy(project, monke
         svc.restore_version(project, original['timestamp'])
     assert (project / 'src' / 'App.tsx').read_text() == 'current source'
     assert (project / 'package.json').read_text() == '{"current": true}'
+
+
+DOC = 'DOCUMENTATION.md'
+
+
+def _fail_metadata_writes(monkeypatch):
+    def full_disk(path, text, *, root):
+        raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+    monkeypatch.setattr(svc, 'write_text_atomic', full_disk)
+
+
+def test_failed_fold_metadata_write_removes_an_added_file(project, monkeypatch):
+    """The fold copies the file into the latest snapshot, then rewrites the
+    stored fingerprint. If that write fails, the added file is removed again,
+    so the snapshot still matches its fingerprint and can be restored."""
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs')
+    _fail_metadata_writes(monkeypatch)
+
+    with pytest.raises(OSError):
+        svc.fold_into_latest_version(project, [DOC])
+
+    snapshot = project / '.history' / v0['timestamp'] / 'project'
+    assert _versions(project) == [v0]
+    assert not (snapshot / DOC).exists()
+    assert svc.project_fingerprint(snapshot, strict=True) == v0['fingerprint']
+    assert sorted(p.name for p in (project / '.history').iterdir()) == ['.gitignore', v0['timestamp']], \
+        'the staging dir is removed'
+    (project / 'src' / 'App.tsx').write_text('edited')
+    svc.create_version(project, 'edit', 'edit')
+    svc.restore_version(project, v0['timestamp'])
+    assert (project / 'src' / 'App.tsx').read_text() == 'v-one'
+
+
+def test_failed_fold_metadata_write_puts_back_a_replaced_file(project, monkeypatch):
+    (project / DOC).write_text('# Docs, as cut')
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs, refreshed')  # a different size, so a different fingerprint
+    _fail_metadata_writes(monkeypatch)
+
+    with pytest.raises(OSError):
+        svc.fold_into_latest_version(project, [DOC])
+
+    snapshot = project / '.history' / v0['timestamp'] / 'project'
+    assert (snapshot / DOC).read_text() == '# Docs, as cut'
+    assert svc.project_fingerprint(snapshot, strict=True) == v0['fingerprint']
+    assert _versions(project) == [v0]

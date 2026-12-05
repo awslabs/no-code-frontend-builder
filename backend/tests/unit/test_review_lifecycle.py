@@ -19,7 +19,7 @@ import process_manager
 import project_catalog
 import project_files
 import project_service
-from errors import ApiError, Conflict
+from errors import APP_LOG_HINT, ApiError, Conflict
 import settings_service
 import snapshot_service
 import version_preview_service as vps
@@ -319,7 +319,8 @@ def test_timestamp_filtered_stop_preserves_other_preview(preview):
 
 def test_failed_launch_unlinks_and_releases_lifecycle_lock(preview):
     preview.launch.side_effect = OSError('spawn failed')
-    assert start_preview(preview) == ({'error': 'spawn failed'}, 500)
+    assert start_preview(preview) == (
+        {'error': f'The preview of this version could not be started. {APP_LOG_HINT}'}, 500)
     assert vps.PREVIEW_KEY not in preview.state.get_project('proj')
     assert not (preview.snapshot / 'node_modules').exists()
     preview.launch.side_effect = None

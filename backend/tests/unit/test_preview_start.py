@@ -24,6 +24,7 @@ nothing here runs real npm, touches the network, or uses real projects.
   instead of a ready preview when the server does not come back.
 """
 
+import errno
 import json
 import os
 import signal
@@ -243,7 +244,7 @@ def test_install_failure_is_a_typed_api_error(env, flask_app, monkeypatch):
     assert response.is_json
     body = response.get_json()
     assert body['type'] == 'InstallFailed'
-    assert 'exit code 1' in body['error'] and 'network unreachable' in body['error']
+    assert body['error'] == 'npm install failed with exit code 1 (npm error ENOTFOUND).'
     assert 'network' in body['hint']
     project = env.state.get_project('p')
     assert project['port'] is None and project['dev_process'] is None
@@ -277,6 +278,49 @@ def test_install_that_cannot_launch_logs_the_os_error_but_does_not_return_it(tmp
     assert failure.message == 'npm install could not run.'
     assert failure.hint
     assert '/Users/someone/.nvm/bin/npm' in caplog.text
+
+
+_NPM_DEBUG_LOG = '/Users/someone/.npm/_logs/2026-12-04T10_00_00_000Z-debug-0.log'
+
+
+@pytest.mark.parametrize('argv, stderr, expected', [
+    (['/usr/bin/npm', 'install'],
+     'npm error code ECONNREFUSED\nnpm error syscall connect\n'
+     f'npm error A complete log of this run can be found in: {_NPM_DEBUG_LOG}\n',
+     'npm install failed with exit code 1 (npm error ECONNREFUSED).'),
+    (['/usr/bin/npm', 'install'],
+     'npm ERR! code E404\nnpm ERR! 404 Not Found - GET https://registry.npmjs.org/nope\n'
+     f'npm ERR! A complete log of this run can be found in:\nnpm ERR!     {_NPM_DEBUG_LOG}\n',
+     'npm install failed with exit code 1 (npm error E404).'),
+    (['/usr/bin/npm', 'install'],
+     f'npm error A complete log of this run can be found in: {_NPM_DEBUG_LOG}\n',
+     'npm install failed with exit code 1.'),
+    (['/usr/local/bin/yarn', 'install'],
+     'npm error code ENOTFOUND\nerror Command failed in /Users/someone/proj\n',
+     'yarn install failed with exit code 1.'),
+], ids=['npm-10', 'npm-6-to-9', 'npm-no-code', 'yarn'])
+def test_a_failed_install_names_npms_error_code_not_its_last_line(tmp_path, monkeypatch, argv, stderr, expected):
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda a, **k: subprocess.CompletedProcess(a, 1, stdout='', stderr=stderr))
+    failure = process_manager._run_install(argv, tmp_path, 'START', 5)
+    assert failure is not None and failure.kind == 'InstallFailed'
+    assert failure.message == expected
+    assert failure.hint == process_manager._NETWORK_HINT
+    assert '/Users/' not in failure.message
+
+
+def test_a_failed_install_logs_the_head_and_tail_of_its_output(tmp_path, monkeypatch, caplog):
+    """npm's error code is on its first line and its debug-log path on its
+    last; a long stack trace in between must not push either out of the log."""
+    stderr = ('npm error code ETARGET\n' + 'npm error     at frame (/x/y.js:1:1)\n' * 400
+              + f'npm error A complete log of this run can be found in: {_NPM_DEBUG_LOG}\n')
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda a, **k: subprocess.CompletedProcess(a, 1, stdout='', stderr=stderr))
+    failure = process_manager._run_install(['/usr/bin/npm', 'install'], tmp_path, 'START', 5)
+    assert failure is not None and failure.message == 'npm install failed with exit code 1 (npm error ETARGET).'
+    assert 'npm error code ETARGET' in caplog.text
+    assert _NPM_DEBUG_LOG in caplog.text
+    assert len(caplog.text) < len(stderr)
 
 
 @posix_only
@@ -590,6 +634,9 @@ def test_spawn_failure_is_typed_json_and_a_retry_succeeds(env, flask_app, monkey
         body = response.get_json()
         assert body['type'] == 'PreviewLaunchFailed'
         assert 'could not be started' in body['error'] and body['hint'] == 'Retry the preview.'
+        # The program is named without its folder.
+        assert body['error'] == 'The preview server could not be started: npm could not be run (permission denied).'
+        assert str(env.npm.parent) not in json.dumps(body)
         project = env.state.get_project(project_id)
         assert project['port'] is None and project['dev_process'] is None
         assert _lock_is_free(env.state, project_id)
@@ -601,6 +648,32 @@ def test_spawn_failure_is_typed_json_and_a_retry_succeeds(env, flask_app, monkey
     retried = env.state.get_project(project_id)
     assert retried is not None and retried['port'] == retry.get_json()['port']
     assert retried['dev_process'].poll() is None
+
+
+@pytest.mark.parametrize('exc, expected', [
+    (FileNotFoundError(2, 'No such file or directory', '/Users/someone/bin/pnpm'),
+     'The preview server could not be started: pnpm was not found.'),
+    (PermissionError(13, 'Permission denied', '/Users/someone/bin/yarn'),
+     'The preview server could not be started: yarn could not be run (permission denied).'),
+    (FileNotFoundError(2, 'No such file or directory'),
+     'The preview server could not be started: the start command was not found.'),
+    (OSError('/Users/someone/proj: spawn failed'),
+     f'The preview server could not be started. {process_manager.APP_LOG_HINT}'),
+    (ValueError('embedded null byte in /Users/someone/proj'),
+     f'The preview server could not be started. {process_manager.APP_LOG_HINT}'),
+], ids=['missing', 'not-executable', 'no-filename', 'other-oserror', 'not-oserror'])
+def test_a_launch_failure_names_the_program_but_never_its_folder(monkeypatch, caplog, exc, expected):
+    def failing_popen(argv, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', failing_popen)
+    with pytest.raises(PreviewStartError) as caught:
+        process_manager._spawn_dev_server(['/Users/someone/bin/pnpm', 'run', 'dev'])
+    assert caught.value.kind == 'PreviewLaunchFailed'
+    assert caught.value.message == expected
+    assert caught.value.hint == 'Retry the preview.'
+    assert '/Users/someone' not in json.dumps(caught.value.to_response()[0])
+    assert str(exc) in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1061,10 +1134,11 @@ def test_restart_silent_server_is_stopped_and_reported(tmp_path, restart_env):
 
 
 @pytest.mark.parametrize('where', ['spawn', 'kill', 'cache', 'install', 'wait'])
-def test_restart_step_error_reports_preview_unavailable(tmp_path, restart_env, monkeypatch, where):
+def test_restart_step_error_reports_preview_unavailable(tmp_path, restart_env, monkeypatch, caplog, where):
     """M3: an exception from any restart step (not just a child that starts
     and exits) becomes preview_unavailable with the port and process cleared,
-    so a chat edit, rewind or build keeps its saved source and can retry."""
+    so a chat edit, rewind or build keeps its saved source and can retry.
+    The message is fixed text; the exception's own text goes to the app log."""
     def broken(*a, **k):
         raise (OSError if where == 'spawn' else RuntimeError)(f'{where} failed')
 
@@ -1078,13 +1152,47 @@ def test_restart_step_error_reports_preview_unavailable(tmp_path, restart_env, m
     project, events = _restart(tmp_path, {'id': 'p', 'port': 5999, 'dev_process': old})
 
     assert [e['status'] for e in events] == ['restarting', 'preview_unavailable']
-    assert f'{where} failed' in events[-1]['message'] and 'Retry the preview' in events[-1]['message']
+    assert events[-1]['message'] == (f'The preview server could not be started. {process_manager.APP_LOG_HINT} '
+                                     'Retry the preview.')
+    assert f'{where} failed' in caplog.text
     assert project['port'] is None and project['dev_process'] is None
     if where == 'wait':
         # The launched child is stopped; the old server was already stopped once.
         assert restart_env.killed == [old, restart_env.spawned[0]]
     elif where not in ('kill',):
         assert restart_env.killed == [old]
+
+
+@pytest.mark.parametrize(('where', 'exc', 'expected'), [
+    ('spawn', PermissionError(errno.EACCES, 'Permission denied', '/Users/someone/node/bin/npm'),
+     'The preview server could not be started: npm could not be run (permission denied).'),
+    ('spawn', FileNotFoundError(errno.ENOENT, 'No such file or directory', '/Users/someone/node/bin/npm'),
+     'The preview server could not be started: npm was not found.'),
+    ('kill', PermissionError(errno.EPERM, 'Operation not permitted', '/Users/someone/proj'), None),
+    ('cache', FileNotFoundError(errno.ENOENT, 'No such file or directory', '/Users/someone/proj'), None),
+    ('install', PermissionError(errno.EACCES, 'Permission denied', '/Users/someone/proj'), None),
+], ids=['spawn-eacces', 'spawn-enoent', 'kill-eperm', 'cache-enoent', 'install-eacces'])
+def test_restart_names_the_program_only_when_the_launch_itself_fails(tmp_path, restart_env, monkeypatch, caplog,
+                                                                     where, exc, expected):
+    """Only Popen's ENOENT/EACCES/EPERM is about the program. The same errno
+    from the kill (a killpg EPERM) or a missing folder is not, so those steps
+    get the fixed text rather than "<name> was not found"."""
+    def broken(*a, **k):
+        raise exc
+
+    target = {'spawn': (process_manager.subprocess, 'Popen'),
+              'kill': (process_manager, 'kill_process_tree'),
+              'cache': (process_manager, '_remove_vite_cache'),
+              'install': (process_manager, '_run_install')}[where]
+    monkeypatch.setattr(*target, broken)
+    project, events = _restart(tmp_path)
+
+    assert [e['status'] for e in events] == ['restarting', 'preview_unavailable']
+    shown = expected or f'The preview server could not be started. {process_manager.APP_LOG_HINT}'
+    assert events[-1]['message'] == f'{shown} Retry the preview.'
+    assert '/Users/someone' not in json.dumps(events)
+    assert str(exc) in caplog.text
+    assert project['port'] is None and project['dev_process'] is None
 
 
 def test_tcp_self_connect_is_not_a_listener(monkeypatch):

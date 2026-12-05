@@ -10,7 +10,9 @@ tmp_path; the Kiro run, the reflection loop and the dev-server restart are
 mocked, so nothing here invokes kiro-cli or npm.
 """
 
+import errno
 import json
+import logging
 import subprocess
 from pathlib import Path
 
@@ -21,6 +23,7 @@ import kiro_integration
 import process_manager
 import settings_service
 import snapshot_service
+from kiro_cli import KiroAgentNotPrepared, KiroCliNotStarted
 from state import AppState
 
 # The real restart, captured before chat_env replaces it with a fake.
@@ -223,6 +226,40 @@ def test_a_failed_run_is_logged_with_its_error(chat_env, monkeypatch):
     assert any('exited with code 1' in e for e in entry['errors'])
 
 
+@pytest.mark.parametrize('exc, expected', [
+    (RuntimeError('/Users/someone/proj boom'), kiro_integration.CHAT_FAILED_MESSAGE),
+    (OSError(errno.ENOSPC, 'No space left on device', '/Users/someone/proj/src/App.tsx'),
+     'Your disk is full. Free up space and try again.'),
+    (KiroAgentNotPrepared('Could not prepare the Kiro agent for this project.'),
+     'Could not prepare the Kiro agent for this project.'),
+    (KiroCliNotStarted(errno.EACCES, 'Kiro could not be started: kiro-cli could not be run (permission denied).'),
+     'Kiro could not be started: kiro-cli could not be run (permission denied).'),
+], ids=['unexpected', 'disk-full', 'user-facing', 'cli-not-started'])
+def test_an_unexpected_failure_shows_and_logs_fixed_text_not_the_exception(chat_env, monkeypatch, caplog,
+                                                                            exc, expected):
+    """The stream error and the chat-log entry (and so TRANSCRIPT.md) carry
+    the same client text; the exception itself, which can name local paths,
+    goes only to the app log."""
+    import chat_log
+    project, state, _ = chat_env
+
+    def raising_kiro(prompt, cwd, app_state=None, **kw):
+        raise exc
+        yield  # unreachable - makes this a generator
+
+    monkeypatch.setattr(kiro_integration, 'run_kiro_stream', raising_kiro)
+    with caplog.at_level(logging.ERROR, logger='no_code_frontend_builder'):
+        events = _chat(state)
+
+    errors = [e['error'] for e in events if e.get('error')]
+    assert errors == [expected]
+    assert '/Users/someone' not in json.dumps(events)
+    [entry] = chat_log.read_entries(project)
+    assert entry['errors'] == [expected]
+    assert str(exc) in caplog.text
+    assert events[-1] == {'status': 'complete', 'changed': False}
+
+
 def test_a_busy_refusal_is_not_logged(chat_env, monkeypatch):
     import chat_log
     import kiro_thread
@@ -383,7 +420,8 @@ def test_edit_whose_preview_cannot_spawn_keeps_the_version_and_says_so(chat_env,
 
     statuses = [e.get('status') for e in events if e.get('status')]
     assert statuses[-4:] == ['version', 'restarting', 'preview_unavailable', 'complete']
-    assert 'spawn failed' in events[-2]['message']
+    assert events[-2]['message'] == (f'The preview server could not be started. {kiro_integration.APP_LOG_HINT} '
+                                     'Retry the preview.')
     assert events[-1] == {'status': 'complete', 'changed': True}
     assert _version_numbers(project) == [0, 1]
     entry = state.get_project('proj')
@@ -424,7 +462,8 @@ def test_rewind_whose_preview_cannot_spawn_keeps_the_version_and_says_so(chat_en
     events = _events(rewind())
 
     assert [e.get('status') for e in events] == ['version', 'restarting', 'preview_unavailable', 'complete']
-    assert 'spawn failed' in events[2]['message']
+    assert events[2]['message'] == (f'The preview server could not be started. {kiro_integration.APP_LOG_HINT} '
+                                    'Retry the preview.')
     assert events[-1]['version']['rewind_of'] == 0
     assert _version_numbers(project) == [0, 1, 2]
     assert (project / 'src' / 'App.tsx').read_text(encoding='utf-8') == 'export default () => null\n'

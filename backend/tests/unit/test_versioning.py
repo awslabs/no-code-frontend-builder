@@ -127,7 +127,8 @@ def test_fingerprint_ignore_leaves_out_named_paths(project):
 
 def test_fold_records_a_generated_file_in_the_latest_version(project):
     """The documentation lands after the build's v0 was cut; the next open
-    must not turn it into an "External changes" version."""
+    must not turn it into an "External changes" version. v0 is updated in
+    place: same folder, timestamp and created_at, with a new fingerprint."""
     v0 = snapshot_service.create_version(project, 'Initial build', 'build',
                                          files_modified=['src/App.tsx'], summary='Built it')
     (project / DOC).write_text('# Docs')
@@ -136,12 +137,33 @@ def test_fold_records_a_generated_file_in_the_latest_version(project):
     assert folded is not None
     assert (folded['version'], folded['kind'], folded['message'], folded['files_modified'], folded['summary']) == \
         (0, 'build', 'Initial build', ['src/App.tsx'], 'Built it')
+    assert (folded['timestamp'], folded['created_at']) == (v0['timestamp'], v0['created_at'])
     [only] = snapshot_service._iter_versions(project)
-    assert only['timestamp'] == folded['timestamp'] != v0['timestamp']
-    assert not (project / '.history' / v0['timestamp']).exists(), 'the superseded snapshot is removed'
-    assert (project / '.history' / folded['timestamp'] / 'project' / DOC).read_text() == '# Docs'
+    assert {k: v for k, v in only.items() if k != 'fingerprint'} == {k: v for k, v in v0.items() if k != 'fingerprint'}
+    assert only['fingerprint'] != v0['fingerprint']
+    assert only['fingerprint'] == project_files.project_fingerprint(project, strict=True)
+    assert (project / '.history' / v0['timestamp'] / 'project' / DOC).read_text() == '# Docs'
+    assert sorted(p.name for p in (project / '.history').iterdir()) == ['.gitignore', v0['timestamp']], \
+        'no new snapshot and no leftover staging'
     assert snapshot_service.ensure_baseline_version(project) is None
     assert snapshot_service.fold_into_latest_version(project, [DOC]) is None, 'nothing left to fold'
+
+
+def test_a_refreshed_file_replaces_the_folded_copy_in_place(project):
+    """TRANSCRIPT.md is rewritten after every chat message: each refresh
+    updates the same version's copy and keeps its timestamp."""
+    v0 = snapshot_service.create_version(project, 'Initial build', 'build')
+    (project / DOC).write_text('# Docs, first')
+    snapshot_service.fold_into_latest_version(project, [DOC])
+    _touch(project / DOC, '# Docs, refreshed')
+
+    folded = snapshot_service.fold_into_latest_version(project, [DOC])
+    assert folded is not None and folded['timestamp'] == v0['timestamp']
+    snapshot = project / '.history' / v0['timestamp'] / 'project'
+    assert (snapshot / DOC).read_text() == '# Docs, refreshed'
+    assert (snapshot / 'src' / 'App.tsx').read_text() == 'v0'
+    assert snapshot_service.ensure_baseline_version(project) is None
+    assert [v['timestamp'] for v in snapshot_service._iter_versions(project)] == [v0['timestamp']]
 
 
 def test_fold_leaves_other_changes_to_external_changes(project):
@@ -179,22 +201,54 @@ def test_rewind_to_a_folded_version_restores_its_document(project):
     assert (project / 'src' / 'App.tsx').read_text() == 'v0'
 
 
-def test_fold_keeps_the_original_when_the_project_changes_during_the_re_cut(project, monkeypatch):
-    """A write landing between the check and the copy must not be filed under
-    the old version."""
+def test_fold_copies_only_the_named_files_when_another_file_changes_during_it(project, monkeypatch):
+    """A write landing after the check is never filed under the latest
+    version: only the named file is copied, and the next open records the
+    edit as "External changes"."""
     v0 = snapshot_service.create_version(project, 'Initial build', 'build')
     (project / DOC).write_text('# Docs')
-    real_create_version = snapshot_service.create_version
+    real_copy2 = snapshot_service.shutil.copy2
 
-    def racing_create_version(*args, **kwargs):
-        (project / 'src' / 'App.tsx').write_text('a concurrent edit')
-        return real_create_version(*args, **kwargs)
+    def racing_copy2(src, dst, **kwargs):
+        if Path(src).name == DOC:
+            _touch(project / 'src' / 'App.tsx', 'a concurrent edit')
+        return real_copy2(src, dst, **kwargs)
 
-    monkeypatch.setattr(snapshot_service, 'create_version', racing_create_version)
-    assert snapshot_service.fold_into_latest_version(project, [DOC]) is None
-    assert [(v['version'], v['timestamp']) for v in snapshot_service._iter_versions(project)] == [(0, v0['timestamp'])]
-    assert sorted(p.name for p in (project / '.history').iterdir()) == ['.gitignore', v0['timestamp']], \
-        'the discarded re-cut is removed'
+    monkeypatch.setattr(snapshot_service.shutil, 'copy2', racing_copy2)
+    folded = snapshot_service.fold_into_latest_version(project, [DOC])
+    monkeypatch.setattr(snapshot_service.shutil, 'copy2', real_copy2)
+
+    assert folded is not None and folded['timestamp'] == v0['timestamp']
+    snapshot = project / '.history' / v0['timestamp'] / 'project'
+    assert (snapshot / DOC).read_text() == '# Docs'
+    assert (snapshot / 'src' / 'App.tsx').read_text() == 'v0', 'the concurrent edit is not in v0'
+    assert folded['fingerprint'] == project_files.project_fingerprint(snapshot, strict=True)
+    external = snapshot_service.ensure_baseline_version(project)
+    assert external['version'] == 1 and external['kind'] == 'external'
+    assert (project / '.history' / external['timestamp'] / 'project' / 'src' / 'App.tsx').read_text() == \
+        'a concurrent edit'
+
+
+def test_fold_declines_a_file_that_changes_while_it_is_copied(project, monkeypatch):
+    v0 = snapshot_service.create_version(project, 'Initial build', 'build')
+    (project / DOC).write_text('# Docs')
+    real_copy2 = snapshot_service.shutil.copy2
+
+    def copy_then_rewrite(src, dst, **kwargs):
+        result = real_copy2(src, dst, **kwargs)
+        if Path(src).name == DOC:
+            _touch(project / DOC, '# Docs, rewritten mid-copy')
+        return result
+
+    monkeypatch.setattr(snapshot_service.shutil, 'copy2', copy_then_rewrite)
+    with pytest.raises(OSError):
+        snapshot_service.fold_into_latest_version(project, [DOC])
+    monkeypatch.setattr(snapshot_service.shutil, 'copy2', real_copy2)
+
+    [only] = snapshot_service._iter_versions(project)
+    assert only == v0
+    assert not (project / '.history' / v0['timestamp'] / 'project' / DOC).exists()
+    assert sorted(p.name for p in (project / '.history').iterdir()) == ['.gitignore', v0['timestamp']]
 
 
 # --- rewind ------------------------------------------------------------------
@@ -238,8 +292,8 @@ def test_rewind_brings_an_existing_transcript_up_to_date(project):
     result = snapshot_service.restore_project_snapshot('proj', v0['timestamp'], _state(project))
     events = [json.loads(line[6:]) for line in result() if line.startswith('data: ')]
     assert '## v2 — Rewind to v0' in (project / 'TRANSCRIPT.md').read_text(encoding='utf-8')
-    # The refreshed file is part of the rewind version, and the route reports
-    # that version's current snapshot (folding re-cuts it under a new timestamp).
+    # The refreshed file is part of the rewind version, which the fold updates
+    # in place, and the route reports that version.
     latest = snapshot_service._iter_versions(project)[-1]
     assert latest['version'] == 2 and events[0]['version']['timestamp'] == latest['timestamp']
     assert snapshot_service.ensure_baseline_version(project) is None

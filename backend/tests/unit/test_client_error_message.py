@@ -10,7 +10,7 @@ so the client gets the boundary's fixed fallback instead.
 """
 
 import errno
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -95,10 +95,41 @@ def test_log_location_shortens_the_home_directory_on_macos_and_linux(monkeypatch
     assert errors.log_location(Path('/var/log/ncfb.log'), home) == str(Path('/var/log/ncfb.log'))
 
 
-def test_log_location_is_the_full_configured_path_on_windows(monkeypatch):
+def test_log_location_names_the_home_folder_as_userprofile_on_windows(monkeypatch):
+    """The hint is saved in the chat log and TRANSCRIPT.md, which ship with a
+    ZIP export: under the home folder it never carries the user name."""
     monkeypatch.setattr(errors, 'IS_WINDOWS', True)
-    log_file = PureWindowsPath('C:/Users/someone/no-code-frontend-builder-build.log')
-    assert errors.log_location(log_file, PureWindowsPath('C:/Users/someone')) == \
-        r'C:\Users\someone\no-code-frontend-builder-build.log'
-    posix_log = PurePosixPath('/home/someone/no-code-frontend-builder-build.log')
-    assert errors.log_location(posix_log, PurePosixPath('/home/someone')) == str(posix_log)
+    home = PureWindowsPath('C:/Users/someone')
+    assert errors.log_location(home / 'no-code-frontend-builder-build.log', home) == \
+        r'%USERPROFILE%\no-code-frontend-builder-build.log'
+    assert errors.log_location(home / 'logs' / 'ncfb.log', home) == r'%USERPROFILE%\logs\ncfb.log'
+    # Windows paths compare without case.
+    assert errors.log_location(PureWindowsPath('c:/users/SOMEONE/ncfb.log'), home) == r'%USERPROFILE%\ncfb.log'
+    # A log configured outside the home folder is shown as configured.
+    assert errors.log_location(PureWindowsPath('D:/logs/ncfb.log'), home) == r'D:\logs\ncfb.log'
+    assert 'someone' not in errors.log_location(home / 'no-code-frontend-builder-build.log', home)
+
+
+@pytest.mark.parametrize(('exc', 'expected'), [
+    (FileNotFoundError(errno.ENOENT, 'No such file or directory', '/Users/someone/.local/bin/kiro-cli'),
+     'kiro-cli was not found.'),
+    (PermissionError(errno.EACCES, 'Permission denied', '/Users/someone/node/bin/npm'),
+     'npm could not be run (permission denied).'),
+    (PermissionError(errno.EPERM, 'Operation not permitted', b'/Users/someone/bin/pnpm'),
+     'pnpm could not be run (permission denied).'),
+    # Windows' CreateProcess sets no filename: the caller's name is used.
+    (FileNotFoundError(errno.ENOENT, 'The system cannot find the file specified'), 'wsl.exe was not found.'),
+], ids=['missing', 'not-executable', 'eperm-bytes', 'no-filename'])
+def test_program_start_failure_names_the_program_without_its_folder(exc, expected):
+    assert errors.program_start_failure(exc, 'wsl.exe') == expected
+    assert 'someone' not in expected
+
+
+@pytest.mark.parametrize('exc', [
+    OSError(errno.ENOSPC, 'No space left on device', '/Users/someone/x'),
+    OSError('no errno'),
+    RuntimeError('/Users/someone/x'),
+    ValueError('embedded null byte'),
+])
+def test_program_start_failure_leaves_other_errors_to_the_caller(exc):
+    assert errors.program_start_failure(exc, 'npm') is None

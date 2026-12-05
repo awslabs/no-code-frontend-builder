@@ -19,7 +19,8 @@ must stay a return value.
 """
 
 import errno
-from pathlib import Path, PurePath
+import os
+from pathlib import Path, PurePath, PureWindowsPath
 
 from config import LOG_FILE
 from platform_utils import IS_WINDOWS
@@ -104,14 +105,19 @@ class UserFacingError(Exception):
 
 
 def log_location(log_file: PurePath = LOG_FILE, home: PurePath | None = None) -> str:
-    """The backend log's configured location, written the way the user guides
-    write it: ``~/<name>`` on macOS and Linux, the full path on Windows."""
-    if not IS_WINDOWS:
-        try:
-            return '~/' + log_file.relative_to(home or Path.home()).as_posix()
-        except ValueError:
-            pass  # configured outside the home directory: show it as it is
-    return str(log_file)
+    """The backend log's configured location, with the home folder written the
+    way the user guides write it: ``~/<path>`` on macOS and Linux, and
+    ``%USERPROFILE%\\<path>`` on Windows (as the Windows guide names the
+    projects folder). Messages that name the log are saved in the chat log and
+    TRANSCRIPT.md, so they must not carry the user name. A log configured
+    outside the home folder is shown as configured."""
+    try:
+        relative = log_file.relative_to(home or Path.home())
+    except ValueError:
+        return str(log_file)  # configured outside the home folder
+    if IS_WINDOWS:
+        return '%USERPROFILE%\\' + str(PureWindowsPath(*relative.parts))
+    return '~/' + relative.as_posix()
 
 
 # The fallback that tells the user where the details of a failure went.
@@ -128,6 +134,26 @@ _OS_ERROR_MESSAGES = {
     errno.EPERM: _WRITE_PERMISSION_MESSAGE,
     errno.EROFS: 'The project folder is read-only.',
 }
+
+
+def program_start_failure(exc: BaseException, default_name: str) -> str | None:
+    """Why a program could not be started, for the ``OSError`` raised by
+    starting it (``subprocess.Popen``): "<program> was not found." or
+    "<program> could not be run (permission denied).". None for any other
+    exception, which the caller reports with its own fixed text.
+
+    The program is named by its file name only: the exception's text and its
+    full filename can name local paths. ``default_name`` names it when the
+    exception carries no filename (Windows' CreateProcess sets none).
+    """
+    if not isinstance(exc, OSError) or exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+        return None
+    filename = exc.filename
+    name = Path(os.fsdecode(filename)).name[:80] if isinstance(filename, (str, bytes, os.PathLike)) else ''
+    name = name or default_name
+    if exc.errno == errno.ENOENT:
+        return f'{name} was not found.'
+    return f'{name} could not be run (permission denied).'
 
 
 def client_error_message(exc: BaseException, fallback: str) -> str:

@@ -87,7 +87,10 @@ def _record_in_current_version(project_path: Path) -> None:
     The frontend generates the document right after a build's version is cut,
     so without this the next project open found it missing from the latest
     version and cut an "External changes" version holding only this file:
-    every new project got one. Only DOCUMENTATION.md is folded; a forced
+    every new project got one. The fold updates that version in place, so it
+    keeps its snapshot, timestamp and place in the list even when it is a
+    version the user has already seen (a first edit can be saved before the
+    document is written). Only DOCUMENTATION.md is folded; a forced
     regenerate that also removes a legacy ARCHITECTURE.md still shows up as
     an external change, so no older file ever drops out of a version. Best
     effort: the document is already written, and a failure here leaves
