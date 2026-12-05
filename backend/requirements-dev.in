@@ -10,9 +10,9 @@
 # this lock is resolved for Python 3.12 on macOS and Linux (CI).
 -c requirements.txt
 
-# pytest 9.0.3 fixes PYSEC-2026-1845 (predictable /tmp/pytest-of-<user>
-# directories on shared Unix machines).
-pytest==9.0.3
-ruff==0.13.3
-mypy==1.18.2
+# pytest 9.0.3 and later fix PYSEC-2026-1845 (predictable
+# /tmp/pytest-of-<user> directories on shared Unix machines).
+pytest==9.2.0
+ruff==0.17.6
+mypy==2.4.1
 pip-audit==2.10.1

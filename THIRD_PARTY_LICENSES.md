@@ -11238,7 +11238,7 @@ SOFTWARE.
 
 ### tailwindcss
 
-- tailwindcss; version 4.1.18 -- https://github.com/tailwindlabs/tailwindcss
+- tailwindcss; version 4.3.5 -- https://github.com/tailwindlabs/tailwindcss
 
 License: MIT
 
@@ -11934,9 +11934,9 @@ SOFTWARE.
 
 ### axe-core
 
-- axe-core; version 4.13.0 -- https://github.com/dequelabs/axe-core
+- axe-core; version 4.14.1 -- https://github.com/dequelabs/axe-core
 
-License: MPL-2.0. Used unmodified; source code for this version: https://registry.npmjs.org/axe-core/-/axe-core-4.13.0.tgz
+License: MPL-2.0. Used unmodified; source code for this version: https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz
 
 Copyright (c) 2015 - 2026 Deque Systems, Inc.
 
