@@ -207,16 +207,16 @@ def test_fold_copies_only_the_named_files_when_another_file_changes_during_it(pr
     edit as "External changes"."""
     v0 = snapshot_service.create_version(project, 'Initial build', 'build')
     (project / DOC).write_text('# Docs')
-    real_copy2 = snapshot_service.shutil.copy2
+    real_copy = snapshot_service._copy_durably
 
-    def racing_copy2(src, dst, **kwargs):
+    def racing_copy(src, dst):
         if Path(src).name == DOC:
             _touch(project / 'src' / 'App.tsx', 'a concurrent edit')
-        return real_copy2(src, dst, **kwargs)
+        return real_copy(src, dst)
 
-    monkeypatch.setattr(snapshot_service.shutil, 'copy2', racing_copy2)
+    monkeypatch.setattr(snapshot_service, '_copy_durably', racing_copy)
     folded = snapshot_service.fold_into_latest_version(project, [DOC])
-    monkeypatch.setattr(snapshot_service.shutil, 'copy2', real_copy2)
+    monkeypatch.setattr(snapshot_service, '_copy_durably', real_copy)
 
     assert folded is not None and folded['timestamp'] == v0['timestamp']
     snapshot = project / '.history' / v0['timestamp'] / 'project'
@@ -232,18 +232,17 @@ def test_fold_copies_only_the_named_files_when_another_file_changes_during_it(pr
 def test_fold_declines_a_file_that_changes_while_it_is_copied(project, monkeypatch):
     v0 = snapshot_service.create_version(project, 'Initial build', 'build')
     (project / DOC).write_text('# Docs')
-    real_copy2 = snapshot_service.shutil.copy2
+    real_copy = snapshot_service._copy_durably
 
-    def copy_then_rewrite(src, dst, **kwargs):
-        result = real_copy2(src, dst, **kwargs)
+    def copy_then_rewrite(src, dst):
+        real_copy(src, dst)
         if Path(src).name == DOC:
             _touch(project / DOC, '# Docs, rewritten mid-copy')
-        return result
 
-    monkeypatch.setattr(snapshot_service.shutil, 'copy2', copy_then_rewrite)
+    monkeypatch.setattr(snapshot_service, '_copy_durably', copy_then_rewrite)
     with pytest.raises(OSError):
         snapshot_service.fold_into_latest_version(project, [DOC])
-    monkeypatch.setattr(snapshot_service.shutil, 'copy2', real_copy2)
+    monkeypatch.setattr(snapshot_service, '_copy_durably', real_copy)
 
     [only] = snapshot_service._iter_versions(project)
     assert only == v0

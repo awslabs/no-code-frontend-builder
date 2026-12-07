@@ -78,7 +78,7 @@ def _read_app_version() -> str:
                 return value
         except (OSError, ValueError):
             continue
-    return '4.0.7'
+    return '4.0.8'
 
 
 APP_VERSION = _read_app_version()

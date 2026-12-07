@@ -654,7 +654,7 @@ def run_kiro_stream(prompt: str, cwd: str, app_state=None, resume_id: str | None
                 # A spawn's EACCES is about the program, not the project files,
                 # so it must not reach the write-permission advice of
                 # client_error_message.
-                reason = program_start_failure(exc, Path(cmd[0]).name)
+                reason = program_start_failure(exc, Path(cmd[0]).name, cwd)
                 if reason is None:
                     raise
                 raise KiroCliNotStarted(exc.errno, f'Kiro could not be started: {reason}') from exc

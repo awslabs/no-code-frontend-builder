@@ -233,6 +233,85 @@ def _publish_snapshot(stage_dir: Path, snapshot_dir: Path) -> None:
     _with_sharing_retry(partial(stage_dir.rename, snapshot_dir))
 
 
+def _copy_durably(src: Path, dest: Path) -> None:
+    """``shutil.copy2``, with the data flushed to disk before the copy's
+    mode and times are set: the copy is written through the handle that
+    created it, so a read-only source (whose mode the copy takes) is fine."""
+    with open(src, 'rb') as reader, open(dest, 'xb') as writer:
+        shutil.copyfileobj(reader, writer)
+        writer.flush()
+        os.fsync(writer.fileno())
+    shutil.copystat(src, dest)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make renames in a directory durable before later steps depend on them.
+
+    POSIX only: Windows cannot open a directory for flushing, and NTFS
+    journals its metadata changes in order.
+    """
+    if IS_WINDOWS:
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# Written into a snapshot folder (beside metadata.json, outside the
+# fingerprinted project/ tree) while fold_into_latest_version moves files
+# into that snapshot; see _settle_fold.
+_FOLD_MARKER = '.fold-pending.json'
+
+
+def _settle_fold(project_path: Path, snapshot_dir: Path) -> bool:
+    """Finish recording a fold that a crash interrupted. Returns whether it did.
+
+    While the marker exists, each folded file in the snapshot is its old copy
+    or its new one, complete either way (each new copy is flushed to disk
+    before it is moved in), and every other file must still match the
+    fingerprint the marker recorded. If they do, the snapshot's fingerprint
+    as it now is gets stored and the marker is removed, so the version can
+    be restored again. If they don't, the snapshot is damaged and left as it
+    is: restoring it refuses, and the next open records "External changes".
+    A settle that cannot write is logged and retried on the next call.
+    """
+    marker = snapshot_dir / _FOLD_MARKER
+    _require_safe_path(marker, project_path)
+    if not marker.is_file():
+        return False
+    try:
+        pending = json.loads(marker.read_text(encoding='utf-8'))
+        paths, unchanged = pending['paths'], pending['unchanged']
+        if not (isinstance(paths, list) and all(isinstance(p, str) for p in paths)
+                and isinstance(unchanged, str)):
+            raise ValueError('malformed fold marker')
+        source = snapshot_dir / 'project'
+        meta_file = snapshot_dir / 'metadata.json'
+        _require_safe_path(source, project_path)
+        _require_safe_path(meta_file, project_path)
+        if not source.is_dir() or project_fingerprint(source, strict=True, ignore=frozenset(paths)) != unchanged:
+            logger.warning(f"[VERSION] An interrupted update left {snapshot_dir.name} of "
+                           f"{project_path.name} damaged; it is kept as it is")
+            return False
+        metadata = json.loads(meta_file.read_text(encoding='utf-8'))
+        if not isinstance(metadata, dict):
+            raise ValueError('malformed metadata')
+        fingerprint = project_fingerprint(source, strict=True)
+        if metadata.get('fingerprint') != fingerprint:
+            metadata['fingerprint'] = fingerprint
+            write_text_atomic(meta_file, json.dumps(metadata, indent=2), root=project_path)
+        marker.unlink()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning(f"[VERSION] Could not finish an interrupted update of {snapshot_dir.name} "
+                       f"for {project_path.name}: {exc}")
+        return False
+    logger.info(f"[VERSION] Finished an interrupted update of v{metadata.get('version')} "
+                f"for {project_path.name}")
+    return True
+
+
 def _may_have_published(snapshot_dir: Path) -> bool:
     """After the publishing rename raised: whether the version may exist anyway.
 
@@ -410,6 +489,7 @@ def restore_version(project_path: Path, timestamp: str) -> dict | None:
     snapshot_dir = project_path / '.history' / timestamp
     _require_safe_path(snapshot_dir / 'metadata.json', project_path)
     _require_safe_path(snapshot_dir / 'project', project_path)
+    _settle_fold(project_path, snapshot_dir)
     meta = _read_metadata(snapshot_dir)
     source = snapshot_dir / 'project'
     if meta is None or not source.exists():
@@ -461,6 +541,8 @@ def ensure_baseline_version(project_path: Path) -> dict | None:
     versions = _iter_versions(project_path)
     if not versions:
         return create_version(project_path, 'Imported', kind='external')
+    if _settle_fold(project_path, project_path / '.history' / versions[-1]['timestamp']):
+        versions = _iter_versions(project_path)
     latest = versions[-1]
     source = project_path / '.history' / latest['timestamp'] / 'project'
     _require_safe_path(source, project_path)
@@ -490,14 +572,17 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
     is folded and the next open records "External changes" as before.
 
     Each file is copied with its mtime (``shutil.copy2``), so the snapshot's
-    fingerprint matches the live project's. The copy is staged in a
+    fingerprint matches the live project's. The copies are staged in a
     ``.stage-`` dir under ``.history`` (swept by ``_cleanup_history`` if this
-    crashes) and moved into the snapshot with ``os.replace``; a copy it
-    replaces is kept there until the new fingerprint is written, and put back
-    if that write fails. A crash between the two leaves the stored
-    fingerprint stale: restoring that one version then refuses ("Snapshot is
-    incomplete or has changed"), and the next open records "External
-    changes" holding the same content. Nothing is lost either way.
+    crashes) and flushed to disk. Then a marker (``_FOLD_MARKER``) recording
+    the folded paths and the fingerprint of everything else is written into
+    the snapshot folder, the copies are moved in with ``os.replace``, the new
+    fingerprint is stored, and the marker is removed. A copy that a move
+    replaces is kept in the stage dir and put back if a later step fails. A
+    crash between the marker and its removal leaves each folded file old or
+    new; ``_settle_fold`` then stores the snapshot's fingerprint on the next
+    restore of the version, project open or fold, so the version can still
+    be restored.
 
     Returns the version's metadata (same timestamp) or None if nothing was
     folded. Raises OSError when the files could not be recorded; the
@@ -507,9 +592,15 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
     versions = _iter_versions(project_path)
     if not versions:
         return None
-    latest = versions[-1]
     history = project_path / '.history'
+    if _settle_fold(project_path, history / versions[-1]['timestamp']):
+        versions = _iter_versions(project_path)
+    latest = versions[-1]
     snapshot_dir = history / latest['timestamp']
+    marker = snapshot_dir / _FOLD_MARKER
+    _require_safe_path(marker, project_path)
+    if marker.exists():
+        return None  # an interrupted fold that could not be settled: leave the snapshot to it
     source = snapshot_dir / 'project'
     _require_safe_path(source, project_path)
     stored = latest.get('fingerprint')
@@ -534,7 +625,10 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
     work = Path(tempfile.mkdtemp(prefix='.stage-fold-', dir=history))
     _require_safe_path(work, project_path)
     placed: list[tuple[Path, Path | None]] = []  # (snapshot file, its previous copy or None)
+    marked = False
     try:
+        # Stage every copy, and flush it to disk, before the snapshot changes.
+        moves: list[tuple[str, Path, Path | None, Path | None]] = []  # (rel, target, new copy, old copy)
         for n, rel in enumerate(sorted(ignore)):
             live, target = project_path / rel, source / rel
             _require_safe_path(live, project_path)
@@ -543,7 +637,7 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
             if live.is_file():
                 new_copy = work / f'new-{n}'
                 before = live.stat()
-                shutil.copy2(live, new_copy)
+                _copy_durably(live, new_copy)
                 after, copied = live.stat(), new_copy.stat()
                 if not ((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
                         == (copied.st_size, copied.st_mtime_ns)):
@@ -554,6 +648,17 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
             if target.exists():
                 previous = work / f'old-{n}'
                 shutil.copy2(target, previous)
+            moves.append((rel, target, new_copy, previous))
+        if not moves:
+            return None
+        _fsync_dir(work)
+
+        write_text_atomic(marker, json.dumps({'paths': sorted(ignore), 'unchanged': unchanged}),
+                          root=project_path)
+        marked = True
+        _fsync_dir(snapshot_dir)
+
+        for _rel, target, new_copy, previous in moves:
             if new_copy is not None:
                 ensure_unlinked_dir(target.parent, source)
                 _require_safe_path(target, project_path)
@@ -561,12 +666,24 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
             else:
                 target.unlink()  # removed from the live project since the version was cut
             placed.append((target, previous))
+        # The moves are durable before the fingerprint that describes them:
+        # flush each folder an entry changed in, and every new folder's parent.
+        changed_dirs: set[Path] = set()
+        for target, _previous in placed:
+            folder = target.parent
+            while folder != source and folder.is_relative_to(source):
+                changed_dirs.add(folder)
+                folder = folder.parent
+        changed_dirs.add(source)
+        for folder in sorted(changed_dirs, key=lambda d: len(d.parts), reverse=True):
+            _fsync_dir(folder)
 
         if project_fingerprint(source, strict=True, ignore=ignore) != unchanged:
             raise OSError(errno.EBUSY, 'Snapshot changed while recording files in it', str(source))
         metadata['fingerprint'] = project_fingerprint(source, strict=True)
         write_text_atomic(meta_file, json.dumps(metadata, indent=2), root=project_path)
     except BaseException:
+        restored = True
         for target, previous in reversed(placed):
             try:
                 if previous is not None:
@@ -574,11 +691,28 @@ def fold_into_latest_version(project_path: Path, rel_paths) -> dict | None:
                 else:
                     target.unlink(missing_ok=True)
             except OSError as exc:
+                restored = False
                 logger.warning(f'[VERSION] Could not put back {target.name} in v{latest["version"]} '
+                               f'of {project_path.name}: {exc}')
+        if marked and restored:
+            # The snapshot is as it was and matches its stored fingerprint
+            # again. Otherwise the marker stays, for _settle_fold.
+            try:
+                marker.unlink()
+            except OSError as exc:
+                logger.warning(f'[VERSION] Could not remove the update marker of v{latest["version"]} '
                                f'of {project_path.name}: {exc}')
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    # Recorded. A marker left behind now names a snapshot that matches its
+    # stored fingerprint, and _settle_fold only removes it.
+    try:
+        _fsync_dir(snapshot_dir)
+        marker.unlink()
+    except OSError as exc:
+        logger.warning(f'[VERSION] Could not remove the update marker of v{latest["version"]} '
+                       f'of {project_path.name}: {exc}')
     logger.info(f"[VERSION] v{latest['version']} updated for {project_path.name} "
                 f"to include {', '.join(sorted(ignore))}")
     return {**metadata, 'timestamp': snapshot_dir.name}

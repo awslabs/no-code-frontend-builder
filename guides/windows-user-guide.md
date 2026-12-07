@@ -284,7 +284,7 @@ the application.
 ## Logs
 
 ```text
-C:\Users\<username>\no-code-frontend-builder-build.log
+%USERPROFILE%\no-code-frontend-builder-build.log
 ```
 
 ## Security Notice

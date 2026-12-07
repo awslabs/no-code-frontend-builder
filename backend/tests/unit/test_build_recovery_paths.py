@@ -168,9 +168,9 @@ def env(tmp_path, monkeypatch):
 
     real_remove_cache = process_manager._remove_vite_cache
 
-    def remove_cache(project_path, log_tag):
+    def remove_cache(project_path, log_tag, root=None):
         ops.append(('cache', project_path))
-        real_remove_cache(project_path, log_tag)
+        real_remove_cache(project_path, log_tag, root)
         fire('during_cache')
 
     def accepts(port):

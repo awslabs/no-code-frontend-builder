@@ -193,6 +193,19 @@ CONFIG_ALLOWED_OPTION_TOKENS = frozenset({
 CONFIG_FORBIDDEN_SUBCOMMANDS = frozenset({'exec', 'x', 'dlx', 'create', 'init', 'explore'})
 CONFIG_MAX_COMMAND_LEN = 256
 CONFIG_MAX_INSTALL_COMMANDS = 8
+# How each dev server this app knows takes the preview port: the forms it
+# honours, and the one used for anything else. The app assigns the port and
+# waits on it, so the analysis must not leave it out or choose a form the
+# server ignores: a Vite config whose port_arg is null starts on Vite's
+# default while the app waits on the assigned port, and the preview times
+# out. A Vite 'env:PORT' is honoured because a vite.config or a custom server
+# can read PORT; the launch then passes --port as well (_config_dev_launch).
+# Types not listed keep their validated value.
+CONFIG_PORT_ARGS = {
+    'vite': (frozenset({'cli:--port', 'env:PORT'}), 'cli:--port'),
+    'nextjs': (frozenset({'cli:-p', 'cli:--port', 'env:PORT'}), 'cli:-p'),
+    'cra': (frozenset({'env:PORT'}), 'env:PORT'),
+}
 
 
 class ProjectConfigError(ValueError):
@@ -285,6 +298,13 @@ def validate_project_config(config) -> dict:
                 "config.port_arg must be null, 'env:<NAME>' or 'cli:<flag>'")
         if port_arg.startswith('env:') and port_arg[4:] in CONFIG_FORBIDDEN_ENV_NAMES:
             raise ProjectConfigError(f'config.port_arg may not target {port_arg[4:]}')
+    # Validated first, so a hostile value is still refused; then corrected for
+    # the known types. A config stored before this rule is corrected when
+    # start_with_config validates it again.
+    if type_ in CONFIG_PORT_ARGS:
+        honoured, default = CONFIG_PORT_ARGS[type_]
+        if port_arg not in honoured:
+            port_arg = default
     clean['port_arg'] = port_arg
 
     installs = config.get('install_commands', [])

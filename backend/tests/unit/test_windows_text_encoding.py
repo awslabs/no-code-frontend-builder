@@ -42,6 +42,8 @@ def _encoding_missing(call: ast.Call) -> str | None:
         # Mode is the 2nd positional for open()/os.fdopen(), the 1st for Path.open().
         receiver = func.value if isinstance(func, ast.Attribute) else None
         module_call = isinstance(receiver, ast.Name) and receiver.id in ('os', 'io', 'builtins')
+        if name == 'open' and isinstance(receiver, ast.Name) and receiver.id == 'os':
+            return None  # os.open() returns a raw file descriptor: no text, no encoding
         positional_mode_index = 0 if receiver is not None and name == 'open' and not module_call else 1
         mode = None
         if len(call.args) > positional_mode_index:
@@ -92,6 +94,8 @@ def test_the_guard_recognises_each_form():
     assert check("subprocess.run(c, text=True)")
     assert check("p.read_text(encoding='utf-8')") is None
     assert check("open(f, 'rb')") is None and check("p.open('rb')") is None
+    assert check("os.open(path, os.O_RDONLY)") is None
+    assert check("os.fdopen(fd, 'w')") and check("io.open(f)")
     assert check("subprocess.run(c, capture_output=True)") is None
 
 

@@ -4,6 +4,7 @@
 """Disposable source inputs for the pre-consent import analysis."""
 
 import os
+import re
 import stat
 import tempfile
 from contextlib import contextmanager
@@ -24,6 +25,23 @@ _SOURCE_SUFFIXES = {
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_TOTAL_BYTES = 16 * _MAX_FILE_BYTES
 _MAX_FILES = 2048
+# Files that are not staged but whose names are listed for the analysis, so
+# Kiro doesn't report an import of one (data/desks.json, an image) as
+# missing. Names only: their contents never leave the folder. Only ordinary
+# data and asset suffixes are listed, never a name that looks like a key or
+# credential, and only names made of ordinary characters (no quotes, line
+# breaks or markup). A name can still be a sentence, so the prompt presents
+# the list as file names, and the analysis it informs is read-only and its
+# run config passes the launch allowlists (validation.py) like any other.
+_LISTED_SUFFIXES = frozenset({
+    '.json', '.csv', '.tsv', '.txt', '.md', '.yaml', '.yml', '.xml',
+    '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.bmp',
+    '.woff', '.woff2', '.ttf', '.otf', '.mp3', '.mp4', '.webm', '.wav', '.pdf',
+})
+_UNLISTED_WORDS = ('credential', 'secret', 'token', 'password', 'passwd', 'private', 'key')
+_LISTED_COMPONENT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 ._@+-]{0,119}$')
+_MAX_LISTED = 200
+_UNSTAGED_LIST = 'unstaged-files.txt'
 
 
 def _analysis_input(path: Path) -> bool:
@@ -32,6 +50,23 @@ def _analysis_input(path: Path) -> bool:
         name in _MANIFESTS or path.suffix.lower() in _SOURCE_SUFFIXES
         or (name.startswith('tsconfig') and name.endswith('.json'))
     )
+
+
+def _listable(relative: Path) -> bool:
+    name = relative.name.casefold()
+    return (relative.suffix.lower() in _LISTED_SUFFIXES
+            and not any(word in name for word in _UNLISTED_WORDS)
+            and all(_LISTED_COMPONENT.match(part) for part in relative.parts))
+
+
+def unstaged_files(workspace: Path) -> list[str]:
+    """Relative names of the data and asset files ``analysis_workspace``
+    found but did not stage, for the analysis prompt."""
+    listing = workspace.parent.parent / _UNSTAGED_LIST
+    try:
+        return [line for line in listing.read_text(encoding='utf-8').splitlines() if line]
+    except FileNotFoundError:
+        return []
 
 
 def _source_tree(source: Path):
@@ -71,10 +106,13 @@ def analysis_workspace(source: Path):
     if temp_root.is_relative_to(source):
         raise ValueError('Cannot analyze a project that contains the temporary directory.')
     with tempfile.TemporaryDirectory(prefix='ncfb-analysis-', dir=temp_root) as scratch:
-        workspace = Path(scratch) / source.name
-        workspace.mkdir()
+        # The copy sits one folder down, so no project name (not even
+        # "unstaged-files.txt") can collide with the listing beside it.
+        workspace = Path(scratch) / 'copy' / source.name
+        workspace.mkdir(parents=True)
         remaining = _MAX_TOTAL_BYTES
         count = 0
+        unstaged: list[str] = []
         for dirpath, dirs, files, directory_fd in _source_tree(source):
             directory = Path(dirpath)
             dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not should_exclude(Path(d))
@@ -83,6 +121,9 @@ def analysis_workspace(source: Path):
             for name in sorted(files, key=lambda n: (n.lower() not in _MANIFESTS, n)):
                 src = directory / name
                 if not _analysis_input(src):
+                    relative = src.relative_to(source)
+                    if len(unstaged) < _MAX_LISTED and _listable(relative):
+                        unstaged.append(relative.as_posix())
                     continue
                 try:
                     data = _read_input(src, source, directory_fd, min(remaining, _MAX_FILE_BYTES))
@@ -99,4 +140,7 @@ def analysis_workspace(source: Path):
                     break
             if remaining == 0 or count == _MAX_FILES:
                 break
+        # Outside the copy: the listing is not project content.
+        (Path(scratch) / _UNSTAGED_LIST).write_text(''.join(f'{name}\n' for name in unstaged),
+                                                     encoding='utf-8')
         yield workspace
