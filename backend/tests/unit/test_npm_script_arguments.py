@@ -129,7 +129,8 @@ def _start(root: Path, **config):
     ('npm run-script dev', ['dev'], 'cli:-p', ['-p', '{port}', '-H', '127.0.0.1']),
     ('npm run dev -- --turbo', ['dev'], 'cli:-p', ['--turbo', '-p', '{port}', '-H', '127.0.0.1']),
     ('npm start', ['start'], 'env:PORT', ['-H', '127.0.0.1']),
-    ('npm run dev', ['dev'], None, ['-H', '127.0.0.1']),
+    # No port_arg: corrected to -p, so the server listens where the app waits.
+    ('npm run dev', ['dev'], None, ['-p', '{port}', '-H', '127.0.0.1']),
 ], ids=['start-only', 'run-dev', 'run-script', 'stored-separator', 'env-port', 'no-port'])
 def test_a_nextjs_script_receives_the_port_and_loopback_host(tmp_path, npm, spawned, dev_command,
                                                              scripts, port_arg, received):

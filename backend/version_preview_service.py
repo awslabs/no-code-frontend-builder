@@ -170,7 +170,7 @@ def _launch(snapshot_project: Path, npm_path: str) -> tuple[subprocess.Popen, in
         except OSError as exc:
             # A spawn's EACCES is about npm, not the project files: name the
             # program rather than give client_error_message's write advice.
-            reason = program_start_failure(exc, Path(npm_path).name)
+            reason = program_start_failure(exc, Path(npm_path).name, str(snapshot_project))
             if reason is None:
                 raise
             raise PreviewDidNotStart(f'The preview server could not be started: {reason}') from exc

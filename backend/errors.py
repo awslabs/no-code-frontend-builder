@@ -136,7 +136,8 @@ _OS_ERROR_MESSAGES = {
 }
 
 
-def program_start_failure(exc: BaseException, default_name: str) -> str | None:
+def program_start_failure(exc: BaseException, default_name: str,
+                          cwd: str | os.PathLike[str] | None = None) -> str | None:
     """Why a program could not be started, for the ``OSError`` raised by
     starting it (``subprocess.Popen``): "<program> was not found." or
     "<program> could not be run (permission denied).". None for any other
@@ -145,12 +146,27 @@ def program_start_failure(exc: BaseException, default_name: str) -> str | None:
     The program is named by its file name only: the exception's text and its
     full filename can name local paths. ``default_name`` names it when the
     exception carries no filename (Windows' CreateProcess sets none).
+
+    ``cwd`` is the working folder the caller passed. On POSIX a missing or
+    unopenable one fails the start with ENOENT, EACCES or EPERM and the
+    folder as the filename, which would otherwise be reported as a program
+    named after the folder. WSL (Kiro on
+    Windows runs through it) is named as WSL rather than as wsl.exe.
     """
     if not isinstance(exc, OSError) or exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
         return None
     filename = exc.filename
-    name = Path(os.fsdecode(filename)).name[:80] if isinstance(filename, (str, bytes, os.PathLike)) else ''
+    is_path = isinstance(filename, (str, bytes, os.PathLike))
+    if cwd is not None and is_path and os.fsdecode(filename) == os.fsdecode(cwd):
+        if exc.errno == errno.ENOENT:
+            return 'the project folder was not found.'
+        return 'the project folder could not be opened (permission denied).'
+    name = Path(os.fsdecode(filename)).name[:80] if is_path else ''
     name = name or default_name
+    if name.casefold() in ('wsl.exe', 'wsl'):
+        if exc.errno == errno.ENOENT:
+            return 'WSL was not found. Install WSL, then try again.'
+        return 'WSL could not be run (permission denied).'
     if exc.errno == errno.ENOENT:
         return f'{name} was not found.'
     return f'{name} could not be run (permission denied).'

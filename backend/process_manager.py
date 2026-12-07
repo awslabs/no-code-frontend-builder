@@ -3,6 +3,8 @@
 
 """Process lifecycle management: start/stop dev servers, kill process trees."""
 
+import collections
+import contextlib
 import errno
 import os
 import re
@@ -14,6 +16,7 @@ import shutil
 import subprocess
 import logging
 import json
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -62,7 +65,7 @@ class PreviewStartError(InternalError):
         return {'error': self.message, 'type': self.kind, 'hint': self.hint}, self.status
 
 
-def _launch_failure(exc: BaseException | None = None) -> PreviewStartError:
+def _launch_failure(exc: BaseException | None = None, cwd: str | None = None) -> PreviewStartError:
     """The typed error for a dev server that could not even be launched.
 
     Pass the exception only when it came from starting the program
@@ -74,7 +77,7 @@ def _launch_failure(exc: BaseException | None = None) -> PreviewStartError:
     text. The exception's own text, which can name local paths, is never
     used; the caller logs it.
     """
-    reason = program_start_failure(exc, 'the start command') if exc is not None else None
+    reason = program_start_failure(exc, 'the start command', cwd) if exc is not None else None
     if reason is not None:
         message = f'The preview server could not be started: {reason}'
     else:
@@ -185,6 +188,99 @@ def _tcp_listeners(lsof: str, port: int, timeout: float) -> list[tuple[int, str 
             address = value.rsplit(':', 1)[0].strip('[]')
             listeners.append((group, family or _address_family(address), address))
     return listeners
+
+
+def _group_listen_ports(process) -> list[int] | None:
+    """The TCP ports the process group led by ``process`` listens on, or
+    None when that can't be seen (no lsof, or lsof failed).
+
+    Diagnostic only: when a preview never answers on the assigned port, the
+    port it did open says why (a dev server that ignored the port it was
+    given starts on its own default).
+    """
+    lsof = _lsof_executable()
+    pid = getattr(process, 'pid', None)
+    if lsof is None or not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        result = subprocess.run(
+            [lsof, '-nP', '-w', '-a', '-g', str(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=_LSOF_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode not in (0, 1):
+        return None
+    ports = set()
+    for line in result.stdout.splitlines():
+        if line.startswith('n'):
+            port = line.rsplit(':', 1)[-1]
+            if port.isdigit():
+                ports.add(int(port))
+    return sorted(ports)
+
+
+def _log_not_ready(project_id, process, port: int, failure: 'PreviewStartError') -> None:
+    """Log where a preview that never answered on ``port`` is listening instead."""
+    if failure.kind != 'PreviewNotReady':
+        return
+    ports = _group_listen_ports(process)
+    if ports is None:
+        return
+    if ports:
+        logger.error(f"[START] {project_id}: the preview server listens on {', '.join(map(str, ports))}, "
+                     f"not on the assigned port {port}")
+    else:
+        logger.error(f"[START] {project_id}: the preview server listens on no TCP port")
+
+
+_OUTPUT_TAIL_LINES = 40
+_OUTPUT_CHUNK_BYTES = 4096
+_OUTPUT_LINE_CHARS = 400
+_OUTPUT_DRAIN_WAIT_S = 1.0
+
+
+class _OutputTail:
+    """The last lines a dev server wrote, kept for the app log if it fails to start.
+
+    A daemon thread drains the pipe for as long as the server runs, so the
+    pipe never fills and stalls the server, and memory stays bounded: reads
+    are at most ``_OUTPUT_CHUNK_BYTES`` (a long line without a newline is
+    kept in pieces), only the last ``_OUTPUT_TAIL_LINES`` are kept, and each
+    is cut to ``_OUTPUT_LINE_CHARS`` characters. Nothing here reaches the client.
+    """
+
+    def __init__(self, stream):
+        self._lines: collections.deque[str] = collections.deque(maxlen=_OUTPUT_TAIL_LINES)
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._drain, args=(stream,), daemon=True,
+                                        name='dev-server-output')
+        self._thread.start()
+
+    def _drain(self, stream) -> None:
+        try:
+            for chunk in iter(lambda: stream.readline(_OUTPUT_CHUNK_BYTES), b''):
+                line = chunk.decode('utf-8', 'replace').rstrip()[:_OUTPUT_LINE_CHARS]
+                with self._lock:
+                    self._lines.append(line)
+        except (OSError, ValueError):
+            pass  # the pipe was closed under the reader
+        finally:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+    def lines(self) -> list[str]:
+        """The kept lines, after giving a just-stopped server's last writes time to arrive."""
+        self._thread.join(_OUTPUT_DRAIN_WAIT_S)
+        with self._lock:
+            return list(self._lines)
+
+
+def _log_output_tail(project_id, tail: '_OutputTail | None') -> None:
+    lines = [line for line in tail.lines() if line.strip()] if tail is not None else []
+    if lines:
+        logger.error(f"[START] {project_id}: the preview server's last output:\n" + '\n'.join(lines))
+    else:
+        logger.error(f"[START] {project_id}: the preview server wrote no output")
 
 
 def _serves_address(family: str | None, local: str, address: str) -> bool:
@@ -361,19 +457,21 @@ def _wait_for_preview(process, port: int, timeout: float,
         time.sleep(0.25)
 
 
-def _remove_vite_cache(project_path: Path, log_tag: str) -> None:
+def _remove_vite_cache(dev_cwd: Path, log_tag: str, root: Path | None = None) -> None:
     """Delete Vite's dependency cache, but only a plain directory inside the project.
 
     ``node_modules`` (or ``.vite``) can be a link: an imported workspace, a
     pnpm layout, or one planted by the agent. Following it would delete a
     cache outside the project, so anything linked or resolving outside is
-    skipped. A stale cache only slows the next start; it never fails the edit.
+    skipped. ``root`` is the project root when the dev server runs in a
+    subfolder (``dev_cwd``): a linked subfolder is skipped too. A stale
+    cache only slows the next start; it never fails the edit.
     """
-    vite_cache = project_path / 'node_modules' / '.vite'
+    vite_cache = dev_cwd / 'node_modules' / '.vite'
     try:
         if not os.path.lexists(vite_cache):
             return
-        if not validate_unlinked_project_path(vite_cache, project_path) or not vite_cache.is_dir():
+        if not validate_unlinked_project_path(vite_cache, root or dev_cwd) or not vite_cache.is_dir():
             logger.warning(f"[{log_tag}] Skipping Vite cache cleanup: {vite_cache} is linked or not inside the project")
             return
         shutil.rmtree(vite_cache, ignore_errors=True)
@@ -441,35 +539,68 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
     new_process = None
     old_stopped = False
     try:
-        npm_path = find_npm_executable()
-        if not npm_path:
-            yield sse_event({'status': 'warning', 'message': 'npm not found, skipping server restart'})
-            return
+        # An imported project restarts with its own run config (command,
+        # folder, installs, port form), validated again as at the first
+        # start; a project this app created restarts as a Vite project.
+        imported = validate_project_config(project['config']) if project.get('config') else None
+        npm_path = ''
+        if imported is None:
+            npm_path = find_npm_executable() or ''
+            if not npm_path:
+                yield sse_event({'status': 'warning', 'message': 'npm not found, skipping server restart'})
+                return
 
         kill_process_tree(dev_process)
         old_stopped = True
         time.sleep(2)
 
+        dev_cwd = (_contained_cwd(project_path, imported.get('dev_cwd', '.'), 'dev_cwd')
+                   if imported is not None else project_path)
         _require_owner(owns_project, log_tag, 'the Vite cache removal')
-        _remove_vite_cache(project_path, log_tag)
+        _remove_vite_cache(dev_cwd, log_tag, project_path)
 
         # An install failure is not final: the dependencies from the previous
         # install may still serve. Say so, then let the launch below decide.
         _require_owner(owns_project, log_tag, 'the install')
-        install_failure = _run_install([npm_path, 'install'], project_path, log_tag, INSTALL_TIMEOUT_S)
-        if install_failure:
-            yield sse_event({'status': 'warning',
-                             'message': f'{install_failure.message} Starting the preview with the dependencies already installed.'})
+        installs: list[tuple[list[str], Path]]
+        if imported is None:
+            installs = [([npm_path, 'install'], project_path)]
+        else:
+            installs = []
+            for i, item in enumerate(imported.get('install_commands', [])):
+                install_parts = item['cmd'].split()
+                install_cwd = _contained_cwd(project_path, item['cwd'], f'install_commands[{i}].cwd')
+                if (_subcommand(install_parts) in _CLEAN_INSTALL_SUBCOMMANDS
+                        and (install_cwd / 'node_modules').exists()):
+                    # A clean install (npm ci) deletes node_modules before it
+                    # installs: run after every edit it would take away the
+                    # dependencies that still serve if it then fails.
+                    continue
+                installs.append((_resolve_launcher(install_parts), install_cwd))
+        for install_argv, install_cwd in installs:
+            install_failure = _run_install(install_argv, install_cwd, log_tag, INSTALL_TIMEOUT_S)
+            if install_failure:
+                yield sse_event({'status': 'warning',
+                                 'message': f'{install_failure.message} Starting the preview with the dependencies already installed.'})
+                break
 
         # The old server is gone, so a listener on its port now is someone
         # else's; --strictPort makes Vite exit if one appears during startup.
         failure = _port_taken(port)
         if failure is None:
             _require_owner(owns_project, log_tag, 'the dev server launch')
+            launch_env: dict[str, str] | None = None
+            if imported is None:
+                launch_argv = [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort',
+                               '--host', '127.0.0.1']
+                launch_cwd = project_path
+            else:
+                launch_argv, launch_cwd, launch_env = _config_dev_launch(imported, project_path, port)
             try:
                 new_process = subprocess.Popen(
-                    [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
-                    cwd=str(project_path),
+                    launch_argv,
+                    cwd=str(launch_cwd),
+                    env=launch_env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     # Own process group/session so kill_process_tree can reach the whole
@@ -480,7 +611,7 @@ def restart_dev_server_after_change(project: dict, project_path: Path, log_tag: 
             except OSError as exc:
                 # Only this step's errno is about the program; see _launch_failure.
                 logger.error(f"[{log_tag}] Could not launch the dev server: {exc}", exc_info=True)
-                raise _launch_failure(exc) from exc
+                raise _launch_failure(exc, str(launch_cwd)) from exc
             if on_spawn is not None:
                 on_spawn(new_process)
             local_server.report_group_started(new_process)
@@ -916,7 +1047,30 @@ def _spawn_dev_server(argv: list[str], **kwargs):
         return subprocess.Popen(argv, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         logger.error(f"[START] Could not launch {Path(argv[0]).name}: {exc}")
-        raise _launch_failure(exc) from exc
+        raise _launch_failure(exc, kwargs.get('cwd')) from exc
+
+
+# npm's clean install and its aliases (bun ci too): each deletes
+# node_modules before installing.
+_CLEAN_INSTALL_SUBCOMMANDS = frozenset({
+    'ci', 'clean-install', 'ic', 'install-clean', 'isntall-clean',
+    'cit', 'clean-install-test', 'install-ci-test', 'sit',
+})
+
+
+def _subcommand(cmd_parts: list[str]) -> str | None:
+    """The launcher's subcommand in a validated command: the first token
+    after the launcher that is not an allowlisted option or that option's
+    ``true``/``false`` value (see ``_is_npm_script``). None for a bare
+    launcher (``yarn``)."""
+    previous = None
+    for token in cmd_parts[1:]:
+        if token.startswith('-') or (previous in CONFIG_ALLOWED_OPTION_TOKENS
+                                     and token in ('true', 'false')):
+            previous = token
+            continue
+        return token
+    return None
 
 
 def _is_npm_script(cmd_parts: list[str]) -> bool:
@@ -937,6 +1091,68 @@ def _is_npm_script(cmd_parts: list[str]) -> bool:
             continue
         return token in ('start', 'run', 'run-script')
     return False
+
+
+def _config_dev_launch(config: dict, project_path: Path, port: int) -> tuple[list[str], Path, dict[str, str]]:
+    """argv, working folder and environment that start a validated imported
+    project's dev server on ``port``.
+
+    Shared by the first start and the restart after an edit, so an imported
+    project is relaunched with its own command, folder and port form rather
+    than as the app's own Vite projects are.
+    """
+    dev_command = config.get('dev_command', 'npm run dev')
+    dev_cwd = _contained_cwd(project_path, config.get('dev_cwd', '.'), 'dev_cwd')
+    port_arg = config.get('port_arg')
+
+    cmd_parts = dev_command.split()
+    env = os.environ.copy()
+    script_args: list[str] = []  # for the project's script (vite, next, ...)
+
+    if port_arg:
+        if port_arg.startswith('env:'):
+            # Port via environment variable (name constrained by the validator
+            # to [A-Z][A-Z0-9_]*, so this cannot clobber PATH/LD_PRELOAD-style
+            # lowercase/mixed names or inject arbitrary env).
+            env_var = port_arg.split(':', 1)[1]
+            env[env_var] = str(port)
+            if config.get('type') == 'vite':
+                # The vite CLI ignores PORT; a vite.config or a custom server
+                # may read it. Pass both, so either form gets the port (a
+                # vite --port given on the command line wins over the config).
+                port_arg = 'cli:--port'
+        if port_arg.startswith('cli:'):
+            # Port via CLI argument
+            arg = port_arg.split(':', 1)[1]
+            script_args.extend([arg, str(port)])
+
+            # Bind the preview to loopback; a bare --host would expose it on
+            # every interface. --strictPort: on a taken port Vite exits rather
+            # than moving to the next one while another program answers on
+            # the port this function advertises.
+            if config.get('type') == 'vite':
+                script_args.extend(['--strictPort', '--host', '127.0.0.1'])
+
+    if config.get('type') == 'nextjs':
+        # Without -H, next dev listens like Node's listen(port): one
+        # dual-stack socket on '::', on every interface. lsof shows it as an
+        # IPv6 wildcard, which proves ::1 only (_serves_address), so its
+        # 127.0.0.1 answer could never be shown to be the preview's.
+        script_args.extend(['-H', '127.0.0.1'])
+    elif config.get('type') == 'cra':
+        # react-scripts start listens on HOST, and on every interface
+        # (0.0.0.0) without it; it takes no host flag.
+        env['HOST'] = '127.0.0.1'
+
+    if script_args:
+        # npm reads options such as -p and -H as its own (npm start -H
+        # prints npm's usage); only arguments after one '--' reach the
+        # script, and a second '--' would reach it as an argument.
+        if _is_npm_script(cmd_parts) and '--' not in cmd_parts:
+            cmd_parts.append('--')
+        cmd_parts.extend(script_args)
+
+    return _resolve_launcher(cmd_parts), dev_cwd, env
 
 
 def start_with_config(project_id, project_path, config, project, app_state):
@@ -967,67 +1183,35 @@ def start_with_config(project_id, project_path, config, project, app_state):
             if failure:
                 raise failure
 
-    # Build the dev command with port
-    dev_command = config.get('dev_command', 'npm run dev')
-    dev_cwd = _contained_cwd(project_path, config.get('dev_cwd', '.'), 'dev_cwd')
-    port_arg = config.get('port_arg')
-
-    cmd_parts = dev_command.split()
-    env = os.environ.copy()
-    script_args: list[str] = []  # for the project's script (vite, next, ...)
-
-    if port_arg:
-        if port_arg.startswith('env:'):
-            # Port via environment variable (name constrained by the validator
-            # to [A-Z][A-Z0-9_]*, so this cannot clobber PATH/LD_PRELOAD-style
-            # lowercase/mixed names or inject arbitrary env).
-            env_var = port_arg.split(':', 1)[1]
-            env[env_var] = str(port)
-        elif port_arg.startswith('cli:'):
-            # Port via CLI argument
-            arg = port_arg.split(':', 1)[1]
-            script_args.extend([arg, str(port)])
-
-            # Bind the preview to loopback; a bare --host would expose it on
-            # every interface. --strictPort: on a taken port Vite exits rather
-            # than moving to the next one while another program answers on
-            # the port this function advertises.
-            if config.get('type') == 'vite':
-                script_args.extend(['--strictPort', '--host', '127.0.0.1'])
-
-    if config.get('type') == 'nextjs':
-        # Without -H, next dev listens like Node's listen(port): one
-        # dual-stack socket on '::', on every interface. lsof shows it as an
-        # IPv6 wildcard, which proves ::1 only (_serves_address), so its
-        # 127.0.0.1 answer could never be shown to be the preview's.
-        script_args.extend(['-H', '127.0.0.1'])
-
-    if script_args:
-        # npm reads options such as -p and -H as its own (npm start -H
-        # prints npm's usage); only arguments after one '--' reach the
-        # script, and a second '--' would reach it as an argument.
-        if _is_npm_script(cmd_parts) and '--' not in cmd_parts:
-            cmd_parts.append('--')
-        cmd_parts.extend(script_args)
+    argv, dev_cwd, env = _config_dev_launch(config, project_path, port)
+    logger.info(f"[START] {project_id}: type {config.get('type', 'unknown')}, "
+                f"port_arg {config.get('port_arg') or 'none'}, port {port}")
 
     # Start the process
     taken = _port_taken(port)
     if taken:
         raise taken
+    # An imported project's dev server is not one this app wrote, so when it
+    # fails to start, its own output is the best account of why. A thread
+    # drains the pipe (see _OutputTail); the tail goes to the app log only.
     process = _spawn_dev_server(
-        _resolve_launcher(cmd_parts),
+        argv,
         cwd=str(dev_cwd),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         start_new_session=True,
         env=env
     )
+    stream = getattr(process, 'stdout', None)
+    tail = _OutputTail(stream) if stream is not None else None
     local_server.report_group_started(process)
 
     failure = _wait_for_preview(process, port, PREVIEW_READY_TIMEOUT_S)
     if failure:
         logger.error(f"[START] {project_id}: {failure.message}")
+        _log_not_ready(project_id, process, port, failure)
         kill_process_tree(process)
+        _log_output_tail(project_id, tail)
         raise failure
 
     project['port'] = port
@@ -1064,9 +1248,9 @@ def start_frontend_project(project_id, project_path, project, app_state):
     taken = _port_taken(port)
     if taken:
         raise taken
-    # Output is discarded, as for every other dev-server spawn: a pipe that
-    # nobody drains would block on read (holding the project lock) or, once
-    # full, stall the server itself.
+    # Output is discarded: a pipe that nobody drains would block on read
+    # (holding the project lock) or, once full, stall the server itself.
+    # (start_with_config drains its pipe on a thread; see _OutputTail.)
     process = _spawn_dev_server(
         [npm_path, 'run', 'dev', '--', '--port', str(port), '--strictPort', '--host', '127.0.0.1'],
         cwd=str(project_path),

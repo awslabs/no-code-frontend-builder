@@ -144,10 +144,43 @@ def test_rejects_port_arg_that_sets_arbitrary_env_or_args(port_arg):
 
 def test_env_port_arg_with_uppercase_name_is_allowed():
     """``env:PORT`` is the CRA convention; ordinary names pass, and the
-    spawn site only ever assigns the port number to that variable."""
+    spawn site only ever assigns the port number to that variable. (An
+    'unknown' type keeps its validated value; known types are corrected
+    below.)"""
     cfg = _good()
-    cfg['port_arg'] = 'env:PORT'
-    assert validate_project_config(cfg)['port_arg'] == 'env:PORT'
+    cfg.update({'type': 'unknown', 'port_arg': 'env:DEV_PORT'})
+    assert validate_project_config(cfg)['port_arg'] == 'env:DEV_PORT'
+
+
+@pytest.mark.parametrize('type_, given, stored', [
+    ('vite', None, 'cli:--port'),
+    ('vite', 'env:PORT', 'env:PORT'),  # a vite.config or custom server may read PORT
+    ('vite', 'cli:-p', 'cli:--port'),
+    ('vite', 'cli:--port', 'cli:--port'),
+    ('nextjs', None, 'cli:-p'),
+    ('nextjs', 'env:VITE_PORT', 'cli:-p'),
+    ('nextjs', 'cli:--port', 'cli:--port'),
+    ('nextjs', 'env:PORT', 'env:PORT'),
+    ('cra', None, 'env:PORT'),
+    ('cra', 'cli:--port', 'env:PORT'),
+    ('unknown', None, None),
+    ('astro', 'cli:--port', 'cli:--port'),
+])
+def test_known_types_get_a_port_form_their_server_honours(type_, given, stored):
+    """4.0.7: a Vite import whose analysis returned port_arg null started on
+    Vite's default port while the app waited on the one it assigned, and the
+    preview timed out. The analysis no longer decides how a known dev server
+    takes the port."""
+    cfg = _good()
+    cfg.update({'type': type_, 'port_arg': given})
+    assert validate_project_config(cfg)['port_arg'] == stored
+
+
+def test_a_hostile_port_arg_is_refused_before_it_is_corrected():
+    cfg = _good()
+    cfg['port_arg'] = 'env:NODE_OPTIONS'
+    with pytest.raises(ProjectConfigError):
+        validate_project_config(cfg)
 
 
 @pytest.mark.parametrize('bad', [
@@ -292,6 +325,26 @@ def test_start_with_config_refuses_symlinked_cwd_outside_project(tmp_path, spy):
     assert spy.popen_calls == []
 
 
+@pytest.mark.parametrize('port_arg', [None, 'env:PORT', 'cli:-p'])
+def test_start_with_config_gives_vite_the_assigned_port_whatever_the_stored_port_arg(tmp_path, spy, port_arg):
+    """A config stored by 4.0.7 with a port_arg Vite ignores is corrected at
+    the spawn site, so the preview listens where the app waits."""
+    cfg = _good()
+    cfg.update({'port_arg': port_arg, 'install_commands': []})
+
+    result = process_manager.start_with_config('p', tmp_path, cfg, {'id': 'p', 'dev_process': None}, AppState())
+
+    (argv, kw), = spy.popen_calls
+    assert argv[-5:] == ['--port', str(result['port']), '--strictPort', '--host', '127.0.0.1'], argv
+    assert argv.count('--port') == 1 and '-p' not in argv
+    if port_arg == 'env:PORT':
+        # 4.0.7 started a custom server or a vite.config that reads PORT this
+        # way; it still gets the port there too.
+        assert kw['env']['PORT'] == str(result['port'])
+    else:
+        assert 'PORT' not in kw['env'] or kw['env']['PORT'] != str(result['port'])
+
+
 def test_start_with_config_env_port_sets_only_the_port(tmp_path, spy):
     cfg = _good()
     cfg.update({'type': 'cra', 'dev_command': 'npm start', 'port_arg': 'env:PORT', 'install_commands': []})
@@ -300,6 +353,8 @@ def test_start_with_config_env_port_sets_only_the_port(tmp_path, spy):
 
     (_argv, kw), = spy.popen_calls
     assert kw['env']['PORT'].isdigit()
+    # react-scripts listens on every interface unless HOST names one.
+    assert kw['env']['HOST'] == '127.0.0.1'
 
 
 @pytest.mark.parametrize('dev_command, before_port', [

@@ -318,8 +318,8 @@ def test_a_final_restart_that_loses_the_folder_never_checks_or_adopts_a_preview(
     if replaced == 'after_cache':
         real_remove_cache = process_manager._remove_vite_cache
 
-        def remove_cache(project_path, log_tag):
-            real_remove_cache(project_path, log_tag)
+        def remove_cache(project_path, log_tag, root=None):
+            real_remove_cache(project_path, log_tag, root)
             replace()
 
         monkeypatch.setattr(process_manager, '_remove_vite_cache', remove_cache)

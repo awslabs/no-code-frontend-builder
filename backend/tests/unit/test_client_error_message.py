@@ -10,6 +10,8 @@ so the client gets the boundary's fixed fallback instead.
 """
 
 import errno
+import subprocess
+import sys
 from pathlib import Path, PureWindowsPath
 
 import pytest
@@ -117,9 +119,11 @@ def test_log_location_names_the_home_folder_as_userprofile_on_windows(monkeypatc
      'npm could not be run (permission denied).'),
     (PermissionError(errno.EPERM, 'Operation not permitted', b'/Users/someone/bin/pnpm'),
      'pnpm could not be run (permission denied).'),
-    # Windows' CreateProcess sets no filename: the caller's name is used.
-    (FileNotFoundError(errno.ENOENT, 'The system cannot find the file specified'), 'wsl.exe was not found.'),
-], ids=['missing', 'not-executable', 'eperm-bytes', 'no-filename'])
+    # Windows' CreateProcess sets no filename: the caller's name is used,
+    # and WSL (which Kiro runs through on Windows) is named as WSL.
+    (FileNotFoundError(errno.ENOENT, 'The system cannot find the file specified'),
+     'WSL was not found. Install WSL, then try again.'),
+], ids=['missing', 'not-executable', 'eperm-bytes', 'no-filename-wsl'])
 def test_program_start_failure_names_the_program_without_its_folder(exc, expected):
     assert errors.program_start_failure(exc, 'wsl.exe') == expected
     assert 'someone' not in expected
@@ -133,3 +137,59 @@ def test_program_start_failure_names_the_program_without_its_folder(exc, expecte
 ])
 def test_program_start_failure_leaves_other_errors_to_the_caller(exc):
     assert errors.program_start_failure(exc, 'npm') is None
+
+
+def test_a_missing_working_folder_is_not_reported_as_a_program(tmp_path):
+    """4.0.7 reported a start in a missing folder as "<folder name> was not
+    found.", as if the folder were the program."""
+    missing = tmp_path / 'qa-import-407-src'
+    with pytest.raises(OSError) as exc_info:
+        subprocess.Popen([sys.executable, '-c', 'pass'], cwd=str(missing))
+
+    reason = errors.program_start_failure(exc_info.value, 'npm', str(missing))
+
+    if sys.platform != 'win32':  # CreateProcess reports no filename for it
+        assert reason == 'the project folder was not found.'
+    assert reason is None or 'qa-import-407-src' not in reason
+
+
+def test_a_missing_program_is_still_named_when_a_folder_is_given(tmp_path):
+    exc = FileNotFoundError(errno.ENOENT, 'No such file or directory', '/Users/someone/bin/pnpm')
+    assert errors.program_start_failure(exc, 'pnpm', str(tmp_path)) == 'pnpm was not found.'
+
+
+def test_wsl_that_cannot_run_is_named_as_wsl():
+    exc = PermissionError(errno.EACCES, 'Access is denied', 'wsl.exe')
+    assert errors.program_start_failure(exc, 'wsl.exe') == 'WSL could not be run (permission denied).'
+
+
+def test_a_working_folder_that_cannot_be_opened_is_not_reported_as_a_program(tmp_path):
+    """The 4.0.7 manual test's unreadable (mode 000) folder: a start in it
+    failed with EACCES and the folder as the filename, reported as
+    "<folder name> could not be run (permission denied)"."""
+    folder = tmp_path / 'qa-import-407-denied'
+    exc = PermissionError(errno.EACCES, 'Permission denied', str(folder))
+
+    assert errors.program_start_failure(exc, 'kiro-cli', str(folder)) == \
+        'the project folder could not be opened (permission denied).'
+    eperm = PermissionError(errno.EPERM, 'Operation not permitted', str(folder))
+    assert errors.program_start_failure(eperm, 'npm', folder) == \
+        'the project folder could not be opened (permission denied).'
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX permissions')
+def test_popen_in_an_unreadable_folder_names_the_folder(tmp_path):
+    import os
+    if os.geteuid() == 0:
+        pytest.skip('root can enter any folder')
+    folder = tmp_path / 'qa-import-407-denied'
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        with pytest.raises(OSError) as exc_info:
+            subprocess.Popen([sys.executable, '-c', 'pass'], cwd=str(folder))
+    finally:
+        folder.chmod(0o755)
+
+    assert errors.program_start_failure(exc_info.value, 'npm', str(folder)) == \
+        'the project folder could not be opened (permission denied).'

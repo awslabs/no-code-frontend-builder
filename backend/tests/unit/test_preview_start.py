@@ -1214,3 +1214,216 @@ def test_tcp_self_connect_is_not_a_listener(monkeypatch):
 
     monkeypatch.setattr(process_manager.socket, 'create_connection', lambda *a, **k: SelfConnected())
     assert process_manager._port_accepts(50123) is False
+
+
+# ---------------------------------------------------------------------------
+# 4.0.8: a preview that never answers on its port logs the port it opened
+# ---------------------------------------------------------------------------
+
+def test_a_preview_that_listens_elsewhere_is_logged_with_its_port(monkeypatch, caplog):
+    """4.0.7's timeout said only that nothing answered; the port the server
+    did open (Vite's default, for a config without the port flag) says why."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout='p4321\nf12\nn[::1]:5173\n', stderr='')
+
+    class Child:
+        pid = 4321
+
+    monkeypatch.setattr(process_manager, '_lsof_executable', lambda: '/usr/sbin/lsof')
+    monkeypatch.setattr(process_manager.subprocess, 'run', run)
+    failure = process_manager.PreviewStartError('PreviewNotReady', 'not ready', 'Retry the preview.')
+
+    with caplog.at_level('ERROR'):
+        process_manager._log_not_ready('p', Child(), 54321, failure)
+
+    (argv,) = calls
+    assert argv[argv.index('-g') + 1] == '4321'
+    assert 'listens on 5173, not on the assigned port 54321' in caplog.text
+
+
+def test_only_a_not_ready_preview_is_looked_up(monkeypatch):
+    monkeypatch.setattr(process_manager, '_lsof_executable', lambda: '/usr/sbin/lsof')
+    monkeypatch.setattr(process_manager.subprocess, 'run',
+                        lambda *a, **k: pytest.fail('lsof must not run for other failures'))
+
+    class Child:
+        pid = 4321
+
+    failure = process_manager.PreviewStartError('PreviewExited', 'stopped', 'Retry the preview.')
+    process_manager._log_not_ready('p', Child(), 54321, failure)
+
+
+def _writer(code: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+def test_the_output_tail_keeps_only_the_last_lines_each_cut_short():
+    child = _writer("import sys\n"
+                    "for i in range(100): print(f'line {i}')\n"
+                    "print('x' * 1000, flush=True)\n"
+                    "sys.stderr.write('stderr last\\n')")
+    tail = process_manager._OutputTail(child.stdout)
+    child.wait(timeout=10)
+
+    lines = tail.lines()
+
+    assert len(lines) == process_manager._OUTPUT_TAIL_LINES
+    assert lines[-1] == 'stderr last'
+    assert lines[-2] == 'x' * process_manager._OUTPUT_LINE_CHARS
+    assert lines[0] == f'line {102 - process_manager._OUTPUT_TAIL_LINES}'  # 100 + 2 lines written
+
+
+def test_the_output_tail_keeps_a_chatty_server_from_blocking_on_a_full_pipe():
+    """Nobody reads the pipe but the tail's thread: without it, a server that
+    writes more than the pipe holds stops at its next write."""
+    child = _writer("import sys\nfor _ in range(64): sys.stdout.write('y' * 16383 + '\\n')\nsys.stdout.flush()")
+    tail = process_manager._OutputTail(child.stdout)
+
+    assert child.wait(timeout=20) == 0
+    assert tail.lines()[-1] == 'y' * process_manager._OUTPUT_LINE_CHARS
+
+
+def test_a_configured_start_that_fails_logs_the_servers_output_not_the_client(tmp_path, monkeypatch, caplog):
+    """4.0.7 discarded the output of an imported project's dev server, so a
+    start that failed left no account of why in the app log."""
+    spawned = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        spawned.append(kwargs)
+        return real_popen([sys.executable, '-c', "print('Error: Cannot find module vite')\nraise SystemExit(1)"],
+                          **kwargs)
+
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager.shutil, 'which', lambda name: f'/fake/{name}')
+    monkeypatch.setattr(process_manager, '_port_taken', lambda port: None)
+    monkeypatch.setattr(process_manager, 'kill_process_tree', lambda proc: proc.wait(timeout=10))
+    project = {'id': 'p', 'dev_process': None, 'port': None}
+
+    with caplog.at_level('ERROR'), pytest.raises(PreviewStartError) as caught:
+        process_manager.start_with_config('p', tmp_path, _config(install_commands=[]), project, AppState())
+
+    (kwargs,) = spawned
+    assert kwargs['stdout'] is subprocess.PIPE and kwargs['stderr'] is subprocess.STDOUT
+    assert caught.value.kind == 'PreviewExited'
+    assert "the preview server's last output:\nError: Cannot find module vite" in caplog.text
+    assert 'Cannot find module' not in f'{caught.value.message} {caught.value.hint}'
+    assert project['dev_process'] is None
+
+
+# ---------------------------------------------------------------------------
+# 4.0.8: an imported project restarts with its own run config after an edit
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def imported_restart(restart_env, monkeypatch):
+    seen = SimpleNamespace(launches=[], installs=[])
+
+    def popen(argv, **kwargs):
+        seen.launches.append((argv, kwargs))
+        return _Proc(restart_env.new_exit)
+
+    def run(argv, **kwargs):
+        seen.installs.append((argv, kwargs.get('cwd')))
+        return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+    monkeypatch.setattr(process_manager.subprocess, 'Popen', popen)
+    monkeypatch.setattr(process_manager.subprocess, 'run', run)
+    monkeypatch.setattr(process_manager.shutil, 'which', lambda name: f'/fake/{name}')
+    return seen
+
+
+def test_an_imported_nextjs_project_restarts_with_its_own_command_folder_and_port(tmp_path, imported_restart):
+    """4.0.7 restarted every project after a chat edit as `npm install` and
+    `npm run dev -- --port P --strictPort --host 127.0.0.1` in the project
+    root, which a Next.js (or pnpm, or subfolder) import does not run."""
+    root = tmp_path / 'p'
+    (root / 'web').mkdir(parents=True)
+    config = {'type': 'nextjs', 'dev_command': 'pnpm dev', 'dev_cwd': 'web', 'port_arg': None,
+              'install_commands': [{'cmd': 'pnpm install', 'cwd': 'web'}]}
+
+    _project, events = _restart(root, {'id': 'p', 'port': 5999, 'dev_process': _Proc(), 'config': config})
+
+    assert imported_restart.installs == [(['/fake/pnpm', 'install'], str(root / 'web'))]
+    (argv, kwargs), = imported_restart.launches
+    assert argv == ['/fake/pnpm', 'dev', '-p', '5999', '-H', '127.0.0.1']
+    assert kwargs['cwd'] == str(root / 'web')
+    assert not any(e.get('status') == 'preview_unavailable' for e in events), events
+
+
+def test_an_imported_cra_project_restarts_with_the_port_in_its_environment(tmp_path, imported_restart):
+    root = tmp_path / 'p'
+    root.mkdir()
+    config = {'type': 'cra', 'dev_command': 'npm start', 'port_arg': 'env:PORT',
+              'install_commands': [{'cmd': 'npm install', 'cwd': '.'}]}
+
+    _restart(root, {'id': 'p', 'port': 5999, 'dev_process': _Proc(), 'config': config})
+
+    (argv, kwargs), = imported_restart.launches
+    assert argv == ['/fake/npm', 'start']
+    assert kwargs['env']['PORT'] == '5999'
+    assert kwargs['env']['HOST'] == '127.0.0.1'
+
+
+@pytest.mark.parametrize('cmd', ['npm ci', 'npm clean-install', 'npm --no-audit ci', 'bun ci'])
+def test_a_restart_skips_a_clean_install_that_would_delete_working_dependencies(tmp_path, imported_restart, cmd):
+    """npm ci deletes node_modules before it installs: re-run after every edit,
+    a failed one (offline, a lockfile out of date) left no dependencies for
+    the preview that the warning said would start with them."""
+    root = tmp_path / 'p'
+    (root / 'node_modules').mkdir(parents=True)
+    config = {'type': 'vite', 'dev_command': 'npm run dev', 'port_arg': 'cli:--port',
+              'install_commands': [{'cmd': cmd, 'cwd': '.'}]}
+
+    _restart(root, {'id': 'p', 'port': 5999, 'dev_process': _Proc(), 'config': config})
+
+    assert imported_restart.installs == []
+    assert len(imported_restart.launches) == 1
+
+
+def test_a_restart_runs_a_clean_install_where_nothing_is_installed(tmp_path, imported_restart):
+    root = tmp_path / 'p'
+    (root / 'web').mkdir(parents=True)
+    (root / 'node_modules').mkdir()
+    config = {'type': 'vite', 'dev_command': 'npm run dev', 'dev_cwd': 'web', 'port_arg': 'cli:--port',
+              'install_commands': [{'cmd': 'npm ci', 'cwd': 'web'}, {'cmd': 'pnpm install', 'cwd': '.'}]}
+
+    _restart(root, {'id': 'p', 'port': 5999, 'dev_process': _Proc(), 'config': config})
+
+    # web/ has no node_modules, so npm ci runs there; an incremental install
+    # always runs, since an edit may have added a package.
+    assert imported_restart.installs == [(['/fake/npm', 'ci'], str(root / 'web')),
+                                         (['/fake/pnpm', 'install'], str(root))]
+
+
+@posix_only
+def test_a_restart_in_a_linked_subfolder_leaves_its_vite_cache_alone(tmp_path, imported_restart, caplog):
+    """The cache cleanup skips links below the project root, a linked
+    dev_cwd included, as `_remove_vite_cache` documents."""
+    root = tmp_path / 'p'
+    cache = root / 'web' / 'node_modules' / '.vite'
+    cache.mkdir(parents=True)
+    (root / 'app').symlink_to(root / 'web', target_is_directory=True)
+    config = {'type': 'vite', 'dev_command': 'npm run dev', 'dev_cwd': 'app', 'port_arg': 'cli:--port',
+              'install_commands': []}
+
+    with caplog.at_level('WARNING'):
+        _restart(root, {'id': 'p', 'port': 5999, 'dev_process': _Proc(), 'config': config})
+
+    assert cache.is_dir()
+    assert 'Skipping Vite cache cleanup' in caplog.text
+
+
+def test_a_project_without_a_run_config_still_restarts_as_vite(tmp_path, imported_restart):
+    root = tmp_path / 'p'
+    root.mkdir()
+
+    _restart(root)
+
+    assert imported_restart.installs == [(['/fake/npm', 'install'], str(root))]
+    (argv, kwargs), = imported_restart.launches
+    assert argv == ['/fake/npm', 'run', 'dev', '--', '--port', '5999', '--strictPort', '--host', '127.0.0.1']
+    assert kwargs['env'] is None

@@ -8,6 +8,8 @@ lost version, or a half-empty project."""
 import shutil
 import errno
 import os
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -371,9 +373,17 @@ DOC = 'DOCUMENTATION.md'
 
 
 def _fail_metadata_writes(monkeypatch):
+    real_write = svc.write_text_atomic
+
     def full_disk(path, text, *, root):
-        raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+        if path.name == 'metadata.json':
+            raise OSError(errno.ENOSPC, 'No space left on device', str(path))
+        real_write(path, text, root=root)  # the fold marker
     monkeypatch.setattr(svc, 'write_text_atomic', full_disk)
+
+
+def _marker(project, version):
+    return project / '.history' / version['timestamp'] / svc._FOLD_MARKER
 
 
 def test_failed_fold_metadata_write_removes_an_added_file(project, monkeypatch):
@@ -393,6 +403,7 @@ def test_failed_fold_metadata_write_removes_an_added_file(project, monkeypatch):
     assert svc.project_fingerprint(snapshot, strict=True) == v0['fingerprint']
     assert sorted(p.name for p in (project / '.history').iterdir()) == ['.gitignore', v0['timestamp']], \
         'the staging dir is removed'
+    assert not _marker(project, v0).exists(), 'put back whole: nothing is left to settle'
     (project / 'src' / 'App.tsx').write_text('edited')
     svc.create_version(project, 'edit', 'edit')
     svc.restore_version(project, v0['timestamp'])
@@ -412,3 +423,181 @@ def test_failed_fold_metadata_write_puts_back_a_replaced_file(project, monkeypat
     assert (snapshot / DOC).read_text() == '# Docs, as cut'
     assert svc.project_fingerprint(snapshot, strict=True) == v0['fingerprint']
     assert _versions(project) == [v0]
+    assert not _marker(project, v0).exists()
+
+
+# ---------------------------------------------------------------------------
+# 4.0.8: a fold that a crash interrupts leaves its version restorable
+# ---------------------------------------------------------------------------
+
+TRANSCRIPT = 'TRANSCRIPT.md'
+
+_CRASHING_FOLD = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import snapshot_service as svc
+
+project, crash_point = Path(sys.argv[2]), sys.argv[3]
+real_write, real_retry = svc.write_text_atomic, svc._with_sharing_retry
+moves = []
+
+def write(path, text, *, root):
+    if crash_point == 'before-metadata' and path.name == 'metadata.json':
+        os._exit(17)
+    real_write(path, text, root=root)
+
+def retry(rename):
+    real_retry(rename)
+    moves.append(rename)
+    if crash_point == 'after-first-move':
+        os._exit(17)
+
+svc.write_text_atomic, svc._with_sharing_retry = write, retry
+svc.fold_into_latest_version(project, ['DOCUMENTATION.md', 'TRANSCRIPT.md'])
+"""
+
+
+def _crash_a_fold(tmp_path, project, crash_point):
+    """Run a fold in a child process that dies (no handlers, no cleanup) at ``crash_point``."""
+    env = {**os.environ, 'HOME': str(tmp_path / 'home'),
+           'NO_CODE_FRONTEND_BUILDER_PROJECTS_DIR': str(tmp_path / 'projects')}
+    (tmp_path / 'home').mkdir(exist_ok=True)
+    backend = Path(svc.__file__).resolve().parent
+    result = subprocess.run([sys.executable, '-c', _CRASHING_FOLD, str(backend), str(project), crash_point],
+                            env=env, capture_output=True, text=True, encoding='utf-8', timeout=60)
+    assert result.returncode == 17, result.stderr
+
+
+@pytest.mark.parametrize('crash_point', ['after-first-move', 'before-metadata'])
+def test_a_fold_interrupted_by_a_crash_leaves_its_version_restorable(tmp_path, project, crash_point):
+    """4.0.7 accepted a crash between moving the files in and storing the new
+    fingerprint as a limitation: that version then refused to restore
+    ("Snapshot is incomplete or has changed")."""
+    (project / DOC).write_text('# Docs, as cut')
+    (project / TRANSCRIPT).write_text('# Transcript, as cut')
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs, refreshed after the build')
+    (project / TRANSCRIPT).write_text('# Transcript, refreshed after the build')
+
+    _crash_a_fold(tmp_path, project, crash_point)
+
+    assert _marker(project, v0).exists()
+    snapshot = project / '.history' / v0['timestamp'] / 'project'
+    assert svc.project_fingerprint(snapshot, strict=True) != v0['fingerprint'], 'the stored fingerprint is stale'
+
+    # The next project open settles the fold before comparing.
+    opened = svc.ensure_baseline_version(project)
+
+    assert not _marker(project, v0).exists()
+    settled = _versions(project)[0]
+    assert settled['timestamp'] == v0['timestamp']
+    assert settled['fingerprint'] == svc.project_fingerprint(snapshot, strict=True)
+    if crash_point == 'before-metadata':
+        assert opened is None, 'every file was moved in: the version holds the live project'
+        assert len(_versions(project)) == 1
+    else:
+        # One document was moved in before the crash; the live project's
+        # other one is recorded by the open, as 4.0.7 did with any change.
+        assert opened is not None and opened['message'] == 'External changes'
+
+    (project / 'src' / 'App.tsx').write_text('edited later')
+    svc.restore_version(project, v0['timestamp'])
+    assert (project / 'src' / 'App.tsx').read_text() == 'v-one'
+    assert (project / DOC).read_text() == '# Docs, refreshed after the build'
+    expected_transcript = ('# Transcript, refreshed after the build' if crash_point == 'before-metadata'
+                           else '# Transcript, as cut')
+    assert (project / TRANSCRIPT).read_text() == expected_transcript
+
+
+def test_restoring_a_version_settles_its_interrupted_fold_first(tmp_path, project):
+    """A later version may be cut before any open settles the fold, so the
+    interrupted version is no longer the latest one."""
+    (project / DOC).write_text('# Docs, as cut')
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs, refreshed after the build')
+    _crash_a_fold(tmp_path, project, 'before-metadata')
+    (project / 'src' / 'App.tsx').write_text('v-two')
+    svc.create_version(project, 'second', 'edit')
+
+    svc.restore_version(project, v0['timestamp'])
+
+    assert not _marker(project, v0).exists()
+    assert (project / 'src' / 'App.tsx').read_text() == 'v-one'
+    assert (project / DOC).read_text() == '# Docs, refreshed after the build'
+
+
+def test_an_interrupted_fold_does_not_excuse_other_damage(tmp_path, project):
+    """Only the folded files may differ from the stored fingerprint: a
+    snapshot whose other files changed is still refused, and nothing more is
+    folded into it."""
+    (project / DOC).write_text('# Docs, as cut')
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs, refreshed after the build')
+    _crash_a_fold(tmp_path, project, 'before-metadata')
+    (project / '.history' / v0['timestamp'] / 'project' / 'src' / 'App.tsx').write_text('damaged')
+
+    with pytest.raises(OSError, match='incomplete or has changed'):
+        svc.restore_version(project, v0['timestamp'])
+    assert svc.fold_into_latest_version(project, [DOC]) is None
+    assert _marker(project, v0).exists()
+    assert svc.ensure_baseline_version(project)['message'] == 'External changes'
+
+
+def test_a_completed_fold_leaves_no_marker(project):
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs')
+
+    folded = svc.fold_into_latest_version(project, [DOC])
+
+    assert folded['timestamp'] == v0['timestamp']
+    assert not _marker(project, v0).exists()
+    assert svc.ensure_baseline_version(project) is None
+
+
+def test_a_read_only_generated_file_is_still_recorded(project):
+    """The flushed copy is written through the handle that created it: 4.0.8's
+    first version reopened it for writing, which a read-only file's copy
+    (copy2 keeps the mode) refused."""
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        pytest.skip('root can write read-only files')
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / DOC).write_text('# Docs')
+    (project / DOC).chmod(0o444)
+    try:
+        folded = svc.fold_into_latest_version(project, [DOC])
+        snapshot_copy = project / '.history' / v0['timestamp'] / 'project' / DOC
+        assert folded is not None and snapshot_copy.read_text() == '# Docs'
+        assert svc.ensure_baseline_version(project) is None
+    finally:
+        (project / DOC).chmod(0o644)
+        for copy in (project / '.history').rglob(DOC):
+            copy.chmod(0o644)
+
+
+def test_the_moves_are_flushed_before_the_fingerprint_that_describes_them(project, monkeypatch):
+    """Power lost after the marker is removed must not find the old files
+    under the new fingerprint: every folder a move changed is flushed before
+    metadata.json is written."""
+    v0 = svc.create_version(project, 'base', 'build')
+    (project / 'docs').mkdir()
+    (project / 'docs' / 'ARCHITECTURE.md').write_text('# Architecture')
+    events = []
+    real_fsync_dir, real_write = svc._fsync_dir, svc.write_text_atomic
+    def fsync_dir(path):
+        events.append(('fsync', path))
+        real_fsync_dir(path)
+
+    def write(path, text, *, root):
+        events.append(('write', path.name))
+        real_write(path, text, root=root)
+
+    monkeypatch.setattr(svc, '_fsync_dir', fsync_dir)
+    monkeypatch.setattr(svc, 'write_text_atomic', write)
+
+    svc.fold_into_latest_version(project, ['docs/ARCHITECTURE.md'])
+
+    source = project / '.history' / v0['timestamp'] / 'project'
+    metadata_at = events.index(('write', 'metadata.json'))
+    flushed = {path for kind, path in events[:metadata_at] if kind == 'fsync'}
+    assert {source / 'docs', source} <= flushed

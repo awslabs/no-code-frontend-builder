@@ -1,5 +1,70 @@
 # Changelog
 
+## [4.0.8] - 2026-12-07
+
+### Security
+
+- Previews of imported projects identified as Create React App listen only
+  on your computer (127.0.0.1). Before, react-scripts listened on every
+  network interface, so other devices on your network could reach the
+  preview while it ran.
+- The backend's development tools use filelock 4.3.0, which fixes the
+  advisories published for filelock 4.2.1. filelock is used only by the
+  dependency audit tool and isn't part of the app.
+
+### Fixed
+
+- An imported Vite, Next.js or Create React App project's preview starts on
+  the port the app assigns to it, whatever the import analysis said about
+  passing the port. Before, a Vite project whose analysis gave no port
+  option started on Vite's default port while the app waited on another
+  one, and the preview failed with "The preview server did not accept
+  connections within 30 seconds." Such projects imported with 4.0.7 are
+  fixed the next time their preview starts.
+- When an imported project's preview fails to start (not when it restarts
+  after a chat change), the app log now has the preview server's last
+  output. If the server is running but never answers on its port, the log
+  on macOS and Linux also names the ports it is listening on.
+- After a chat change, an imported project's preview restarts with the
+  project's own command, folder and port option, and runs the project's own
+  install commands. A clean install such as `npm ci`, which deletes the
+  installed dependencies first, runs only where none are installed. Before,
+  every project restarted as a Vite project in its root folder, with
+  `npm install` and `npm run dev`, so the preview of a Next.js, Create React
+  App or subfolder project didn't come back, and a pnpm, Yarn or Bun project
+  got an npm install.
+- Choosing a folder the app can't read for import says "The app can't read
+  this folder. Check its permissions, then choose it again." Before, the
+  analysis failed with "Project analysis failed (HTTP 500)".
+- The import analysis is now told the names, not the contents, of up to 200
+  data, image, font and media files it isn't given, so it shouldn't warn
+  that one of them is missing. It still reads only manifests and source
+  files. A file is listed only if its name and the folder names above it
+  start with an ASCII letter or digit and use only ASCII letters, digits,
+  spaces and `. _ @ + -`, and its name doesn't contain "key", "token",
+  "secret" or a similar word, even inside a longer word (so `keyboard.svg`
+  isn't listed).
+- On macOS and Linux, if the folder a preview server or Kiro is started in
+  is missing or can't be opened when the program starts (for example, an
+  imported project's start folder was removed), the message now ends "the
+  project folder was not found." or "the project folder could not be opened
+  (permission denied)." instead of naming the folder as if it were a
+  program.
+- On Windows, if starting Kiro itself fails because WSL is missing, the
+  message names WSL: "Kiro could not be started: WSL was not found. Install
+  WSL, then try again." (Chat and build requests check for Kiro first and
+  still say "Kiro CLI was not found".)
+- A version stays restorable if the app stops unexpectedly, for example
+  because it crashes or is force-quit, while the generated documentation or
+  TRANSCRIPT.md is being added to it. Before, restoring that version failed
+  with "Rewind failed. Check file permissions, links, and free disk space.
+  Any recovery snapshot remains in history." (the app log said "Snapshot is
+  incomplete or has changed"). The app now finishes recording the files the
+  next time the project is opened, or the version is restored or updated.
+- The Windows guide gives the app log's location as
+  `%USERPROFILE%\no-code-frontend-builder-build.log`, as the app's messages
+  do.
+
 ## [4.0.7] - 2026-12-05
 
 ### Security
