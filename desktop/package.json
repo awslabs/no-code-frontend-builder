@@ -16,7 +16,7 @@
   "author": "",
   "license": "Apache-2.0",
   "devDependencies": {
-    "electron": "44.11.1",
+    "electron": "45.6.1",
     "electron-builder": "26.18.1"
   },
   "build": {
