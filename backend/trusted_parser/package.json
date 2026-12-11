@@ -7,6 +7,6 @@
     "build": "node build.cjs"
   },
   "dependencies": {
-    "@babel/parser": "7.29.8"
+    "@babel/parser": "8.1.5"
   }
 }
