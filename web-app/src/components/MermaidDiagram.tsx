@@ -53,7 +53,9 @@ export function MermaidDiagram({ chart }: { chart: string }) {
       USE_PROFILES: { html: true, svg: true, svgFilters: true },
       RETURN_DOM_FRAGMENT: true,
     })
-    host.replaceChildren(fragment)
+    // DOMPurify returns null when it cannot sanitize; show nothing then.
+    if (fragment) host.replaceChildren(fragment)
+    else host.replaceChildren()
   }, [svg, error])
 
   if (error) {

@@ -79,7 +79,8 @@ export async function renderMermaidPngs(sources: string[], theme: 'dark' | 'ligh
         const fragment = DOMPurify.sanitize(svg, {
           USE_PROFILES: { svg: true, svgFilters: true }, RETURN_DOM_FRAGMENT: true,
         })
-        const root = fragment.firstElementChild
+        // DOMPurify returns null when it cannot sanitize; skip the diagram.
+        const root = fragment?.firstElementChild
         if (root?.localName !== 'svg') continue
         // A hidden Windows window can have a smaller content area than requested.
         // Fit the whole viewBox to that area instead of capturing a scrollable SVG.

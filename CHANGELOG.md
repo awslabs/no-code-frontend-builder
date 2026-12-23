@@ -1,5 +1,43 @@
 # Changelog
 
+## [4.0.9] - 2026-12-13
+
+### Security
+
+- The app's interface uses es-toolkit 1.54.0, updated from 1.52.0, which fixes
+  GHSA-mc5p-3gj7-h877 (high) in its `compat` template function. es-toolkit
+  comes in through the Mermaid diagram library.
+- New projects use semver 6.3.2 from the generated-app template, updated from
+  6.3.1, which fixes the regular expression denial of service advisory
+  GHSA-rfgr-cjwv-66j6. semver is a development tool in new projects; to update
+  a project created by an earlier version, run `npm update semver` in its
+  folder. The web app's development tools also use semver 6.3.2, and the
+  desktop build tools use semver 7.8.6. Neither is part of the installed app.
+- The npm included with the bundled Node.js 22.23.5 (npm 10.9.9) still
+  includes semver 7.7.4, which the advisory covers: no npm release bundles a
+  fixed semver yet. electron-builder's own copy of semver 7.7.4, in the desktop
+  build tools, also remains.
+
+### Changed
+
+- The app's interface uses React 19.3.1, updated from 19.2.3, along with
+  newer releases of DOMPurify (3.5.1), tailwind-merge (3.7.3), fflate (0.8.4)
+  and the Radix dialog, select, slot and tooltip components.
+- New projects use React 19.3.1, updated from 19.2.8, and react-router-dom
+  7.18.7, updated from 7.18.5, from the generated-app template. Projects
+  created by earlier versions keep their own lockfile; to update one, run
+  `npm install --save-exact react@19.3.1 react-dom@19.3.1 react-router-dom@7.18.7`
+  in its folder.
+- Dependabot now checks monthly and proposes only major updates, one pull
+  request each. Minor and patch updates are taken in occasional bulk updates
+  like this one. Security updates are not affected.
+- Development tools, which are not part of the installed app: Playwright
+  1.66.0, axe-core 4.14.1 in the web app's tests, typescript-eslint 8.76.0,
+  eslint-plugin-react-refresh 0.5.8, tw-animate-css 1.5.0 and, in the
+  backend, ruff 0.17.7.
+- The README has a new FAQ section, starting with how long a build takes and
+  what affects it.
+
 ## [4.0.8] - 2026-12-07
 
 ### Security

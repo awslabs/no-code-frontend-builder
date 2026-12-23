@@ -1,62 +1,49 @@
 version: 2
-# Each entry groups its minor and patch version updates into one pull
-# request. Major updates match no group, so each still gets its own pull
-# request and review.
+# Version updates are majors only, checked monthly. Each major gets its own
+# pull request, and the month's majors are taken together in one release.
+# Minor and patch updates are not proposed; they are taken in occasional
+# bulk updates instead. `allow` with update-types limits version updates
+# only; security updates are unchanged.
 updates:
   - package-ecosystem: npm
     directory: /web-app
     schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
+      interval: monthly
+    allow:
+      - dependency-name: "*"
         update-types:
-          - minor
-          - patch
+          - version-update:semver-major
   - package-ecosystem: npm
     directory: /desktop
     schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
+      interval: monthly
+    allow:
+      - dependency-name: "*"
         update-types:
-          - minor
-          - patch
+          - version-update:semver-major
   - package-ecosystem: npm
     directory: /backend/trusted_parser
     schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
+      interval: monthly
+    allow:
+      - dependency-name: "*"
         update-types:
-          - minor
-          - patch
+          - version-update:semver-major
   # The generated-project template has exact pins and a committed lockfile;
   # this is the only thing that ever proposes moving either.
   - package-ecosystem: npm
     directory: /template/frontend-template
     schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
+      interval: monthly
+    allow:
+      - dependency-name: "*"
         update-types:
-          - minor
-          - patch
+          - version-update:semver-major
   - package-ecosystem: pip
     directory: /backend
     schedule:
-      interval: weekly
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
+      interval: monthly
+    allow:
+      - dependency-name: "*"
         update-types:
-          - minor
-          - patch
+          - version-update:semver-major
