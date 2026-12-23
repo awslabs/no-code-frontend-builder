@@ -7018,10 +7018,10 @@ Apache License
 
 ### @floating-ui/core and 3 more
 
-- @floating-ui/core; version 1.7.3 -- https://github.com/floating-ui/floating-ui
-- @floating-ui/dom; version 1.7.4 -- https://github.com/floating-ui/floating-ui
-- @floating-ui/react-dom; version 2.1.6 -- https://github.com/floating-ui/floating-ui
-- @floating-ui/utils; version 0.2.10 -- https://github.com/floating-ui/floating-ui
+- @floating-ui/core; version 1.8.0 -- https://github.com/floating-ui/floating-ui
+- @floating-ui/dom; version 1.8.0 -- https://github.com/floating-ui/floating-ui
+- @floating-ui/react-dom; version 2.1.9 -- https://github.com/floating-ui/floating-ui
+- @floating-ui/utils; version 0.2.12 -- https://github.com/floating-ui/floating-ui
 
 License: MIT
 
@@ -7138,38 +7138,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### @radix-ui/primitive and 29 more
+### @radix-ui/react-arrow and 23 more
 
-- @radix-ui/primitive; version 1.1.3 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-arrow; version 1.1.7 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-collection; version 1.1.7 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-dialog; version 1.1.15 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-dismissable-layer; version 1.1.11 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-focus-guards; version 1.1.3 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-focus-scope; version 1.1.7 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-popper; version 1.2.8 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-portal; version 1.1.9 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-presence; version 1.1.5 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-primitive; version 2.1.3 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-select; version 2.2.6 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-slot; version 1.2.3 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-slot; version 1.2.4 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-tooltip; version 1.2.8 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-use-controllable-state; version 1.2.2 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-use-effect-event; version 0.0.2 -- https://github.com/radix-ui/primitives
-- @radix-ui/react-visually-hidden; version 1.2.3 -- https://github.com/radix-ui/primitives
-- @radix-ui/number; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-compose-refs; version 1.1.2 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-context; version 1.1.2 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-direction; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-id; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-callback-ref; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-escape-keydown; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-layout-effect; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-previous; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-rect; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/react-use-size; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
-- @radix-ui/rect; version 1.1.1 -- https://github.com/radix-ui/primitives (publishes no license file; text from @radix-ui/primitive, from the same repository)
+- @radix-ui/react-arrow; version 1.1.20 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-collection; version 1.2.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-compose-refs; version 1.1.7 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-context; version 1.3.2 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-dialog; version 1.3.4 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-direction; version 1.2.2 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-dismissable-layer; version 1.2.4 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-focus-guards; version 1.2.2 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-focus-scope; version 1.3.4 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-id; version 1.1.6 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-popper; version 1.4.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-portal; version 1.2.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-presence; version 1.1.13 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-primitive; version 2.2.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-select; version 2.4.4 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-slot; version 1.5.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-tooltip; version 1.4.4 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-use-callback-ref; version 1.1.7 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-use-controllable-state; version 1.3.3 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-use-effect-event; version 0.0.7 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-use-layout-effect; version 1.1.6 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-use-size; version 1.1.7 -- https://github.com/radix-ui/primitives
+- @radix-ui/react-visually-hidden; version 1.2.16 -- https://github.com/radix-ui/primitives
+- @radix-ui/utils; version 0.0.5 -- https://github.com/radix-ui/primitives
 
 License: MIT
 
@@ -7470,8 +7464,8 @@ SOFTWARE.
 - @types/hast; version 3.0.4 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/mdast; version 4.0.4 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/ms; version 2.1.0 -- https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react; version 19.2.7 -- https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react-dom; version 19.2.3 -- https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react; version 19.3.4 -- https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react-dom; version 19.3.0 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/trusted-types; version 2.0.7 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/unist; version 2.0.11 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/unist; version 3.0.3 -- https://github.com/DefinitelyTyped/DefinitelyTyped
@@ -7616,40 +7610,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-```
-
-### aria-hidden and 4 more
-
-- aria-hidden; version 1.2.6 -- https://github.com/theKashey/aria-hidden
-- react-remove-scroll; version 2.7.2 -- https://github.com/theKashey/react-remove-scroll
-- react-style-singleton; version 2.2.3 -- https://github.com/theKashey/react-style-singleton
-- use-callback-ref; version 1.3.3 -- https://github.com/theKashey/use-callback-ref
-- use-sidecar; version 1.1.3 -- https://github.com/theKashey/use-sidecar
-
-License: MIT
-
-```text
-MIT License
-
-Copyright (c) 2017 Anton Korzunov
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ### bail and 8 more
@@ -9018,7 +8978,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### dompurify
 
-- dompurify; version 3.5.0 -- https://github.com/cure53/DOMPurify
+- dompurify; version 3.5.1 -- https://github.com/cure53/DOMPurify
 
 License: (MPL-2.0 OR Apache-2.0)
 
@@ -9606,7 +9566,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ### es-toolkit
 
-- es-toolkit; version 1.52.0 -- https://github.com/toss/es-toolkit
+- es-toolkit; version 1.54.0 -- https://github.com/toss/es-toolkit
 
 License: MIT
 
@@ -9802,7 +9762,7 @@ SOFTWARE.
 
 ### fflate
 
-- fflate; version 0.8.3 -- https://github.com/101arrowz/fflate
+- fflate; version 0.8.4 -- https://github.com/101arrowz/fflate
 
 License: MIT
 
@@ -10803,9 +10763,9 @@ SOFTWARE.
 
 ### react and 3 more
 
-- react; version 19.2.3 -- https://github.com/facebook/react
-- react-dom; version 19.2.3 -- https://github.com/facebook/react
-- scheduler; version 0.27.0 -- https://github.com/facebook/react
+- react; version 19.3.1 -- https://github.com/react/react
+- react-dom; version 19.3.1 -- https://github.com/react/react
+- scheduler; version 0.28.0 -- https://github.com/react/react
 - use-sync-external-store; version 1.7.0 -- https://github.com/react/react
 
 License: MIT
@@ -10844,6 +10804,39 @@ License: MIT
 The MIT License (MIT)
 
 Copyright (c) Espen Hovlandsdal
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### react-remove-scroll and 3 more
+
+- react-remove-scroll; version 2.7.2 -- https://github.com/theKashey/react-remove-scroll
+- react-style-singleton; version 2.2.3 -- https://github.com/theKashey/react-style-singleton
+- use-callback-ref; version 1.3.3 -- https://github.com/theKashey/use-callback-ref
+- use-sidecar; version 1.1.3 -- https://github.com/theKashey/use-sidecar
+
+License: MIT
+
+```text
+MIT License
+
+Copyright (c) 2017 Anton Korzunov
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -11208,7 +11201,7 @@ SOFTWARE.
 
 ### tailwind-merge
 
-- tailwind-merge; version 3.4.0 -- https://github.com/dcastil/tailwind-merge
+- tailwind-merge; version 3.7.3 -- https://github.com/dcastil/tailwind-merge
 
 License: MIT
 
@@ -11379,7 +11372,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ### tw-animate-css
 
-- tw-animate-css; version 1.4.0 -- https://github.com/Wombosvideo/tw-animate-css
+- tw-animate-css; version 1.5.0 -- https://github.com/Wombosvideo/tw-animate-css
 
 License: MIT
 
@@ -11873,8 +11866,8 @@ The licenses of externally maintained libraries from which parts of the Software
 - @types/babel__traverse; version 7.28.0 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/estree; version 1.0.9 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 - @types/node; version 24.13.3 -- https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react; version 19.2.18 -- https://github.com/DefinitelyTyped/DefinitelyTyped
-- @types/react-dom; version 19.2.5 -- https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react; version 19.3.3 -- https://github.com/DefinitelyTyped/DefinitelyTyped
+- @types/react-dom; version 19.3.0 -- https://github.com/DefinitelyTyped/DefinitelyTyped
 
 License: MIT
 
@@ -13384,7 +13377,7 @@ SOFTWARE.
 ### lru-cache and 2 more
 
 - lru-cache; version 5.1.1 -- https://github.com/isaacs/node-lru-cache
-- semver; version 6.3.1 -- https://github.com/npm/node-semver
+- semver; version 6.3.2 -- https://github.com/npm/node-semver
 - yallist; version 3.1.1 -- https://github.com/isaacs/yallist
 
 License: ISC
@@ -13597,10 +13590,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### react and 3 more
 
-- react; version 19.2.8 -- https://github.com/react/react
-- react-dom; version 19.2.8 -- https://github.com/react/react
+- react; version 19.3.1 -- https://github.com/react/react
+- react-dom; version 19.3.1 -- https://github.com/react/react
 - react-refresh; version 0.18.0 -- https://github.com/facebook/react
-- scheduler; version 0.27.0 -- https://github.com/facebook/react
+- scheduler; version 0.28.0 -- https://github.com/react/react
 
 License: MIT
 
@@ -13630,8 +13623,8 @@ SOFTWARE.
 
 ### react-router and 1 more
 
-- react-router; version 7.18.5 -- https://github.com/remix-run/react-router
-- react-router-dom; version 7.18.5 -- https://github.com/remix-run/react-router
+- react-router; version 7.18.7 -- https://github.com/remix-run/react-router
+- react-router-dom; version 7.18.7 -- https://github.com/remix-run/react-router
 
 License: MIT
 
@@ -14376,7 +14369,7 @@ Repository: https://github.com/yargs/yargs-parser.git
 
 ### set-cookie-parser
 
-- set-cookie-parser; version 2.7.2 -- https://github.com/nfriedly/set-cookie-parser
+- set-cookie-parser; version 2.7.3 -- https://github.com/nfriedly/set-cookie-parser
 
 License: MIT
 

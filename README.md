@@ -171,6 +171,14 @@ template/      Neutral frontend-only starter project
 prompt/        Kiro generation prompts
 ```
 
+## FAQ
+
+**How long does a build take?**
+A first build usually takes about 15 to 45 minutes, but it varies a lot. It
+depends on how long and detailed the prompt is, the model and effort level in
+the project's Kiro settings, and whether reflection is on. Chat edits to an
+existing prototype are usually much quicker than the first build.
+
 ## Contributing
 
 Report bugs and suggest features in
